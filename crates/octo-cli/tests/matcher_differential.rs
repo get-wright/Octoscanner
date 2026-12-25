@@ -2205,6 +2205,69 @@ fn go_statement_forms_match_as_semgrep_does() {
     );
 }
 
+/// OpenGrep reports the same, and `case v = <-b` for `:=` as well. Semgrep also reports a `switch`
+/// for a `select`.
+#[test]
+fn go_select_and_channel_patterns_match() {
+    let code = "\
+package m
+
+func f() {
+	select {
+	case <-a:
+		g()
+	}
+	select {
+	case v := <-b:
+		g(v)
+	case <-a:
+		g()
+		h()
+	case c <- 1:
+	default:
+	}
+	select {
+	case v, ok := <-a:
+	case v = <-b:
+	}
+	switch {
+	case a:
+	default:
+	}
+	v = <-a
+	c <- 2
+	select {}
+}
+";
+    assert_each(
+        LanguageId::Go,
+        code,
+        &[
+            ("select {\ncase <-a:\n  ...\n}", &[4, 8]),
+            ("select {\ncase <-$C:\n  g()\n}", &[4]),
+            (
+                "select {\ncase <-a:\n  ...\ncase $V := <-b:\n  ...\n}",
+                &[8],
+            ),
+            ("select {\ncase $V := <-$C:\n  ...\n}", &[8]),
+            ("select {\ncase $V, $OK := <-$C:\n  ...\n}", &[17]),
+            ("select {\ncase c <- $X:\n  ...\n}", &[8]),
+            ("select {\ncase $X:\n  ...\n}", &[4, 8, 17]),
+            ("select {\ndefault:\n  ...\n}", &[8]),
+            ("switch {\ncase $X:\n  ...\n}", &[21]),
+            ("switch {\ndefault:\n  ...\n}", &[21]),
+            ("$X <- $Y", &[14, 26]),
+            ("<-$X", &[5, 9, 11, 18, 19, 25]),
+            ("$V, $OK = <-$C", &[18]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tselect {\n\tcase <-a:\n\t\tg()\n\t}\n\tselect {\n\tcase <-a:\n\t\tg()\n\tcase <-b:\n\t\th()\n\t}\n}\n",
+        &[("select {\ncase <-$C:\n  g()\n}", &[4, 8])],
+    );
+}
+
 #[test]
 fn c_and_cpp_statement_forms_match_as_semgrep_does() {
     assert_each(
@@ -2784,6 +2847,49 @@ fn a_c_expression_that_reads_as_a_declaration_is_an_expression_without_a_semicol
 }
 
 #[test]
+fn a_cpp_argument_that_reads_as_a_parameter_is_an_expression() {
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  T x(g(a * b));\n  T y(g(a &&b), c[0]);\n  T z(int);\n  \
+         T w(g(/* c */ a), g(a * /* c */ b));\n}\n",
+        &[
+            ("$A * $B", &[2, 5]),
+            ("$A && $B", &[3]),
+            ("$A & $B", &[]),
+            ("g(...)", &[2, 3, 5]),
+            ("g(a)", &[5]),
+        ],
+    );
+}
+
+/// `x[2]` and `x(y)` may be a type or a value. The tree is the same in every place.
+#[test]
+fn an_unnamed_cpp_parameter_matches_in_every_place() {
+    for param in [
+        "Row[2]",
+        "Row[N]",
+        "Row(Arg)",
+        "Row(Arg *p)",
+        "Row()",
+        "Row *p",
+    ] {
+        let declared = format!("Result parse({param}, int);");
+        let code = format!(
+            "extern {declared}\n{declared}\nvoid f() {{\n  extern {declared}\n  {declared}\n}}\n"
+        );
+        let patterns = [
+            (declared.clone(), &[1, 2, 4, 5][..]),
+            (format!("$T parse({param}, int);"), &[1, 2, 4, 5]),
+            (format!("extern {declared}"), &[1, 4]),
+        ];
+        let patterns = patterns
+            .each_ref()
+            .map(|(pattern, lines)| (pattern.as_str(), *lines));
+        assert_each(LanguageId::Cpp, &code, &patterns);
+    }
+}
+
+#[test]
 fn ellipses_stand_for_a_callee_or_receiver() {
     assert_each(
         LanguageId::Python,
@@ -2898,6 +3004,17 @@ fn known_differences_from_semgrep() {
     // Semgrep reports nothing: the code has no `const` and no written type.
     let typed = [("const $X = 1", &[4][..]), ("var $X int = 1", &[4])];
     assert_each(LanguageId::Go, go, &typed);
+    // Semgrep reports nothing.
+    let types = "package m\nfunc f() {\n\tswitch x.(type) {\n\tcase *T:\n\t}\n\tswitch x.(type) {\n\tcase T:\n\t}\n}\n";
+    let pointers = [
+        ("switch $X.(type) {\ncase *T:\n  ...\n}", &[3][..]),
+        ("switch $X.(type) {\ncase *$T:\n  ...\n}", &[3]),
+    ];
+    assert_each(LanguageId::Go, types, &pointers);
+    // Semgrep reports line 5 only for `=`.
+    let received = "package m\nfunc f() {\n\tv := <-c\n\tselect {\n\tcase v := <-c:\n\t}\n}\n";
+    let assigned = [("$V := <-$C", &[3, 5][..]), ("$V = <-$C", &[3, 5])];
+    assert_each(LanguageId::Go, received, &assigned);
     // Semgrep reports nothing for a cast to a primitive type or a reference to a pointer. It
     // does report a template call such as `foo<int>($X)`.
     assert_each(
@@ -2987,12 +3104,6 @@ fn known_limits_of_the_supported_forms() {
     let go = "package m\n\nfunc f() {\n\tvar v struct {\n\t\ta int\n\t}\n}\n";
     // [4].
     assert_each(LanguageId::Go, go, &[("var $V struct { ... }", &[])]);
-    // [4, 8].
-    assert_each(
-        LanguageId::Go,
-        "package m\n\nfunc f() {\n\tselect {\n\tcase <-a:\n\t\tg()\n\t}\n\tselect {\n\tcase <-a:\n\t\tg()\n\tcase <-b:\n\t\th()\n\t}\n}\n",
-        &[("select {\ncase <-$C:\n  g()\n}", &[4])],
-    );
     // [1, 2]: a parameter with a default.
     assert_each(
         LanguageId::Cpp,
@@ -3117,4 +3228,276 @@ fn a_statement_sequence_does_not_look_inside_a_loop_else() {
             ("for $E in $L:\n    ...\nelse:\n    $L.remove(...)", &[17]),
         ],
     );
+}
+
+/// The text of every finding of one search rule, in both matchers. Every expected list is what
+/// Semgrep 1.178.0 and OpenGrep 2.2.0 report. `ranges.txt` in the coverage programs has more
+/// examples, by line.
+fn assert_texts(language: LanguageId, formula: &str, source: &str, expected: &[&str]) {
+    let formula: String = formula.lines().map(|l| format!("    {l}\n")).collect();
+    let yaml = format!(
+        "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [{language}]\n{formula}"
+    );
+    let rules = compile_yaml("ranges.yaml", &yaml);
+    let lowered = parse_and_lower_file(FileId(0), language, Arc::<str>::from(source));
+    let limits = MatchLimits::default();
+    let texts = |findings: &[StructuralMatch]| -> Vec<&str> {
+        let found = sorted_findings(findings).into_iter();
+        found
+            .map(|f| &source[f.span.start as usize..f.span.end as usize])
+            .collect()
+    };
+    let opt = match_file(&rules, &lowered.ast, FileId(0), &limits);
+    let naive = match_file_naive(&rules, &lowered.ast, FileId(0), &limits);
+    assert_eq!(texts(&naive.findings), expected, "naive: {yaml}\n{source}");
+    assert_eq!(
+        texts(&opt.findings),
+        expected,
+        "optimized: {yaml}\n{source}"
+    );
+}
+
+#[test]
+fn of_two_patterns_the_smaller_range_is_reported() {
+    let py = LanguageId::Python;
+    let both = "patterns:\n- pattern: outer(...)\n- pattern: inner(...)";
+    for (source, expected) in [
+        ("x = outer(1, inner(2))\n", &["inner(2)"][..]),
+        ("inner(outer(1))\n", &["outer(1)"]),
+        ("outer(inner(1), inner(2))\n", &["inner(1)", "inner(2)"]),
+        ("outer(inner(outer(3)))\n", &["inner(outer(3))", "outer(3)"]),
+        ("f(outer(1), inner(2))\n", &[]),
+    ] {
+        assert_texts(py, both, source, expected);
+    }
+    let source = "def f():\n    if load(1):\n        return g(load(2))\n";
+    let block = "- pattern: |\n    if $C:\n        ...\n";
+    for (second, expected) in [
+        ("- pattern: load(...)", &["load(1)", "load(2)"][..]),
+        ("- pattern: return $X", &["return g(load(2))"]),
+    ] {
+        assert_texts(py, &format!("patterns:\n{block}{second}"), source, expected);
+    }
+    for (language, assignment, source) in [
+        (
+            LanguageId::C,
+            "$A = $B;",
+            "void f() {\n  a = load(1);\n  load(2);\n}\n",
+        ),
+        (
+            LanguageId::Cpp,
+            "$T $A = $B;",
+            "void f() {\n  int a = load(1);\n  load(2);\n}\n",
+        ),
+        (
+            LanguageId::Go,
+            "$A := $B",
+            "package m\nfunc f() {\n\ta := load(1)\n\tload(2)\n}\n",
+        ),
+    ] {
+        let formula = format!("patterns:\n- pattern: {assignment}\n- pattern: load(...)");
+        assert_texts(language, &formula, source, &["load(1)"]);
+    }
+}
+
+#[test]
+fn a_focus_is_the_smaller_of_the_match_and_what_the_metavariable_stands_for() {
+    let py = LanguageId::Python;
+    let focus = |around: &str| {
+        format!("patterns:\n- pattern: load(...)\n- {around}\n- focus-metavariable: $X")
+    };
+    for around in ["pattern: outer($X, $Y)", "pattern-inside: outer($X, $Y)"] {
+        let formula = focus(around);
+        assert_texts(py, &formula, "outer(load(1), 2)\n", &["load(1)"]);
+        assert_texts(py, &formula, "outer(g(load(1)), 2)\n", &["load(1)"]);
+        assert_texts(py, &formula, "outer(1, load(2))\n", &[]);
+    }
+    let both =
+        "patterns:\n- pattern: outer($X, ...)\n- pattern: load($X)\n- focus-metavariable: $X";
+    assert_texts(py, both, "outer(one, load(one))\n", &["one"]);
+
+    // Where both ranges are the same, a metavariable stands for the code that either one found.
+    let either =
+        "patterns:\n- pattern: load($X, ...)\n- pattern: load(..., $X)\n- focus-metavariable: $X";
+    assert_texts(py, either, "load(a, a)\n", &["a", "a"]);
+    let block = "- patterns:\n  - pattern: run(...)\n  - pattern-inside: |\n      def $F(..., $X, ...):\n          ...\n";
+    let call = "- pattern: run($X)\n";
+    for entries in [[block, call], [call, block]] {
+        let formula = format!("patterns:\n{}- focus-metavariable: $X", entries.concat());
+        let source = "def f(xyz):\n    run( xyz )\n";
+        assert_texts(py, &formula, source, &["xyz"]);
+        assert_lines(py, &formula, source, &[2]);
+    }
+
+    // The outer block sees only the focus of the one inside.
+    let nested = |rest: &str| {
+        format!(
+            "patterns:\n- patterns:\n  - pattern: outer($X, $Y)\n  - focus-metavariable: $X\n- {rest}"
+        )
+    };
+    for (rest, source, expected) in [
+        (
+            "pattern: load(...)",
+            "outer(g(load(1)), load(2))\n",
+            &["load(1)"][..],
+        ),
+        ("pattern: load(...)", "load(outer(1, 2))\n", &["1"]),
+        ("pattern-inside: g(...)", "outer(g(1), 2)\n", &["g(1)"]),
+        ("pattern-not: g(...)", "outer(g(1), 2)\n", &[]),
+        ("pattern-not: outer(...)", "outer(g(1), 2)\n", &["g(1)"]),
+        ("focus-metavariable: $Y", "outer(1, 2)\n", &[]),
+    ] {
+        assert_texts(py, &nested(rest), source, expected);
+    }
+}
+
+/// Two that overlap do not match together, so it counts which are compared first: the last ones, as in
+/// Semgrep and OpenGrep.
+#[test]
+fn patterns_are_joined_from_last_to_first() {
+    let first = r#""start()\nprobe()""#;
+    let second = r#""probe()\nend()""#;
+    let small = "probe()";
+    for (order, expected) in [
+        ([first, second, small], &["probe()"][..]),
+        ([first, small, second], &["probe()"]),
+        ([second, first, small], &["probe()"]),
+        ([second, small, first], &["probe()"]),
+        ([small, first, second], &[]),
+        ([small, second, first], &[]),
+    ] {
+        let rule: String = order.map(|p| format!("      - pattern: {p}\n")).concat();
+        let source = "start()\nprobe()\nend()\n";
+        assert_texts(
+            LanguageId::Python,
+            &format!("patterns:\n{rule}"),
+            source,
+            expected,
+        );
+    }
+}
+
+/// Numbers that are the same in every run.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % limit
+    }
+
+    fn one_of<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+
+    fn expression(&mut self, depth: usize) -> String {
+        if depth == 0 || self.below(4) == 0 {
+            return self.one_of(&["x", "y", "1"]).to_string();
+        }
+        if self.below(4) == 0 {
+            // Both start at the same place.
+            return format!(
+                "{} + {}",
+                self.expression(depth - 1),
+                self.expression(depth - 1)
+            );
+        }
+        let args: Vec<String> = (0..1 + self.below(2))
+            .map(|_| self.expression(depth - 1))
+            .collect();
+        format!("{}({})", self.one_of(&["a", "b", "c"]), args.join(", "))
+    }
+
+    fn program(&mut self) -> String {
+        let mut out = String::from("def f(x, y):\n");
+        for _ in 0..4 {
+            let (one, two) = (self.expression(4), self.expression(4));
+            out += &match self.below(3) {
+                0 => format!("    x = {one}\n"),
+                1 => format!("    if {one}:\n        return {two}\n"),
+                _ => format!("    {one}\n"),
+            };
+        }
+        out
+    }
+
+    /// The entries of a `patterns` that have to match together, at most `depth` blocks deep.
+    fn conjunction(&mut self, depth: usize, indent: &str) -> String {
+        let patterns = [
+            "$X",
+            "$F(...)",
+            "$F($X)",
+            "$F($X, $Y)",
+            "a(...)",
+            "a($X, ...)",
+            "b(..., $X)",
+            "c($Y)",
+            "$X + $Y",
+            "return $X",
+            "x = $X",
+            // Two statements each, so that ranges can overlap without one lying in the other.
+            r#""x = $X\n$F(...)""#,
+            r#""$F($X)\nx = $Y""#,
+            r#""x = $X\nx = $Y""#,
+            r#""a(...)\nx = $X""#,
+        ];
+        let mut out = String::new();
+        let mut bound = Vec::new();
+        for _ in 0..1 + self.below(3) {
+            let kind = if depth == 0 { 0 } else { self.below(4) };
+            if kind < 2 {
+                let pattern = self.one_of(&patterns);
+                out += &format!("{indent}- pattern: {pattern}\n");
+                bound.extend(["$X", "$Y", "$F"].iter().filter(|m| pattern.contains(**m)));
+                continue;
+            }
+            let key = ["pattern-either", "patterns"][kind - 2];
+            let deeper = format!("{indent}    ");
+            let inner = match key {
+                "patterns" => self.conjunction(depth - 1, &deeper),
+                _ => (0..2)
+                    .map(|_| {
+                        let block = self.conjunction(depth - 1, &format!("{deeper}    "));
+                        format!("{deeper}- patterns:\n{block}")
+                    })
+                    .collect(),
+            };
+            out += &format!("{indent}- {key}:\n{inner}");
+        }
+        for key in ["pattern-inside", "pattern-not"] {
+            if self.below(4) == 0 {
+                out += &format!("{indent}- {key}: {}\n", self.one_of(&patterns));
+            }
+        }
+        if !bound.is_empty() && self.below(3) == 0 {
+            out += &format!("{indent}- focus-metavariable: {}\n", self.one_of(&bound));
+        }
+        out
+    }
+}
+
+/// Random rules on random programs: the naive matcher compares every range with every other.
+#[test]
+fn ranges_inside_each_other_have_parity() {
+    let mut numbers = Numbers(1);
+    let mut yaml = String::from("rules:\n");
+    for i in 0..150 {
+        let head = "    languages: [python]\n    message: m\n    severity: INFO\n";
+        let formula = numbers.conjunction(2, "      ");
+        yaml += &format!("  - id: r{i}\n{head}    patterns:\n{formula}");
+    }
+    let rules = compile_yaml("random.yaml", &yaml);
+    let mut rules_that_find = BTreeSet::new();
+    for i in 0..15 {
+        let source = numbers.program();
+        assert_full_parity(&source, &rules, &source, FileId(i));
+        let lowered = parse_and_lower_file(FileId(i), LanguageId::Python, Arc::from(&*source));
+        let found = match_file(&rules, &lowered.ast, FileId(i), &MatchLimits::default());
+        assert!(found.incomplete.is_empty());
+        rules_that_find.extend(found.findings.iter().map(|f| f.rule_id));
+    }
+    assert!(rules_that_find.len() > 40, "{}", rules_that_find.len());
 }

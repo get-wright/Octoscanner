@@ -189,7 +189,7 @@ int main() {
     Buffer copy(first);
     sink(copy.text()); //~ report
     Buffer moved(std::move(first));
-    sink(moved.text()); //~ report, gap no-issue: an object constructed from `std::move`
+    sink(moved.text()); //~ report
     Buffer other(8);
     sink(other.text());
     other = copy;

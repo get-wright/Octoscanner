@@ -1,5 +1,20 @@
 Constructors, fields, inheritance, and which method a call leads to.
 
+=== object-constructed-from-an-element-in-parentheses
+struct Text { Text(const char *one) { sink(one); } }; //~ report
+struct Whole { Whole(const char **all) { } Whole(const char *one) { sink(one); } }; //~ report
+struct Clean { Clean(const char *one) { sink(one); } };
+void fill(const char **parts) {
+    Clean clean(parts[0]);
+    parts[0] = src();
+    Text text(parts[0]);
+    Whole whole(parts[0]);
+}
+int main() {
+    const char *parts[1] = {"x"};
+    fill(parts);
+}
+
 === setter-and-getter
 class A {
     std::string v;
@@ -1714,3 +1729,82 @@ int main() {
     second.f(src());
     sub.f("x", 1);
 }
+
+=== objects-constructed-from-a-call
+struct Row {
+    std::string v;
+    Row(const char *a) : v(a) {}
+    Row(int n, const char *a) : v(a) {}
+};
+const char *same(const char *a) { return a; }
+int size(int n) { return n; }
+int main() {
+    int n = 2, sizes[] = {1};
+    const char *text = src(), *names[] = {"x"};
+    Row a("x"), b(src());
+    Row c(same(same(src())));
+    Row d(size(n * n), "x"), e(size(n * sizes[0]), text), g(size(sizes[0]), same(text));
+    Row h(names[0]);
+    sink(a.v);
+    sink(b.v); //~ report
+    sink(c.v); //~ report
+    sink(d.v);
+    sink(e.v); //~ report
+    sink(g.v); //~ report
+    sink(h.v);
+}
+
+=== objects-of-other-classes-constructed-from-a-call
+#include <sstream>
+#include <string_view>
+const char *same(const char *a) { return a; }
+int main() {
+    const char *text = src();
+    std::string_view a(src()), b("x"), c(same(text));
+    std::stringbuf d(src()), e(std::string("x"));
+    sink(a.data()); //~ report
+    sink(b.data());
+    sink(c.data()); //~ report
+    sink(d.str()); //~ report
+    sink(e.str());
+}
+
+=== call-in-an-index-of-an-argument
+#include <string_view>
+int first(const char *text) {
+    sink(text); //~ report
+    return 0;
+}
+int second(const char *text) {
+    sink(text);
+    return 0;
+}
+int main() {
+    const char *names[] = {"x"};
+    std::string_view a(names[first(src())]), b(names[second("x")]);
+}
+
+=== functions-declared-in-a-function
+struct Row {
+    std::string v;
+};
+typedef const char *Text;
+Row copy(Row *p) { return *p; }
+int main() {
+    std::string first(const char *), second(const char *text);
+    std::string third(const Row &row), fourth(Row), fifth(Row (*)(Text));
+    std::string sixth(Row(Row *p), const char *text);
+    Row row;
+    row.v = src();
+    sink(first(src())); //~ report
+    sink(second("x"));
+    sink(third(row)); //~ report
+    sink(fourth(Row()));
+    sink(sixth(copy, src())); //~ report
+    sink(sixth(copy, "x"));
+}
+std::string sixth(Row(Row *p), const char *text) { return text; }
+std::string first(const char *text) { return text; }
+std::string second(const char *text) { return text; }
+std::string third(const Row &row) { return row.v; }
+std::string fourth(Row row) { return row.v; }

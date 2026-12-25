@@ -19,6 +19,11 @@ impl ByteSpan {
         self.end.saturating_sub(self.start)
     }
 
+    /// Returns whether `inner` lies in this span or is the same.
+    pub const fn contains(self, inner: Self) -> bool {
+        self.start <= inner.start && inner.end <= self.end
+    }
+
     /// Returns whether this span is empty.
     pub const fn is_empty(self) -> bool {
         self.start >= self.end
