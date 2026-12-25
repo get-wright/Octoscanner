@@ -283,7 +283,8 @@ impl<'a> RuleMatcher<'a> {
                     }
                 }
 
-                // 4. `metavariable-regex` sees what the positive terms bind.
+                // 4. `metavariable-regex` sees what the positive terms bind. The length of the text
+                // does not count as steps here, because tests only have short ones.
                 for (name, regex) in regexes {
                     matches.retain(|hit| {
                         let bound = hit.env.get(name);

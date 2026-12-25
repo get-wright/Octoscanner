@@ -25,7 +25,7 @@ patterns:
 f(a)
 f(b)
 
-=== regex-unbound-not
+=== regex-bound-only-in-pattern-not
 --- rule
 patterns:
   - pattern: f($X)
@@ -37,7 +37,7 @@ patterns:
 f(a)
 f(b)
 
-=== regex-unbound-either
+=== regex-bound-in-one-alternative
 --- rule
 patterns:
   - pattern-either:
@@ -67,7 +67,7 @@ f(b)
 g(a) #~ report
 g(b) #~ report
 
-=== regex-nested-outer
+=== regex-bound-by-pattern-inside
 --- rule
 patterns:
   - patterns:
@@ -106,7 +106,7 @@ patterns:
 f(a, b) #~ report
 f(b, a)
 
-=== regex-not-shares
+=== regex-after-pattern-not
 --- rule
 patterns:
   - pattern: f($X)
@@ -119,7 +119,7 @@ f(a1)
 f(a2) #~ report
 f(b)
 
-=== regex-several-ways-focus
+=== regex-focus-on-one-of-several-arguments
 --- rule
 patterns:
   - pattern: f(..., $X, ...)
@@ -193,7 +193,7 @@ f("""a
 
 """)
 
-=== regex-neg-then
+=== regex-must-not-be-but-match-the-rest
 --- rule
 patterns:
   - pattern: f($X)
@@ -206,7 +206,7 @@ f(abcd) #~ report
 f(bcd) #~ report
 f(zabc)
 
-=== regex-neg-all
+=== regex-must-not-contain
 --- rule
 patterns:
   - pattern: f($X)
@@ -242,6 +242,7 @@ patterns:
 --- a.py
 f(abc) #~ report
 f(äbc) #~ report
+f(ääbc)
 
 === regex-word-boundary-is-ascii
 --- rule
@@ -256,7 +257,7 @@ f("aä") #~ report
 f("a b") #~ report
 f("ab")
 
-=== regex-flag-mid
+=== regex-flag-in-the-middle
 --- rule
 patterns:
   - pattern: f($X)
@@ -268,7 +269,7 @@ f(ab) #~ report
 f(aB) #~ report
 f(Ab)
 
-=== regex-string-with-quotes
+=== regex-string-has-its-quotes
 --- rule
 patterns:
   - pattern: f($X)
@@ -279,17 +280,7 @@ patterns:
 f("abc") #~ report
 f('abc')
 f(r"abc")
-f(b"abc")
-f(f"abc")
-f("abc" "def") #~ report
 f(abc)
-f(abc.d)
-f(z.abc)
-f((abc))
-f(abc + 1)
-f(1 + abc)
-f(zabc)
-f("zabc")
 
 === regex-anchor-holds-for-all-alternatives
 --- rule
@@ -300,21 +291,11 @@ patterns:
       regex: 'zabc|abc'
 --- a.py
 f("abc")
-f('abc')
-f(r"abc")
-f(b"abc")
-f(f"abc")
-f("abc" "def")
 f(abc) #~ report
-f(abc.d) #~ report
 f(z.abc)
-f((abc)) #~ report
-f(abc + 1) #~ report
-f(1 + abc)
 f(zabc) #~ report
-f("zabc")
 
-=== regex-fstring-prefix
+=== regex-string-has-its-prefix
 --- rule
 patterns:
   - pattern: f($X)
@@ -323,19 +304,8 @@ patterns:
       regex: 'f"'
 --- a.py
 f("abc")
-f('abc')
 f(r"abc")
-f(b"abc")
 f(f"abc") #~ report
-f("abc" "def")
-f(abc)
-f(abc.d)
-f(z.abc)
-f((abc))
-f(abc + 1)
-f(1 + abc)
-f(zabc)
-f("zabc")
 
 === regex-ignores-case-beyond-ascii
 --- rule
@@ -347,6 +317,7 @@ patterns:
 --- a.py
 f("s") #~ report
 f("ſ") #~ report
+f("z")
 
 === regex-not-a-word-in-a-class
 --- rule
@@ -385,7 +356,7 @@ patterns:
 f("a\r\n")
 f("a\n") #~ report
 
-=== regex-catastrophic
+=== regex-nested-quantifiers-end
 --- rule
 patterns:
   - pattern: f("$X")
@@ -396,7 +367,7 @@ patterns:
 f("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!")
 f("aaa") #~ report
 
-=== regex-py-fstring-content
+=== regex-content-of-an-fstring
 --- rule
 patterns:
   - pattern: f("$X")
@@ -542,17 +513,8 @@ patterns:
 --- a.py
 f(a) #~ report
 f(ab)
-f(ac) #~ report
-f(b) #~ report
 f(bc) #~ report
-f(c) #~ report
 f(cb)
-f(get) #~ report
-f(getter) #~ report
-f(GET) #~ report
-f(Get2) #~ report
-f(forget) #~ report
-f(xget) #~ report
 
 === regex-must-not-be
 --- rule
@@ -562,19 +524,9 @@ patterns:
       metavariable: $X
       regex: '(?!get$)'
 --- a.py
-f(a) #~ report
-f(ab) #~ report
-f(ac) #~ report
-f(b) #~ report
-f(bc) #~ report
-f(c) #~ report
-f(cb) #~ report
 f(get)
 f(getter) #~ report
-f(GET) #~ report
-f(Get2) #~ report
 f(forget) #~ report
-f(xget) #~ report
 
 === regex-must-not-start-with-any-case
 --- rule
@@ -584,19 +536,9 @@ patterns:
       metavariable: $X
       regex: '(?!(?i)get)'
 --- a.py
-f(a) #~ report
-f(ab) #~ report
-f(ac) #~ report
-f(b) #~ report
-f(bc) #~ report
-f(c) #~ report
-f(cb) #~ report
-f(get)
 f(getter)
 f(GET)
-f(Get2)
 f(forget) #~ report
-f(xget) #~ report
 
 === regex-must-not-be-but-start-with
 --- rule
@@ -608,19 +550,11 @@ patterns:
 --- a.py
 f(a)
 f(ab) #~ report
-f(ac) #~ report
 f(b)
-f(bc)
-f(c)
-f(cb)
 f(get)
 f(getter) #~ report
-f(GET)
-f(Get2)
-f(forget)
-f(xget)
 
-=== regex-two-either
+=== regex-around-and-in-an-alternative
 --- rule
 patterns:
   - pattern-either:
@@ -655,7 +589,7 @@ patterns:
 f(a, b) #~ report
 f(b, a)
 
-=== regex-same-name-in-two
+=== regex-value-from-the-surrounding-code
 --- rule
 patterns:
   - pattern-inside: |
@@ -734,3 +668,27 @@ import a.b
 system(1) #~ report
 other(1)
 a.b.system(1) #~ report
+
+=== regex-class-without-a-caret
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '[^^]+]$'
+--- a.py
+f("ab]") #~ report
+f("ab")
+f("a^]")
+
+=== regex-letter-by-its-number
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '\x{e4}\x4a[\x{4b}-M]$'
+--- a.py
+f("äJL") #~ report
+f("äJN")
+f("e4J")

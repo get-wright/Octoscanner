@@ -32,3 +32,5 @@ pub const MAX_REGEX_BYTES: usize = 256 * 1024;
 /// What one expression may remember on one thread to be faster, in bytes. When this is full it
 /// starts again or becomes slower, but its answers stay the same.
 pub const MAX_REGEX_CACHE_BYTES: usize = 64 * 1024;
+/// Bytes of text for which a `metavariable-regex` uses one of the [`MAX_MATCH_STATES`].
+pub const REGEX_BYTES_PER_STATE: usize = 1024;

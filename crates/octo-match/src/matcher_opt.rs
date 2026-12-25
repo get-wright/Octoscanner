@@ -16,6 +16,7 @@ use crate::semantics::{
     metavariable_target, statement_alternatives, string_content_matches, template_base,
     wildcard_container_matches, written_around_children,
 };
+use octo_core::limits::REGEX_BYTES_PER_STATE;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
     IncompleteCode, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, RawSpecMatch,
@@ -579,8 +580,8 @@ impl<'a> OptRuleMatcher<'a> {
                     matches.retain(|hit| {
                         let bound = slot.and_then(|slot| hit.env.slots[slot as usize]);
                         bound.is_some_and(|bound| {
-                            // Many long texts take time as well, so each 1024 bytes are a step.
-                            let steps = 1 + ast.node_text(bound.node).len() / 1024;
+                            // Many long texts take time as well.
+                            let steps = 1 + ast.node_text(bound.node).len() / REGEX_BYTES_PER_STATE;
                             (0..steps).all(|_| self.tick()) && text_matches(ast, bound, regex)
                         })
                     });
