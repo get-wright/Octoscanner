@@ -1363,3 +1363,82 @@ def main():
     give = A.give
     sink(give(src())) #~ report
     A.step(src())
+
+=== assigned-method-is-found-by-constructors-and-super
+def quiet(self, x):
+    pass
+def loud(self, x):
+    sink(x) #~ report
+class Base:
+    def __init__(self, x):
+        sink(x) #~ report
+    def show(self, x):
+        sink(x) #~ report
+class Middle(Base):
+    __init__ = Base.__init__
+    show = Base.show
+class Inherits(Middle):
+    pass
+class Calls(Middle):
+    def __init__(self):
+        super().__init__(src())
+    def run(self):
+        super().show(src())
+class Loud:
+    __init__ = loud
+def main():
+    Inherits(src())
+    Calls().run()
+    Loud(src())
+
+=== assigned-constructor-hides-that-of-the-base-class
+def quiet(self, x):
+    pass
+class Base:
+    def __init__(self, x):
+        sink(x)
+class Child(Base):
+    __init__ = quiet
+class Sub(Child):
+    def __init__(self, x):
+        super().__init__(x)
+def main():
+    Base("ok")
+    Child(src())
+    Sub(src())
+
+=== method-that-a-branch-may-replace
+def quiet(self, x):
+    pass
+class Base:
+    def step(self, x):
+        sink(x) #~ report
+    def show(self, x):
+        sink(x) #~ report
+class Child(Base):
+    step: object
+    if Base is None:
+        step = quiet
+        show = quiet
+def main():
+    c = Child()
+    c.step(src())
+    Child().show(src())
+
+=== classes-that-take-a-method-from-each-other
+class A:
+    def show(self, x):
+        sink(x) #~ report
+class B:
+    show = A.show
+class C:
+    show = B.show
+def main():
+    C().show(src())
+class D:
+    show = None
+class E:
+    show = D.show
+D.show = E.show
+class D:
+    show = E.show

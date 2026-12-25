@@ -15,7 +15,7 @@ use crate::chain::subtree;
 use crate::names::{
     Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star,
 };
-use crate::python_cfg::{assigns, is_annotation, is_filled_literal};
+use crate::python_cfg::{assignment_parts, assigns, is_annotation, is_filled_literal};
 use crate::python_index::{
     PyImport, dotted_expr_name, import_statement, imported_names, named_defaults,
 };
@@ -1701,8 +1701,10 @@ impl<'a> Resolver<'a> {
     /// The names that `body` assigns outside of any branch, which may leave what a base class has.
     fn surely_assigned(&self, body: AstNodeId) -> FxHashSet<&'a str> {
         let statements = self.ast.child_ids(body).iter();
+        let assignments = statements.filter(|&&id| self.ast.node(id).kind == AstNodeKind::Assign);
         let mut bindings = Vec::new();
-        for &id in statements.filter(|&&id| self.ast.node(id).kind == AstNodeKind::Assign) {
+        // `a: int` has no value.
+        for &id in assignments.filter(|&&id| assignment_parts(self.ast, id).1.is_some()) {
             self.bindings(id, &mut bindings);
         }
         let names = bindings.iter().filter_map(|binding| match binding {

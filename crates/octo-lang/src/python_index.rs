@@ -1446,6 +1446,7 @@ fn resolve_file_calls_with_resolver(
                         var_classes: &var_classes,
                         outer_classes: &classes_in_file,
                         max_poly,
+                        steps: MAX_CLASS_STEPS,
                     };
                     let leads = objects.leads(s.file_id, callee_name, resolver);
                     let found: Vec<ClassId> = classes_of(&leads).collect();
@@ -1493,6 +1494,7 @@ fn resolve_file_calls_with_resolver(
                 var_classes: &var_classes,
                 outer_classes: &classes_in_file,
                 max_poly,
+                steps: MAX_CLASS_STEPS,
             },
             guessed_vars: &guessed_vars,
         };
@@ -1907,25 +1909,30 @@ struct Objects<'a> {
     /// Those of the functions before this one in the file, among them the functions around it.
     outer_classes: &'a FxHashMap<SymbolId, BTreeSet<ClassId>>,
     max_poly: usize,
+    /// How many assignments in classes may lead from one to the next, as they may form a circle.
+    steps: usize,
 }
+
+const MAX_CLASS_STEPS: usize = 4;
 
 impl Objects<'_> {
     /// The methods called `name` that an object of `class` may have; those of its base classes if
     /// `after` skips the class itself.
-    fn methods(&self, class: ClassId, name: &str, after: usize) -> Vec<FuncId> {
-        let mut found = Vec::new();
-        let has_name =
-            |class: &&GlobalClassInfo| class.methods.contains_key(name) || class.assigns(name);
-        for order in &self.method_orders[&class].orders {
-            let mut classes = order.iter().skip(after).map(|class| &self.classes[class.0]);
-            let owner = classes.find(has_name);
-            if let Some(method) = owner.and_then(|owner| owner.method(name))
-                && !found.contains(&method)
-            {
-                found.push(method);
-            }
-        }
-        found
+    fn methods(
+        &self,
+        class: ClassId,
+        name: &str,
+        after: usize,
+        resolver: &mut PyResolver<'_>,
+    ) -> Vec<FuncId> {
+        let owners = self.owners(&[class], name, after);
+        let members = self.members(owners, name, true, resolver);
+        let methods = members.iter().filter_map(|lead| match lead.target {
+            Some(ResolvedEntity::Method(method)) => Some(method),
+            _ => None,
+        });
+        let methods: BTreeSet<FuncId> = methods.collect();
+        methods.into_iter().collect()
     }
 
     /// The object that `lead` reads something from, by its possible classes, and what is read.
@@ -1958,17 +1965,20 @@ impl Objects<'_> {
         let mut leads = Vec::new();
         if let Some(ResolvedEntity::ClassAttribute(class, name)) = &lead.target {
             if !self.is_method(*class, name) {
-                leads = self.members(&[*class], name, false, resolver);
+                let owners = self.owners(&[*class], name, 0);
+                leads = self.members(owners, name, false, resolver);
             }
         } else if let Some((classes, name)) = self.object(&lead).filter(|_| lead.target.is_none()) {
             for class in classes {
                 if self.is_method(*class, name) {
                     if is_held {
-                        leads.append(&mut self.members(&[*class], name, true, resolver));
+                        let owners = self.owners(&[*class], name, 0);
+                        leads.append(&mut self.members(owners, name, true, resolver));
                     }
                 } else if self.member_names.assigned.contains(name) {
                     let classes = &self.member_names.subclasses[class];
-                    leads.append(&mut self.members(classes, name, true, resolver));
+                    let owners = self.owners(classes, name, 0);
+                    leads.append(&mut self.members(owners, name, true, resolver));
                 }
             }
         }
@@ -1978,21 +1988,23 @@ impl Objects<'_> {
         leads
     }
 
-    /// What `name` stands for if it is read from one of `classes`, or from an object of one
-    /// (`is_object`).
+    /// What the `owners` of `name` bind it to, read from a class or from an object (`is_object`).
     fn members(
         &self,
-        classes: &[ClassId],
+        owners: BTreeSet<ClassId>,
         name: &str,
         is_object: bool,
         resolver: &mut PyResolver<'_>,
     ) -> Vec<Lead> {
         let mut leads = Vec::new();
-        for owner in self.owners(classes, name) {
+        for owner in owners {
             let owner = &self.classes[owner.0];
             if let Some(method) = owner.method(name) {
                 let method = Some(ResolvedEntity::Method(method));
-                leads.push(Lead::new(name, Origin::Other(Other::Module), method));
+                // What is read from a class still stands for the method itself.
+                if is_object {
+                    leads.push(Lead::new(name, Origin::Other(Other::Module), method));
+                }
                 continue;
             }
             for value in &owner.attributes[name].values {
@@ -2003,8 +2015,9 @@ impl Objects<'_> {
                 for lead in resolver.leads(owner.file, value) {
                     let mut functions = match &lead.target {
                         Some(ResolvedEntity::Func(function)) => vec![*function],
-                        Some(ResolvedEntity::ClassAttribute(class, name)) => {
-                            self.methods(*class, name, 0)
+                        Some(ResolvedEntity::ClassAttribute(class, name)) if self.steps > 0 => {
+                            let steps = self.steps - 1;
+                            Objects { steps, ..*self }.methods(*class, name, 0, resolver)
                         }
                         _ => Vec::new(),
                     };
@@ -2028,27 +2041,32 @@ impl Objects<'_> {
 
     /// Whether what an object of `class` has by that name is a method.
     fn is_method(&self, class: ClassId, name: &str) -> bool {
-        let owners = self.owners(&[class], name);
+        let owners = self.owners(&[class], name, 0);
         let has_method = |owner: &ClassId| self.classes[owner.0].method(name).is_some();
         !owners.is_empty() && owners.iter().all(has_method)
     }
 
-    /// The classes that give an object of one of `classes` the name, with a method or an assignment.
-    /// If one has both, the assignment may be `show = cached(show)`, and the method counts.
-    fn owners(&self, classes: &[ClassId], name: &str) -> BTreeSet<ClassId> {
+    /// The classes that may give an object of one of `classes` the name: those on the way to the
+    /// first that surely has it, by a method or an assignment.
+    fn owners(&self, classes: &[ClassId], name: &str, after: usize) -> BTreeSet<ClassId> {
+        let mut owners = BTreeSet::new();
         let members = self.member_names;
         if !members.assigned.contains(name) && !members.methods.contains(name) {
-            return BTreeSet::new();
+            return owners;
         }
-        let has_name = |class: &&ClassId| {
-            let class = &self.classes[class.0];
-            class.methods.contains_key(name) || class.attributes.contains_key(name)
-        };
-        let orders = classes.iter().flat_map(|c| &self.method_orders[c].orders);
-        orders
-            .filter_map(|order| order.iter().find(has_name))
-            .copied()
-            .collect()
+        for order in classes.iter().flat_map(|c| &self.method_orders[c].orders) {
+            for &id in order.iter().skip(after) {
+                let class = &self.classes[id.0];
+                let is_sure = class.methods.contains_key(name) || class.assigns(name);
+                if is_sure || class.attributes.contains_key(name) {
+                    owners.insert(id);
+                }
+                if is_sure {
+                    break;
+                }
+            }
+        }
+        owners
     }
 }
 
@@ -2255,10 +2273,11 @@ fn resolve_on_created(
         return None;
     };
     if ctx.objects.is_method(class, method) {
-        let methods = ctx.objects.methods(class, method, 0);
+        let methods = ctx.objects.methods(class, method, 0, resolver);
         return Some(vec![(CallResolution::Resolved(methods), SelfArg::Bound)]);
     }
-    let assigned = ctx.objects.members(&[class], method, true, resolver);
+    let owners = ctx.objects.owners(&[class], method, 0);
+    let assigned = ctx.objects.members(owners, method, true, resolver);
     let targets = assigned.iter().filter_map(|lead| lead.target.as_ref());
     let targets = targets.take(ctx.objects.max_poly);
     let mut found: Vec<_> = targets
@@ -2328,7 +2347,7 @@ fn resolve_call_site(
         && let Some(method) = call.method_name.as_deref()
         && let Some(class) = ctx.current_class
     {
-        let methods = ctx.objects.methods(class, method, 1);
+        let methods = ctx.objects.methods(class, method, 1, resolver);
         if !methods.is_empty() {
             return (CallResolution::Resolved(methods), SelfArg::Bound);
         }
@@ -2345,9 +2364,11 @@ fn resolve_call_site(
         && call.receiver_is_self_attr.is_none()
         && let Some(classes) = ctx.objects.var_classes.get(&variable)
     {
-        let methods = classes
+        // What a class assigns is a lead of its own, as it may be something else as well.
+        let classes = classes
             .iter()
-            .flat_map(|&class| ctx.objects.methods(class, method, 0));
+            .filter(|&&class| ctx.objects.is_method(class, method));
+        let methods = classes.flat_map(|&class| ctx.objects.methods(class, method, 0, resolver));
         let methods: BTreeSet<FuncId> = methods.collect();
         let targets: Vec<FuncId> = methods.into_iter().collect();
         if targets.len() == 1 {
@@ -2395,7 +2416,10 @@ fn entity_to_call_resolution(
             (CallResolution::Resolved(vec![*function]), self_arg)
         }
         ResolvedEntity::Class(class) => {
-            let constructors = ctx.objects.methods(*class, "__init__", 0);
+            let constructors = ctx.objects.methods(*class, "__init__", 0, resolver);
+            if constructors.is_empty() && !ctx.objects.owners(&[*class], "__init__", 0).is_empty() {
+                return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
+            }
             let self_arg = match constructors[..] {
                 [] => SelfArg::None,
                 _ => SelfArg::Created,
@@ -2404,7 +2428,7 @@ fn entity_to_call_resolution(
         }
         // A direct class attribute call does NOT bind `self`, but a class method gets the class.
         ResolvedEntity::ClassAttribute(class, name) => {
-            let methods = ctx.objects.methods(*class, name, 0);
+            let methods = ctx.objects.methods(*class, name, 0, resolver);
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
