@@ -18,6 +18,10 @@ use crate::scan::{
     normalize_slashes, raw_taint_finding, record_incomplete, remap_tu_headers, unanalyzed_in_all,
     visit_lost_batch,
 };
+use crate::solve::{
+    BoundFile, LostTaint, RawFile, cfgs_by_function, solve_bound_rules, solve_each, solve_rules,
+    worker_pool,
+};
 use octo_core::{
     ByteSpan, CallableId, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
     IncompleteCollector, IncompleteSiteKey, LanguageId, NormalizedAst, PathExistenceProbe,
@@ -41,10 +45,9 @@ use octo_match::{
     match_file_with_control, match_file_with_mode,
 };
 use octo_taint::{
-    BoundTaintSpecs, FileSpanMap, IncrementalRuleCache, IncrementalSolveInput,
-    IncrementalSolveStats, InterprocOutput, LibraryModelCatalog, LostTaintPass, TaintLimits,
-    bind_taint_specs, callee_first_file_batches, compute_relevant_funcs,
-    solve_taint_flows_incremental, solve_taint_rule, solve_taint_rule_with_bound_specs,
+    FileSpanMap, IncrementalRuleCache, IncrementalSolveInput, IncrementalSolveStats,
+    InterprocOutput, LibraryModelCatalog, LostTaintPass, TaintLimits, bind_taint_specs,
+    callee_first_file_batches, compute_relevant_funcs, solve_taint_flows_incremental,
     unanalyzed_matches,
 };
 use rayon::prelude::*;
@@ -857,12 +860,7 @@ impl WorkspaceEngine {
             .collect();
         let cache_cap = config.cache.max_bytes;
         let pool = (config.jobs > 1)
-            .then(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(config.jobs)
-                    .build()
-                    .ok()
-            })
+            .then(|| worker_pool(config.jobs).ok())
             .flatten();
 
         let mut engine = Self {
@@ -3013,14 +3011,10 @@ impl WorkspaceEngine {
                     }
                 }
 
-                let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
-                for (&fid, cfgs) in &transient_cfgs {
-                    for cfg in &cfgs.cfgs {
-                        if let Some(func_id) = self.program_model.func_id(fid, cfg.callable) {
-                            cfg_map.insert(func_id, cfg);
-                        }
-                    }
-                }
+                let cfg_map = cfgs_by_function(
+                    &self.program_model,
+                    transient_cfgs.iter().map(|(&fid, cfgs)| (fid, &**cfgs)),
+                );
                 let changed_span_refs: BTreeMap<FileId, (&FileSpanMap, &FileSpanMap)> =
                     changed_span_maps
                         .iter()
@@ -3085,13 +3079,7 @@ impl WorkspaceEngine {
                         solve_taint_flows_incremental(&solve_input, &mut job.cache);
                     (job.rule_name, job.rule_id, job.cache, tout, sstats)
                 };
-                let mut solved_rules = if jobs.len() > 1
-                    && let Some(pool) = self.pool.as_ref()
-                {
-                    pool.install(|| jobs.into_par_iter().map(solve_one).collect::<Vec<_>>())
-                } else {
-                    jobs.into_iter().map(solve_one).collect::<Vec<_>>()
-                };
+                let mut solved_rules = solve_each(self.pool.as_ref(), jobs, solve_one);
 
                 drop(transient_cfgs);
                 drop(transient_raw_specs);
@@ -3273,14 +3261,10 @@ impl WorkspaceEngine {
                     self.rule_meta_by_name.values().map(|m| (m.id, m)).collect();
                 let mut flat_specs_store: BTreeMap<FileId, Vec<RawSpecMatch>> = BTreeMap::new();
                 let mut spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = FxHashMap::default();
-                let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
                 for &fid in &go_fids {
                     if let Some(smap) = transient_specs.get(&fid) {
                         let flat: Vec<RawSpecMatch> =
                             smap.values().flat_map(|v| v.iter().copied()).collect();
-                        for s in &flat {
-                            rule_ids_set.insert(s.rule_id);
-                        }
                         spec_spans_by_file.insert(fid, flat.iter().map(|s| s.match_span).collect());
                         flat_specs_store.insert(fid, flat);
                     } else {
@@ -3292,31 +3276,20 @@ impl WorkspaceEngine {
                         self.go_program_model.incomplete.iter().copied(),
                         &spec_spans_by_file,
                     ));
-                let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
-                for (&fid, cfgs) in &transient_cfgs {
-                    for cfg in &cfgs.cfgs {
-                        if let Some(func_id) = self.go_program_model.func_id(fid, cfg.callable) {
-                            cfg_map.insert(func_id, cfg);
-                        }
-                    }
-                }
-                let raw_specs_by_file: BTreeMap<FileId, &[RawSpecMatch]> = flat_specs_store
+                let files: Vec<RawFile<'_>> = flat_specs_store
                     .iter()
-                    .map(|(&fid, v)| (fid, v.as_slice()))
-                    .collect();
-                let outputs: Vec<InterprocOutput> = rule_ids_set
-                    .into_iter()
-                    .map(|rid| {
-                        solve_taint_rule(
-                            &self.go_program_model,
-                            &cfg_map,
-                            &raw_specs_by_file,
-                            rid,
-                            &self.library_models_go,
-                            &taint_limits,
-                        )
+                    .filter_map(|(&fid, specs)| {
+                        Some((fid, &**transient_cfgs.get(&fid)?, specs.as_slice()))
                     })
                     .collect();
+                let outputs = solve_rules(
+                    self.pool.as_ref(),
+                    &self.go_program_model,
+                    &files,
+                    &self.library_models_go,
+                    LostTaint::FoundBySolve,
+                    &taint_limits,
+                );
                 if outputs.iter().any(|o| o.lost_taint_skipped) {
                     self.lost_taint_skipped.insert(LanguageId::Go);
                 }
@@ -3879,10 +3852,8 @@ impl WorkspaceEngine {
             return;
         }
 
-        let mut transient_cfgs: FxHashMap<FileId, FileCfgs> = FxHashMap::default();
-        let mut transient_bound: FxHashMap<FileId, TuSpecs> = FxHashMap::default();
+        let mut transient_files: Vec<(FileId, FileCfgs, TuSpecs, BTreeSet<RuleId>)> = Vec::new();
         let mut transient_summaries: Vec<IndexedFileSummary> = Vec::new();
-        let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
         let mut out_incomplete: Vec<HeaderIncompleteRecord> = Vec::new();
 
         for &fid in &fids {
@@ -4060,9 +4031,7 @@ impl WorkspaceEngine {
                     &mut bound_owned,
                     &resolve_fid,
                 );
-                rule_ids_set.extend(rule_ids);
-                transient_cfgs.insert(fid, cfgs_owned);
-                transient_bound.insert(fid, bound_owned);
+                transient_files.push((fid, cfgs_owned, bound_owned, rule_ids));
                 transient_summaries.push(summary);
             }
         }
@@ -4112,7 +4081,7 @@ impl WorkspaceEngine {
             file_paths_all.insert(fid, rel.clone());
         }
 
-        let lost = unanalyzed_in_all(transient_bound.values());
+        let lost = unanalyzed_in_all(transient_files.iter().map(|(_, _, specs, _)| specs));
         for site in model.incomplete.iter().copied().chain(lost) {
             let rel_path = file_paths_all.get(&site.file).cloned().unwrap_or_default();
             out_incomplete.push(HeaderIncompleteRecord {
@@ -4123,43 +4092,19 @@ impl WorkspaceEngine {
             });
         }
 
-        let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
-        let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> =
-            BTreeMap::new();
-        for &fid in &fids {
-            if let (Some(cfgs), Some(bmap)) = (transient_cfgs.get(&fid), transient_bound.get(&fid))
-            {
-                for cfg in &cfgs.cfgs {
-                    if let Some(func_id) = model.func_id(fid, cfg.callable) {
-                        cfg_map.insert(func_id, cfg);
-                        for (&(cid, rid), bs) in &bmap.bound {
-                            if cid == cfg.callable {
-                                bound_by_rule.entry(rid).or_default().insert(func_id, bs);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let bound_files: Vec<BoundFile<'_>> = transient_files
+            .iter()
+            .map(|(fid, cfgs, specs, rule_ids)| (*fid, cfgs, specs, rule_ids))
+            .collect();
         let rule_meta_by_id: FxHashMap<RuleId, &CompiledRuleMeta> =
             self.rule_meta_by_name.values().map(|m| (m.id, m)).collect();
-        let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-        let empty_bound: BTreeMap<FuncId, &BoundTaintSpecs> = BTreeMap::new();
-        let outputs: Vec<InterprocOutput> = rule_ids_set
-            .into_iter()
-            .map(|rid| {
-                let prebound = bound_by_rule.get(&rid).unwrap_or(&empty_bound);
-                solve_taint_rule_with_bound_specs(
-                    &model,
-                    &cfg_map,
-                    prebound,
-                    &empty_raw_specs,
-                    rid,
-                    &self.library_models_c,
-                    taint_limits,
-                )
-            })
-            .collect();
+        let outputs = solve_bound_rules(
+            self.pool.as_ref(),
+            &model,
+            &bound_files,
+            &self.library_models_c,
+            taint_limits,
+        );
         if outputs.iter().any(|o| o.lost_taint_skipped) {
             self.lost_taint_skipped.insert(lang);
         }

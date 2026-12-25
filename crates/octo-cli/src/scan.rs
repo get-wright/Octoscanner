@@ -3,15 +3,18 @@ use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
 use crate::ignore_files::IgnoreRules;
+use crate::solve::{
+    BoundFile, LostTaint, RawFile, cfgs_by_function, solve_bound_rules, solve_each, solve_rules,
+    worker_pool,
+};
 use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use octo_core::{
-    ByteSpan, CallableId, FileCfgs, FileId, FuncId, FunctionCfg, IlNodeId, IncompleteCode,
-    IncompleteCollector, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst,
-    ProgramModel, RawFinding, RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId,
-    RuleMode, TaintClauseKind, TraceStepKind, build_scan_report, classify_exit_code, render_human,
-    render_json, render_sarif,
+    ByteSpan, CallableId, FileCfgs, FileId, FuncId, IlNodeId, IncompleteCode, IncompleteCollector,
+    IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, ProgramModel, RawFinding,
+    RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId, RuleMode, TaintClauseKind,
+    TraceStepKind, build_scan_report, classify_exit_code, render_human, render_json, render_sarif,
 };
 use octo_lang::{
     CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
@@ -30,8 +33,7 @@ use octo_match::{
 use octo_taint::{
     BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
     TaintLimits, bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches,
-    compute_lost_scope, compute_relevant_funcs, solve_taint_flows, solve_taint_rule,
-    solve_taint_rule_with_bound_specs, unanalyzed_matches, unanalyzed_matches_by_role,
+    compute_lost_scope, compute_relevant_funcs, unanalyzed_matches, unanalyzed_matches_by_role,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -695,13 +697,11 @@ pub(crate) fn remap_tu_headers(
     }
 }
 
-type PreboundFileRef<'a> = (FileId, &'a FileCfgs, &'a TuSpecs, &'a BTreeSet<RuleId>);
-
 #[allow(clippy::too_many_arguments)]
 fn solve_and_materialize_prebound(
     pool: &rayon::ThreadPool,
     program_model: &ProgramModel,
-    files: &[PreboundFileRef<'_>],
+    files: &[BoundFile<'_>],
     models: &LibraryModelCatalog,
     taint_limits: &TaintLimits<'_>,
     rule_meta_map: &FxHashMap<RuleId, CompiledRuleMeta>,
@@ -721,47 +721,7 @@ fn solve_and_materialize_prebound(
         false,
     );
 
-    let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
-    let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-    let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
-    let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> = BTreeMap::new();
-
-    for &(file_id, cfgs, specs, rids) in files {
-        for &rid in rids {
-            rule_ids_set.insert(rid);
-        }
-        for cfg in &cfgs.cfgs {
-            if let Some(fid) = program_model.func_id(file_id, cfg.callable) {
-                cfg_map.insert(fid, cfg);
-                for (&(cid, rid), bs) in &specs.bound {
-                    if cid == cfg.callable {
-                        bound_by_rule.entry(rid).or_default().insert(fid, bs);
-                    }
-                }
-            }
-        }
-    }
-
-    let rule_ids: Vec<RuleId> = rule_ids_set.into_iter().collect();
-    let empty_bound: BTreeMap<FuncId, &BoundTaintSpecs> = BTreeMap::new();
-    let outputs: Vec<_> = pool.install(|| {
-        rule_ids
-            .par_iter()
-            .map(|&rule_id| {
-                let prebound = bound_by_rule.get(&rule_id).unwrap_or(&empty_bound);
-                solve_taint_rule_with_bound_specs(
-                    program_model,
-                    &cfg_map,
-                    prebound,
-                    &empty_raw_specs,
-                    rule_id,
-                    models,
-                    taint_limits,
-                )
-            })
-            .collect()
-    });
-
+    let outputs = solve_bound_rules(Some(pool), program_model, files, models, taint_limits);
     *interproc_acc.lost_taint_skipped |= outputs.iter().any(|o| o.lost_taint_skipped);
     materialize_interproc_findings(
         outputs,
@@ -1060,10 +1020,7 @@ pub fn run_scan_with_cfg_threshold(
         );
     }
 
-    let pool = match rayon::ThreadPoolBuilder::new()
-        .num_threads(config.jobs)
-        .build()
-    {
+    let pool = match worker_pool(config.jobs) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("error: failed to create worker pool: {err}");
@@ -2948,14 +2905,7 @@ pub(crate) fn visit_lost_batch<'a>(
     raw_specs: &FxHashMap<FileId, &[RawSpecMatch]>,
     pool: Option<&rayon::ThreadPool>,
 ) {
-    let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
-    for (file_id, cfgs) in files {
-        for cfg in &cfgs.cfgs {
-            if let Some(fid) = program_model.func_id(file_id, cfg.callable) {
-                cfg_map.insert(fid, cfg);
-            }
-        }
-    }
+    let cfg_map = cfgs_by_function(program_model, files);
     let visit = |(rule_id, pass): &mut (RuleId, LostTaintPass<'_>)| {
         let bound: BTreeMap<FuncId, BoundTaintSpecs> = cfg_map
             .iter()
@@ -2971,25 +2921,13 @@ pub(crate) fn visit_lost_batch<'a>(
         let bound = bound.iter().map(|(&fid, b)| (fid, b)).collect();
         pass.visit(&cfg_map, &bound);
     };
-    match pool {
-        Some(pool) => pool.install(|| passes.par_iter_mut().for_each(visit)),
-        None => passes.iter_mut().for_each(visit),
-    }
-}
-
-/// Who runs the lost-taint pass of a solve.
-#[derive(Copy, Clone)]
-enum LostTaint {
-    /// The solve, over the CFGs it is given.
-    FoundBySolve,
-    /// The caller, because those are only the CFGs of the source-to-sink flows.
-    FoundByCaller,
+    solve_each(pool, passes.iter_mut().collect(), visit);
 }
 
 fn solve_and_collect_interproc_with_all_specs(
     ctx: &InterprocRunCtx<'_>,
     program_model: &ProgramModel,
-    entries: &[(FileId, &FileCfgs, &[RawSpecMatch])],
+    entries: &[RawFile<'_>],
     all_raw_specs: &[(FileId, &[RawSpecMatch])],
     library_models: &LibraryModelCatalog,
     lost: LostTaint,
@@ -3005,45 +2943,14 @@ fn solve_and_collect_interproc_with_all_specs(
     );
     record_incomplete(acc.all_incomplete, filtered_incomplete, false);
 
-    let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
-    let mut raw_specs_by_file: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-    let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
-
-    for &(file_id, raw_specs) in all_raw_specs {
-        raw_specs_by_file.insert(file_id, raw_specs);
-    }
-    for &(file_id, cfgs, raw_specs) in entries {
-        for spec in raw_specs {
-            rule_ids_set.insert(spec.rule_id);
-        }
-        for cfg in &cfgs.cfgs {
-            if let Some(fid) = program_model.func_id(file_id, cfg.callable) {
-                cfg_map.insert(fid, cfg);
-            }
-        }
-    }
-
-    let rule_ids: Vec<RuleId> = rule_ids_set.into_iter().collect();
-    let taint_outputs: Vec<_> = ctx.pool.install(|| {
-        rule_ids
-            .par_iter()
-            .map(|&rule_id| {
-                let solve = match lost {
-                    LostTaint::FoundBySolve => solve_taint_rule,
-                    LostTaint::FoundByCaller => solve_taint_flows,
-                };
-                solve(
-                    program_model,
-                    &cfg_map,
-                    &raw_specs_by_file,
-                    rule_id,
-                    library_models,
-                    ctx.taint_limits,
-                )
-            })
-            .collect()
-    });
-
+    let taint_outputs = solve_rules(
+        Some(ctx.pool),
+        program_model,
+        entries,
+        library_models,
+        lost,
+        ctx.taint_limits,
+    );
     *acc.lost_taint_skipped |= taint_outputs.iter().any(|o| o.lost_taint_skipped);
     materialize_interproc_findings(
         taint_outputs,
