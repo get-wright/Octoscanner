@@ -159,9 +159,11 @@ fn rewrite(part: &str, ignores_case: bool) -> Result<String, Part<'_>> {
                     return Err((at, operator));
                 }
                 let (next, after) = split_character(rest);
-                out += &match next.starts_with('\\') {
-                    true => rewrite_escape(next, true, ignores_case).ok_or((at, next))?,
-                    false => next.to_string(),
+                out += &match next.as_bytes()[0] {
+                    b'\\' => rewrite_escape(next, true, ignores_case).ok_or((at, next))?,
+                    // At the start it is a character. The crate starts no range like `[]-a]` with it.
+                    b']' if !after.is_empty() => "\\]".to_string(),
+                    _ => next.to_string(),
                 };
                 rest = after;
             }

@@ -360,6 +360,20 @@ f("ä") #~ report
 f("a")
 f("-") #~ report
 
+=== regex-range-from-a-bracket
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '[]-a]'
+--- a.py
+f("]") #~ report
+f("_") #~ report
+f("a") #~ report
+f("-")
+f("b")
+
 === regex-dollar-after-carriage-return
 --- rule
 patterns:
