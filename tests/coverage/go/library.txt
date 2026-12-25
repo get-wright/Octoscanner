@@ -331,6 +331,79 @@ func f() {
 	sink(y.Name) //~ report
 }
 
+=== pointer-given-to-unknown-code-after-ways-meet
+package m
+
+import "encoding/json"
+
+type options struct{ Name string }
+
+func text(name string) []byte { return []byte(`{"Name": "` + name + `"}`) }
+
+func show(p **options) { println((*p).Name) }
+
+func branch(isOn bool) {
+	var x, y options
+	p := &x
+	func() { show(&p) }()
+	if isOn {
+		y.Name = "a"
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(p.Name) //~ report
+	sink(y.Name)
+}
+
+func inOneWay(isOn bool) {
+	var x options
+	p := &x
+	if isOn {
+		func() { show(&p) }()
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+}
+
+func loop() {
+	var x, y options
+	p := &x
+	print := func() { show(&p) }
+	for i := 0; i < 2; i++ {
+		print()
+		y.Name = "a"
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(y.Name)
+}
+
+func moved(isOn bool) {
+	var x, y, z options
+	p := &x
+	func() { show(&p) }()
+	if isOn {
+		p = &y
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(y.Name) //~ report
+	p = &z
+	json.Unmarshal(text("ok"), p)
+	sink(z.Name)
+}
+
+func inLiteral() {
+	var x, y options
+	p, q := &x, &y
+	func() {
+		json.Unmarshal(text(src()), p)
+		json.Unmarshal(text("ok"), q)
+	}()
+	sink(x.Name) //~ report
+	sink(y.Name)
+}
+
 === sscanf
 package m
 

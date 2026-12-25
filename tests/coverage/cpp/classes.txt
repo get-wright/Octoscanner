@@ -227,7 +227,7 @@ int main() {
     char *z = src();
     A a(z);
     sink(a.v); //~ report
-    sink(a.w); //~ clean, gap #33
+    sink(a.w);
 }
 
 === constructor-second-argument
@@ -237,7 +237,7 @@ struct O {
 };
 int main() {
     O o("x", src());
-    sink(o.q); //~ report, gap #33
+    sink(o.q); //~ report
 }
 
 === constructor-first-of-two
@@ -272,7 +272,7 @@ int main() {
 
 === constructor-sinks-argument
 struct O {
-    O(std::string a, std::string b) { sink(b); } //~ report, gap #33
+    O(std::string a, std::string b) { sink(b); } //~ report
 };
 int main() {
     O o("x", src());
@@ -286,7 +286,7 @@ struct O {
 };
 int main() {
     O o("x", src());
-    sink(o.q); //~ report, gap #33
+    sink(o.q); //~ report
     sink(o.p);
 }
 
@@ -1336,6 +1336,192 @@ int main() {
     take(k);
 }
 
+=== method-of-a-base-class-and-one-that-hides-it
+struct Base {
+    void f(const char *a, int n) { sink(a); }
+    void g(const char *a, int n) { sink(a); } //~ report
+};
+struct Hides : Base {
+    void f(const char *a, double n) { sink(a); } //~ report
+};
+struct Shows : Base {
+    using Base::g;
+    void g(const char *a, double n) { sink(a); }
+};
+int main() {
+    Hides hides;
+    hides.f(src(), 1);
+    hides.Base::f("x", 1);
+    Shows shows;
+    shows.g(src(), 1);
+    shows.g("x", 1.5);
+}
+
+=== virtual-method-and-another-of-its-name
+struct Base {
+    virtual void f(const char *a) = 0;
+};
+struct Override : Base {
+    void f(const char *a) override { sink(a); } //~ report
+};
+struct Other : Base {
+    void f(const char *a) override {}
+    void f(const std::string &a) { sink(a); }
+};
+int main() {
+    Override object;
+    Other other;
+    other.f(std::string("x"));
+    Base *base = &object;
+    const char *text = src();
+    base->f(text);
+}
+
+=== copy-is-no-conversion
+struct Row {
+    const char *v = "";
+    Row() {}
+    Row(const char *a) : v("x") { sink(a); }
+};
+struct Wide : Row {};
+int main() {
+    Row a;
+    a.v = src();
+    Row b(a);
+    Wide c;
+    c.v = src();
+    Row d(c);
+    Row e("x");
+    sink(b.v); //~ report
+    sink(d.v); //~ report
+}
+
+=== constructor-with-a-default-argument
+struct Row {
+    std::string v;
+    Row(std::string a, int n = 0) : v(a) {}
+};
+int main() {
+    char *text = src();
+    Row a{text}, b{"x"};
+    sink(a.v); //~ report
+    sink(b.v);
+}
+
+=== overload-in-a-subclass-of-an-inherited-virtual-method
+struct Base {
+    virtual void f(const std::string &a) { sink(a); } //~ report
+};
+struct Middle : Base {};
+struct Sub : Middle {
+    virtual void f(int n) { sink(n); }
+};
+int main() {
+    Middle object;
+    std::string text = src();
+    object.f(text);
+    Sub sub;
+    sub.f(1);
+}
+
+=== using-of-a-method-inherited-twice
+struct First {
+    void f(const std::string &a) { sink(a); } //~ report
+};
+struct Second : First {};
+struct Third : Second {
+    using Second::f;
+    void f(int n) { sink(n); }
+};
+int main() {
+    Third object;
+    std::string text = src();
+    object.f(text);
+    object.f(1);
+}
+
+=== overload-for-the-base-class-of-an-argument
+struct Shape { std::string name; };
+struct Circle : Shape {};
+struct Text { std::string name; };
+struct Visitor {
+    virtual void visit(const Shape &a) { sink(a.name); } //~ report
+    virtual void visit(const Text &a) { sink(a.name); }
+};
+int main() {
+    Circle circle;
+    circle.name = src();
+    Visitor visitor;
+    visitor.visit(circle);
+    visitor.visit(Text());
+}
+
+=== copy-through-a-template-constructor
+struct Any {
+    std::string v;
+    Any() {}
+    template <class T> Any(T &a) : v("x") { sink(a.v); } //~ report
+};
+int main() {
+    Any a;
+    a.v = src();
+    Any b(a);
+    sink(b.v);
+}
+
+=== override-that-does-not-repeat-a-default
+struct Base {
+    virtual void f(const char *a, int n = 0) {}
+    virtual ~Base() {}
+};
+struct Sub : Base {
+    void f(const char *a, int n) override { sink(a); } //~ report
+    void f(const char *a) { sink(a); }
+};
+int main() {
+    Sub sub;
+    Base &object = sub;
+    object.f(src());
+    sub.f("x");
+}
+
+=== using-of-the-method-of-one-base
+struct First {
+    void f(int n, const char *a) { sink(a); }
+};
+struct Second {
+    void f(int n, const char *a) { sink(a); } //~ report
+    void f(double n, const char *a) { sink(a); }
+};
+struct Both : First, Second {
+    using Second::f;
+    void f(double n, const char *a) {}
+};
+int main() {
+    Both object;
+    object.f(1, src());
+    object.f(1.5, src());
+    First().f(1, "x");
+    Second().f(1.5, "x");
+}
+
+=== overload-that-the-base-only-declares
+struct Base {
+    void f(const char *a, int n) { sink(a); }
+    virtual void f(const char *a) = 0;
+    virtual ~Base() {}
+};
+struct Sub : Base {
+    using Base::f;
+    void f(const char *a) override { sink(a); } //~ report
+};
+int main() {
+    Sub sub;
+    Base &object = sub;
+    object.f(src());
+    object.f("x", 1);
+}
+
 === destructor-of-variables-with-attributes
 struct Guard {
     char *value;
@@ -1485,4 +1671,46 @@ int main() {
     Row copy(local);
     sink(alias.v); //~ report
     sink(alone.v); //~ report
+}
+
+=== override-with-another-spelling-of-a-type
+struct Base {
+    virtual void f(const char *a, unsigned n = 0) {}
+    virtual void f(const char *a, long n) { sink(a); }
+    virtual void g(const char *a, short n = 0) {}
+    virtual ~Base() {}
+};
+struct Sub : Base {
+    void f(const char *a, unsigned int n) override { sink(a); } //~ report
+    void f(const char *a, long int n) override { sink(a); }
+    void g(char const *a, signed short int n) override { sink(a); } //~ report
+};
+int main() {
+    Sub sub;
+    Base &object = sub;
+    unsigned one = 1;
+    object.f(src(), one);
+    object.g(src());
+    object.f("x", 1L);
+    object.Base::f("x", 1L);
+}
+
+=== method-without-const-is-no-override
+struct Base {
+    virtual void f(const char *a, int n = 0) const { sink(a); } //~ report
+    virtual ~Base() {}
+};
+struct Sub : Base {
+    void f(const char *a, int n) { sink(a); }
+};
+struct Other : Base {
+    void f(const char *a, int n) const override { sink(a); } //~ report
+};
+int main() {
+    Sub sub;
+    Other other;
+    Base &object = sub, &second = other;
+    object.f(src());
+    second.f(src());
+    sub.f("x", 1);
 }

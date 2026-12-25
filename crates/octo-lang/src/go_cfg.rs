@@ -966,7 +966,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     .certain()
                     .filter(|&pointer| self.may_move_unseen(pointer));
                 for pointer in movable.collect::<Vec<_>>() {
-                    joined.set_uncertain(pointer);
+                    joined.doubt_which(pointer);
                 }
                 joined
             }
