@@ -3435,6 +3435,43 @@ fn a_call_that_needs_a_conversion_is_reported_if_it_stays_open() {
             "f((char *)src())",
             true,
         ),
+        // `Size` may be another name for `unsigned`.
+        (
+            "struct A { virtual void f(char *a, Size n) {} };\nstruct B : A { void f(char *a, unsigned n) {} };",
+            "B b; A &a = b; a.f(src(), 1)",
+            true,
+        ),
+        (
+            "struct A { virtual void f(char *a, long n) {} };\nstruct B : A { void f(char *a, unsigned n) {} };",
+            "B b; A &a = b; a.f(src(), 1)",
+            false,
+        ),
+        (
+            "struct A { virtual void f(char *a, unsigned n) {} };\nstruct B : A { void f(char *a, unsigned int n) {} };",
+            "B b; A &a = b; a.f(src(), 1)",
+            false,
+        ),
+        (
+            "struct A { virtual void f(char *a) = 0; };\nstruct B : A { void f(char *a) {} };",
+            "B b; A &a = b; a.f(src())",
+            false,
+        ),
+        // The method that is meant has no body here.
+        (
+            "struct A { void f(const char *a) {} };\nstruct B : A { void f(const char *a); };",
+            "B b; b.f(src())",
+            true,
+        ),
+        (
+            "struct A { virtual void f(const char *a) {} };\nstruct B : A { void f(const char *a); };",
+            "B b; A &a = b; a.f(src())",
+            true,
+        ),
+        (
+            "struct A { virtual void f(const char *a) {} };\nstruct B : A { void f(const char *a) {} };",
+            "B b; A &a = b; a.f(src())",
+            false,
+        ),
         ("void f(const char *a, ...) {}", "f(src())", false),
         ("void f(const char *a, ...) {}", "f(\"x\", src())", true),
     ];
@@ -3442,7 +3479,8 @@ fn a_call_that_needs_a_conversion_is_reported_if_it_stays_open() {
         let code = format!("{declared}\nvoid g() {{ {call}; }}\nvoid h() {{ sink(1); }}\n");
         let files = [("a.cpp", code.as_str())];
         let gaps = scan(&rules, &files, &[REPORT]).gaps(&files);
-        let expected: &[&str] = if is_open { &[call] } else { &[] };
+        let last = call.rsplit("; ").next().unwrap();
+        let expected: &[&str] = if is_open { &[last] } else { &[] };
         assert_eq!(gaps, gap_sites("a.cpp", expected), "{declared}: {call}");
     }
 }

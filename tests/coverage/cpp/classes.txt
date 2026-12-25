@@ -1671,3 +1671,45 @@ int main() {
     sink(alias.v); //~ report
     sink(alone.v); //~ report
 }
+
+=== override-with-another-spelling-of-a-type
+struct Base {
+    virtual void f(const char *a, unsigned n = 0) {}
+    virtual void f(const char *a, long n) { sink(a); }
+    virtual void g(const char *a, short n = 0) {}
+    virtual ~Base() {}
+};
+struct Sub : Base {
+    void f(const char *a, unsigned int n) override { sink(a); } //~ report
+    void f(const char *a, long int n) override { sink(a); }
+    void g(char const *a, signed short int n) override { sink(a); } //~ report
+};
+int main() {
+    Sub sub;
+    Base &object = sub;
+    unsigned one = 1;
+    object.f(src(), one);
+    object.g(src());
+    object.f("x", 1L);
+    object.Base::f("x", 1L);
+}
+
+=== method-without-const-is-no-override
+struct Base {
+    virtual void f(const char *a, int n = 0) const { sink(a); } //~ report
+    virtual ~Base() {}
+};
+struct Sub : Base {
+    void f(const char *a, int n) { sink(a); }
+};
+struct Other : Base {
+    void f(const char *a, int n) const override { sink(a); } //~ report
+};
+int main() {
+    Sub sub;
+    Other other;
+    Base &object = sub, &second = other;
+    object.f(src());
+    second.f(src());
+    sub.f("x", 1);
+}

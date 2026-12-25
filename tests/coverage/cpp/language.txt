@@ -573,6 +573,6 @@ int main() {
     Derived derived;
     derived.set(text);
     std::string before = "> ";
-    sink(derived.show(before)); //~ report, gap #33
+    sink(derived.show(before)); //~ report
     sink(derived.show(3));
 }
