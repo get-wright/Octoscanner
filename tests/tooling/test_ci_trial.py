@@ -277,10 +277,15 @@ sys.exit({code})
         self.assertNotIn("| binary |", output)
 
     def test_a_setting_that_fails_sets_the_exit_code_and_leaves_the_others(self):
-        code, output = self.trial(self.scanner("good"), self.scanner("half", json_report()[:20]))
+        half_with_two_jobs = f"""
+if "--jobs" in sys.argv:
+    Path(sys.argv[sys.argv.index("--output") + 1]).write_text({json_report()[:20]!r})
+    sys.exit(1)
+"""
+        code, output = self.trial(self.scanner("old", body=half_with_two_jobs), options=("--jobs", "default,2"))
         self.assertEqual(code, 1)
         self.assertIn("| default | json | exit 1 |", output)
-        self.assertIn("| default | json | the report cannot be read", output)
+        self.assertIn("| 2 | json | the report cannot be read", output)
 
     def test_jobs_and_flags_after_two_dashes_reach_the_scanner(self):
         self.trial(self.scanner("old"), options=("--jobs", "default,2"), after=("--no-gitignore",))
@@ -296,6 +301,20 @@ sys.exit({code})
         self.assertEqual((started.count(str(old)), started.count(str(new))), (5, 5))
         self.assertEqual(started[:2], [str(old), str(new)])  # the warm-up of both comes first
 
+    def test_a_failed_warm_up_fails_its_binary_and_leaves_the_others(self):
+        dies_once = f"""
+if not Path({str(self.root / "warmed")!r}).exists():
+    Path({str(self.root / "warmed")!r}).touch()
+    print("died half way", file=sys.stderr)
+    sys.exit(2)
+"""
+        good, half = self.scanner("good"), self.scanner("half", body=dies_once)
+        code, output = self.trial(good, half)
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"| {good} | default | json | exit 1 |", output)
+        self.assertIn(f"| {half} | default | json | the warm-up failed: exit 2: died half way |", output)
+        self.assertEqual([argv[0] for argv in self.started()].count(str(half)), 1)
+
     def test_no_run_at_all_is_refused(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
             self.trial(self.scanner("old"), options=("--repeat", "0"))
@@ -306,14 +325,14 @@ sys.exit({code})
             self.trial(self.scanner("old"), options=("--memory-max", "1G"))
 
     def in_a_group(self, kills):
-        """A trial in a folder that stands for the cgroup; returns the limit it was given."""
+        """A trial in a folder that stands for the cgroup; `kills` are counted under a limit."""
         limits = []
         self.write("memory.peak", f"{300 * MIB}\n")
-        self.write("memory.events", f"oom_kill {kills}\n")
         self.write("memory.stat", "anon 0\nfile 0\n")
 
         def start(command, memory_max, errors):
             limits.append(memory_max)
+            self.write("memory.events", f"oom_kill {kills if memory_max else 0}\n")
             return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors), self.root
 
         # The anonymous memory is high only while the scanner runs.
@@ -326,7 +345,7 @@ show({80 * MIB}); time.sleep(0.3); show({10 * MIB})
         with patch.object(trial, "start_in_group", start):
             code, output = self.trial(self.scanner("old", json_report(degradation={"X": 4}), body=body),
                                       options=("--memory-max", "512M"), no_cgroup=None)
-        self.assertEqual(set(limits), {"512M"})
+        self.assertEqual(limits, [None, "512M"])  # the warm-up, then the measured run
         return code, output
 
     def test_the_numbers_of_the_group_are_shown_in_mib(self):

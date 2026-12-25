@@ -2,7 +2,8 @@
 """Measure a scan the way a CI job runs it: in a cgroup of its own, watched from outside.
 
 Every binary is run with every --jobs and --format. Each binary is first run once
-without being measured, which puts its program and the sources into the cache.
+without being measured and without --memory-max, which puts its program and the
+sources into the cache; if that run fails, so do all settings of the binary.
 
   run_ci_trial.py SOURCES --rules r.yaml --binary old --binary new --jobs default,1 -- --no-gitignore
 
@@ -305,21 +306,26 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="ci-trial-", dir=args.work_dir) as folder:
         report = Path(folder) / "report"
 
-        def scan(name, jobs, format):
+        def scan(name, jobs, format, memory_max):
             command = [binaries[name], "scan", "--format", format, "--output", str(report)]
             for rules in args.rules:
                 command += ["--rules", str(rules)]
             if jobs != "default":
                 command += ["--jobs", jobs]
-            return run_once([*command, *extra, str(args.sources)], report, format, args.memory_max, not no_cgroup)
+            return run_once([*command, *extra, str(args.sources)], report, format, memory_max, not no_cgroup)
 
-        # Not measured. Whoever reads a file into the cache first is charged for it.
+        # Not measured. Whoever reads a file into the cache first is charged for it, so a run
+        # that stops half way leaves a bill for the next. The limit must not stop this one.
+        broken = {}
         for name in binaries:
-            scan(name, jobs_wanted[0], formats[0])
+            failure = scan(name, jobs_wanted[0], formats[0], None)["failure"]
+            if failure:
+                broken[name] = {"failure": f"the warm-up failed: {failure}"}
         runs = [[] for _ in settings]
         for _ in range(args.repeat):
             for setting, results in zip(settings, runs):
-                results.append(scan(*setting))
+                if setting[0] not in broken:
+                    results.append(scan(*setting, args.memory_max))
 
     print(f"sources: {args.sources} ({count_source_files(args.sources)} source files); "
           f"rules: {', '.join(map(str, args.rules))}; scan flags: {' '.join(extra) or '-'}")
@@ -331,7 +337,8 @@ def main(argv: list[str] | None = None) -> int:
     if no_cgroup:
         print(f"NO CGROUP ({no_cgroup}): these are the numbers of the scanner process only, no memory kills")
     print()
-    return print_results(settings, [combine(results) for results in runs])
+    rows = [broken.get(setting[0]) or combine(results) for setting, results in zip(settings, runs)]
+    return print_results(settings, rows)
 
 
 if __name__ == "__main__":
