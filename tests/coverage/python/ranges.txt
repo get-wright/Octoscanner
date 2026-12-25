@@ -620,3 +620,49 @@ pattern-sinks:
 --- a.py
 run(lambda: sink(read(), 1)) #~ report
 run(lambda: sink(1, read()))
+
+=== range-function-as-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: "src()"
+pattern-sinks:
+  - patterns:
+      - pattern: "sink($X)"
+      - focus-metavariable: $X
+--- a.py
+sink(lambda: src())
+sink(lambda: log(src()))
+sink(src()) #~ report
+
+=== range-function-as-value-not-exact
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: "src()"
+pattern-sinks:
+  - exact: false
+    patterns:
+      - pattern: "sink($X)"
+      - focus-metavariable: $X
+--- a.py
+sink(lambda: src()) #~ report
+sink(lambda: log(src())) #~ report
+
+=== range-class-body-ellipsis
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: "src()"
+pattern-sinks:
+  - patterns:
+      - pattern: |
+          class $C(...):
+              ...
+              $V = $X
+              ...
+      - focus-metavariable: $X
+--- a.py
+class A:
+    def h(self):
+        y = src() #~ clean, gap no-issue: `...` in a class body reaches into methods
