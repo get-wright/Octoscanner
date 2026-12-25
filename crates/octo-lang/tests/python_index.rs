@@ -157,7 +157,7 @@ fn file_export_summary_is_zero_offset_for_adr_0005_early_cutoff() {
 }
 
 #[test]
-fn imported_missing_symbol_emits_precision_gap_while_builtins_and_closure_methods_are_honest() {
+fn imported_missing_symbol_and_global_statement_are_reported() {
     let f0: Arc<str> = Arc::from(
         r#"
 from missing_mod import missing_fn
@@ -191,14 +191,12 @@ def use_mut():
     let model =
         build_program_model_from_summaries(&inputs, &PythonIndexConfig::default(), &mut probe);
 
-    // `missing_fn(x)` must emit UnsupportedLanguageConstruct.
-    assert!(
-        model
-            .incomplete
-            .iter()
-            .any(|i| i.file == FileId(0) && i.code == IncompleteCode::UnsupportedLanguageConstruct)
-    );
-    // `m.bump()` (method with `global` mutation) must resolve to Unresolved.
+    // `missing_fn(x)` must emit UnsupportedLanguageConstruct, and so must `global count`.
+    for file in [FileId(0), FileId(1)] {
+        let mut sites = model.incomplete.iter().filter(|i| i.file == file);
+        assert!(sites.any(|i| i.code == IncompleteCode::UnsupportedLanguageConstruct));
+    }
+    // `m.bump()` is entered although the method has a `global` statement.
     let bump_fid = model
         .funcs
         .iter()
@@ -206,7 +204,7 @@ def use_mut():
         .unwrap()
         .id;
     assert!(
-        !model.call_graph.sites.values().any(
+        model.call_graph.sites.values().any(
             |m| matches!(&m.resolution, CallResolution::Resolved(ts) if ts.contains(&bump_fid))
         )
     );

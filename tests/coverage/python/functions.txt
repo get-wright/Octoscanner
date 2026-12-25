@@ -448,7 +448,7 @@ N = 0
 def f(x):
     global N
     N += 1
-    sink(x) #~ report, gap #24
+    sink(x) #~ report
 def g(x):
     global N
     N += 1
@@ -456,6 +456,45 @@ def g(x):
 def main():
     f(src())
     sink(g(src())) #~ report
+
+=== function-with-global-statement-keeps-what-it-is-given
+S = []
+def ext(x):
+    import json
+    return json.dumps(x)
+def f(x):
+    global S
+    S = [x]
+    return ext(x)
+def g(x):
+    global S
+    S = "ok"
+    return "ok"
+def main():
+    sink(f(src())) #~ report
+    sink(g(src()))
+
+=== method-with-global-statement
+N = 0
+class A:
+    def __init__(self, v):
+        global N
+        N += 1
+        self.v = v
+        self.w = "ok"
+    def get(self):
+        global N
+        N += 1
+        return self.v
+    @staticmethod
+    def show(x):
+        global N
+        N += 1
+        sink(x) #~ report
+def main():
+    a = A(src())
+    sink(a.get()) #~ report
+    A.show(src())
 
 === method-on-result-named-like-function
 def ext():
@@ -465,7 +504,7 @@ def get(q):
     return "fixed"
 def main():
     r = ext().get(src())
-    sink(r) #~ report, gap #24
+    sink(r) #~ report
 
 === method-on-result-named-like-sinking-function
 class E:
@@ -474,9 +513,36 @@ class E:
 def mk():
     return E()
 def run(q):
-    sink(q) #~ clean, gap #24
+    sink(q) 
 def main():
     mk().run(src())
+    run("ok")
+
+=== method-on-any-expression-named-like-function
+def upper(q):
+    return "fixed"
+def strip(q):
+    sink(q)
+def main():
+    s = src()
+    sink("a".join([s]).upper()) #~ report
+    sink((s + "a").upper()) #~ report
+    sink([s][0].upper()) #~ report
+    sink(f"{s}".upper()) #~ report
+    sink((s if s else "a").upper()) #~ report
+    (s + "a").strip()
+    f"{s}".strip()
+    strip("ok")
+
+=== method-on-new-object-named-like-function
+class E:
+    def run(self, x):
+        sink(x) #~ report
+        return "ok"
+def run(q):
+    sink(q)
+def main():
+    sink(E().run(src()))
     run("ok")
 
 === join-named-like-imported-function
@@ -485,8 +551,8 @@ import os.path as osp
 from b import join
 def main():
     r = ",".join([src()])
-    sink(r) #~ report, gap #24
-    sink("".strip().join([src()])) #~ report, gap #24
+    sink(r) #~ report
+    sink("".strip().join([src()])) #~ report
 --- b.py
 def join(x):
     return "a"
@@ -496,7 +562,184 @@ def handler(q):
     return "x"
 def main():
     handler = str
-    sink(handler(src())) #~ report, gap #24
+    sink(handler(src())) #~ report
+
+=== every-kind-of-local-hides-module-function
+class CM:
+    def __enter__(self): return str
+    def __exit__(self, *e): pass
+def handler(q):
+    sink(q)
+    return "x"
+def by_parameter(handler, x):
+    return handler(x)
+def by_loop(x):
+    for handler in [str]:
+        return handler(x)
+def by_with(x):
+    with CM() as handler:
+        return handler(x)
+def by_walrus(x):
+    if (handler := str):
+        return handler(x)
+def by_star(x):
+    a, *handler = 1, str
+    handler, = handler
+    return handler(x)
+def by_comprehension(x):
+    return [handler(x) for handler in [str]][0]
+def by_later_assignment(x):
+    try:
+        return handler(x)
+    except UnboundLocalError:
+        return "ok"
+    handler = str
+def by_enclosing(x):
+    handler = str
+    def inner():
+        return handler(x)
+    return inner()
+def main():
+    sink(by_parameter(str, src())) #~ report
+    sink(by_loop(src())) #~ report
+    sink(by_with(src())) #~ report
+    sink(by_walrus(src())) #~ report
+    sink(by_star(src())) #~ report
+    sink(by_comprehension(src())) #~ report
+    sink(by_later_assignment("ok"))
+    sink(by_enclosing(src())) #~ report
+    handler("ok")
+
+=== local-does-not-hide-module-function-elsewhere
+def handler(q):
+    return "x"
+def show(q):
+    sink(q) #~ report
+class A:
+    show = str
+    def run(self, x):
+        show(x)
+def f():
+    global handler
+    return handler(src())
+def main():
+    def other():
+        handler = str
+        return handler("a")
+    other()
+    sink(handler(src()))
+    A().run(src())
+    sink(f())
+
+=== local-hides-class
+class A:
+    def __init__(self, x): self.x = "ok"
+    def get(self): return "ok"
+def other(x):
+    import types
+    return types.SimpleNamespace(x=x, get=lambda: x)
+def main():
+    A = other
+    a = A(src())
+    sink(a.x) #~ report
+    sink(a.get()) #~ report
+    sink(A(src()).get()) #~ report
+def clean():
+    a = A(src())
+    sink(a.x)
+    sink(a.get())
+    sink(A(src()).get())
+clean()
+
+=== parameter-with-a-function-as-default
+def show(x):
+    sink(x) #~ report
+class A:
+    def __init__(self, x): self.x = x
+    def run(self, y):
+        sink(y) #~ report
+def quiet(x): pass
+def same(x, show=show):
+    show(x)
+def other(x, f=quiet, *, make=A):
+    f(x)
+    a = make(x)
+    sink(a.x) #~ report
+    make("ok").run(x)
+def inner(x, show=show):
+    def g(): show(x)
+    g()
+def main():
+    same(src())
+    other(src())
+    inner(src())
+    other("ok", str)
+
+=== default-value-is-a-name-of-the-code-around
+def h(x):
+    return x
+def f(g=h):
+    def h(x):
+        sink(x)
+    sink(g(src())) #~ report
+    h("ok")
+def main():
+    f()
+
+=== parameter-with-a-class-as-default-may-be-another
+import types
+class A:
+    def m(self, x):
+        sink(x) #~ report
+        return "ok"
+def f(cls=A):
+    a = cls()
+    b = a
+    sink(b.m(src())) #~ report
+def main():
+    f()
+    f(lambda: types.SimpleNamespace(m=str))
+
+=== local-class-hides-module-function
+def handler(q):
+    sink(q)
+def main():
+    class handler:
+        def __init__(self, q): self.q = q
+    handler(src())
+def other():
+    handler("ok")
+main()
+other()
+
+=== class-body-sees-module-function
+def show(x):
+    sink(x) #~ report
+    return x
+def main():
+    class A:
+        show = show(src())
+
+=== default-value-that-is-replaced
+def show(q):
+    sink(q)
+def f(x, g=show):
+    g = str
+    return g(x)
+def main():
+    sink(f(src())) #~ report
+    show("ok")
+
+=== annotation-does-not-hide-class
+class A:
+    def run(self, x):
+        sink(x) #~ report
+def main():
+    a: A = A()
+    a.run(src())
+    b: A
+    A().run("ok")
+
 
 === method-named-like-inner-function
 def main():
@@ -558,3 +801,262 @@ def f(t):
     sink(keep(src())) #~ report
     sink(keep("ok"))
 f(Same())
+
+=== object-of-default-class-in-inner-function
+class Default:
+    def convert(self, x):
+        return "ok"
+class Override:
+    def convert(self, x):
+        return x
+def run(factory=Default):
+    obj = factory()
+    def inner():
+        sink(obj.convert(src())) #~ report
+    inner()
+def main():
+    run()
+    run(Override)
+
+=== default-value-until-it-is-replaced
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def before(x, call=show):
+    call(x)
+    call = quiet
+def main():
+    before(src())
+    quiet("ok")
+
+=== default-value-after-it-is-replaced
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def after(x, call=show):
+    call("ok")
+    call = quiet
+    call(x)
+def both(x, flag, call=show):
+    if flag:
+        call = quiet
+    else:
+        call = quiet
+    call(x)
+def main():
+    after(src())
+    both(src(), True)
+    both(src(), False)
+
+=== default-value-replaced-on-one-path
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, flag, call=show):
+    if flag:
+        call = quiet
+    call(x)
+def main():
+    run(src(), False)
+    run(src(), True)
+
+=== default-value-replaced-at-end-of-loop
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    for _ in range(2):
+        call(x)
+        call = quiet
+def main():
+    run(src())
+
+=== default-value-called-by-inner-function
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    def inner():
+        call(x)
+    inner()
+    call = quiet
+    inner()
+def main():
+    run(src())
+
+=== default-value-that-is-a-parameter-with-a-default
+def show(x):
+    sink(x) #~ report
+def run(call=show):
+    def inner(x, call=call):
+        def innermost(x, other=call):
+            other(x)
+        innermost(x)
+    inner(src())
+def main():
+    run()
+
+=== object-in-parameter-with-a-default-class
+class A:
+    def go(self, x):
+        sink(x) #~ report
+class B:
+    @staticmethod
+    def go(x):
+        return "ok"
+def run(x, flag, h=B):
+    if flag:
+        h = A()
+    h.go(x)
+def main():
+    run(src(), True)
+    run(src(), False)
+
+=== default-value-replaced-before-inner-function
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def by_capture(x, call=show):
+    call("ok")
+    call = quiet
+    def inner():
+        call(x)
+    inner()
+def by_default(x, call=show):
+    call = quiet
+    def inner(x, call=call):
+        call(x)
+    inner(x)
+def by_nonlocal(x, flag, call=show):
+    def inner():
+        nonlocal call
+        call = quiet
+        if flag:
+            call(x)
+    inner()
+def by_condition(x, flag, call=show):
+    if flag and (call := quiet):
+        call(x)
+def main():
+    by_capture(src())
+    by_default(src())
+    by_nonlocal(src(), True)
+    by_condition(src(), True)
+    sink(src()) #~ report
+
+=== default-value-after-loop-that-may-not-run
+def show(x):
+    sink(x) #~ report
+def run(x, others, call=show):
+    for call in others:
+        pass
+    call(x)
+def main():
+    run(src(), [])
+
+=== default-value-replaced-by-inner-function-on-one-path
+def show(x):
+    sink(x) #~ report
+def by_def(x, flag, call=show):
+    if flag:
+        def call(y):
+            sink(y) #~ report
+    call(x)
+def by_lambda(x, flag, other=show):
+    if flag:
+        other = lambda y: "ok"
+    other(x)
+def main():
+    by_def(src(), True)
+    by_def(src(), False)
+    by_lambda(src(), False)
+
+=== default-value-replaced-by-inner-function
+def show(x):
+    sink(x)
+def run(x, call=show):
+    call("ok")
+    def call(y):
+        sink(y) #~ report
+    call(x)
+def main():
+    run(src())
+
+=== default-value-that-may-be-given-back
+def show(x):
+    sink(x) #~ report
+def same(f):
+    return f
+def run(x, call=show):
+    call = same(call)
+    call(x)
+def main():
+    run(src())
+
+=== default-value-that-is-deleted-or-replaced-in-finally
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def by_del(x, call=show):
+    call("ok")
+    del call
+    call = quiet
+    call(x)
+def by_finally(x, call=show):
+    try:
+        call("ok")
+    finally:
+        call = quiet
+    call(x)
+def main():
+    by_del(src())
+    by_finally(src())
+    sink(src()) #~ report
+
+=== default-value-with-nonlocal-two-functions-further-in
+def show(x):
+    sink(x) #~ report
+def run(x, call=show):
+    def outer():
+        def inner():
+            nonlocal call
+            call(x)
+            call = str
+        inner()
+    outer()
+def main():
+    run(src())
+
+=== default-value-replaced-by-loop-over-literal
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    call("ok")
+    for call in [quiet]:
+        pass
+    call(x)
+def main():
+    run(src())
+    sink(src()) #~ report
+
+=== default-value-after-a-comment-or-a-backslash
+def show(x):
+    sink(x) #~ report
+def after_comment(x, call  # note
+                  = show):
+    call(x)
+def after_backslash(x, call \
+                    = show):
+    call(x)
+def main():
+    after_comment(src())
+    after_backslash(src())

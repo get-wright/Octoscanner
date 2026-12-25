@@ -272,7 +272,7 @@ namespace ab = a::b;
 int main() {
     sink(a::b::g()); //~ report
     sink(c::d::g()); //~ report
-    sink(ab::g()); //~ report, gap #28
+    sink(ab::g()); //~ report
     using a::b::g;
     sink(g()); //~ report
 }
@@ -652,4 +652,94 @@ int main() {
     show(*p);
     int n = nsrc(), *q = &n;
     show("x", *q);
+}
+
+=== parameters-with-attributes
+struct K {
+    char f[9] = "";
+    K([[maybe_unused]] int n, char *s [[maybe_unused]]) { strcpy(f, s); }
+    void after(char *a __attribute__((unused)), [[maybe_unused]] char *s) { sink(s); } //~ report
+};
+void before(__attribute__((unused)) int n, int __attribute__((unused)) m, char *s) { sink(s); } //~ report
+void clean([[maybe_unused]] char *a, char *s [[maybe_unused]]) { sink(s); }
+int main() {
+    char x[2] = "x";
+    K k{1, src()};
+    sink(k.f); //~ report
+    k.after(x, src());
+    before(1, 2, src());
+    clean(src(), x);
+    auto last = []([[maybe_unused]] int n, char *s) { sink(s); }; //~ report
+    last(1, src());
+}
+
+=== parameters-without-a-name
+struct K {
+    char f[9] = "";
+    K(int, char *s) { strcpy(f, s); }
+    void after(char *, char *s) { sink(s); } //~ report
+};
+void clean(char *, char *s) { sink(s); }
+int main() {
+    char x[2] = "x";
+    K k{1, src()};
+    sink(k.f); //~ report
+    k.after(x, src());
+    clean(src(), x);
+    auto last = [](int, char *s) { sink(s); }; //~ report
+    last(1, src());
+}
+
+=== parameters-with-computed-types
+static char *p;
+void second(int, decltype(p) s = src()) { sink(s); } //~ report
+int main() {
+    p = src();
+    auto f = [](decltype(p) s, int) { sink(s); }; //~ report
+    f(p, 1);
+    auto g = [](decltype(p), const char *s) { sink(s); };
+    g(p, "x");
+    second(1);
+}
+
+=== parameter-lists-over-several-lines
+char *more(int s
+           , ...) { return src(); }
+void out(
+    int /* a, b */
+    , char *_arg // c, d
+) { sink(_arg); } //~ report
+void other(char *_arg, int) { sink(_arg); } //~ report
+char *none(
+) { return src(); }
+int main() {
+    int n = 1;
+    sink(more(n)); //~ report
+    sink(none()); //~ report
+    out(1, src());
+    other(src(), 1);
+}
+
+=== one-character-through-parameters-with-attributes
+struct Row {
+    char *f [[maybe_unused]];
+    void one(char *s [[maybe_unused]]) { *s = 84; sink(s); } //~ report
+};
+void array(char s[9] [[maybe_unused]], int) { *s = 84; sink(s); } //~ report
+void array(int s[9] [[maybe_unused]], char *t) { sink(t); }
+void target(const char **s [[maybe_unused]]) { *s = "x"; sink(*s); }
+int main() {
+    char *p [[maybe_unused]] = src();
+    const char *q = src();
+    Row r = { src() };
+    r.one(p);
+    array(p, 1);
+    int n[9] = {0};
+    char k[9] = "x";
+    array(n, k);
+    target(&q);
+    *p = 84;
+    sink(p); //~ report
+    *r.f = 84;
+    sink(r.f); //~ report
 }

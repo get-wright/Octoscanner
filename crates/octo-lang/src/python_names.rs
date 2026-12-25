@@ -1,0 +1,1484 @@
+//! What a Python name means where it is used, according to the imports that reach it.
+//!
+//! Python decides per scope: a name bound anywhere in a function is local to it. Within a scope
+//! the statements are followed in order, so `f = None` after `from a import f` ends the import,
+//! while an import in one branch leaves a name that may be either. A function body runs later:
+//! it sees the module as it is in the end, and every value the functions around it ever give a
+//! name.
+//!
+//! The same walk finds where a parameter may still have the default value it is defined with. An
+//! inner function cannot find that where it was replaced before the function was created.
+
+use crate::ParseLimits;
+use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames, Star};
+use crate::python_cfg::{assigns, is_filled_literal};
+use crate::python_index::{PyImport, import_statement, imported_names, named_defaults};
+use octo_core::{
+    AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
+    ImportedNamesBuilder, JumpKind, LiteralKind, NormalizedAst, string_literal_parts,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// What a module makes available and uses of others, without positions.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PythonImports {
+    /// What the names in it were found to mean, each with the attributes read from it.
+    pub(crate) uses: BTreeMap<Meaning, BTreeSet<Box<str>>>,
+    pub(crate) exports: PythonExports,
+}
+
+/// The names a module has at its top level.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PythonExports {
+    /// Names bound by an import, with everything they may be.
+    pub(crate) imported: BTreeMap<Box<str>, Meaning>,
+    /// What each `from m import *` may bring, in order.
+    pub(crate) stars: Vec<Import>,
+    /// The names bound in another way.
+    pub(crate) defined: BTreeSet<Box<str>>,
+    /// Those that a `del` took away again after an `import *`.
+    pub(crate) deleted: BTreeSet<Box<str>>,
+    pub(crate) all: DunderAll,
+}
+
+/// `__all__`, which lists what `from m import *` takes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DunderAll {
+    #[default]
+    Missing,
+    Listed(Vec<Box<str>>),
+    /// Built in a way that is not followed.
+    Unknown,
+}
+
+/// What a name may be at one place. No bits: not bound.
+#[derive(Copy, Clone, Default, Eq, PartialEq)]
+struct Values {
+    /// [`OTHER`], [`LAST`], [`DEFAULT`], and bit `n + 1` for import number `n` of the name.
+    named: u64,
+    /// Bit `n` for `import *` number `n`, which may bring the name.
+    stars: u64,
+    /// Those of `stars` that count as [`Star::Either`] and as [`Star::Maybe`].
+    either: u64,
+    maybe: u64,
+}
+
+/// Bound to something other than an import.
+const OTHER: u64 = 1;
+/// On some way here, what binds the name comes after every `*`, which would replace it.
+const LAST: u64 = 1 << 63;
+/// A parameter that has its default value.
+const DEFAULT: u64 = 1 << 62;
+const MAX_IMPORTS: usize = 61;
+const MAX_STARS: usize = 64;
+
+impl Values {
+    fn named(bits: u64) -> Self {
+        Self {
+            named: bits | LAST,
+            ..Self::default()
+        }
+    }
+
+    fn is_bound(self) -> bool {
+        self != Self::default()
+    }
+
+    /// What it may be here or there.
+    fn or(self, other: Self) -> Self {
+        Self {
+            named: self.named | other.named,
+            stars: self.stars | other.stars,
+            either: self.either | other.either,
+            maybe: self.maybe | other.maybe,
+        }
+    }
+
+    /// What it may be where two ways meet.
+    fn join(self, other: Self) -> Self {
+        let mut both = self.or(other);
+        let (here, there) = (self.stars & !other.stars, other.stars & !self.stars);
+        if here != 0 && there != 0 {
+            both.either |= here | there;
+        } else if self.stars != 0 && other.stars != 0 {
+            both.maybe |= here | there;
+        }
+        both
+    }
+
+    /// What it is of `self` that it may be in `other`.
+    fn keep(self, other: Self) -> Self {
+        let depends = (self.either | self.maybe) & (other.either | other.maybe);
+        let maybe = self.maybe & other.maybe;
+        Self {
+            named: self.named & other.named,
+            stars: self.stars & other.stars,
+            either: depends & !maybe,
+            maybe,
+        }
+    }
+
+    /// What it may be after an `import *`. The module may not have the name, which then stays
+    /// what it was.
+    fn after_star(self, star: u64) -> Self {
+        // A way on which something else is last goes past the earlier ones.
+        let past = if self.named & LAST == 0 {
+            0
+        } else {
+            self.stars
+        };
+        Self {
+            named: self.named & !LAST,
+            stars: self.stars | star,
+            either: self.either & !star,
+            maybe: (self.maybe | past) & !star,
+        }
+    }
+}
+
+/// What a binding does.
+#[derive(Copy, Clone)]
+enum Change {
+    /// It gives this name a value.
+    Name(usize, Values),
+    /// An `import *` may give any name one.
+    Star(u64),
+}
+
+struct Tracked {
+    name: Box<str>,
+    /// Those that name it, in the order of the file.
+    imports: Vec<Import>,
+}
+
+#[derive(Clone)]
+enum Binding<'a> {
+    Other(&'a str),
+    /// A parameter with a default value that is a name. Of `def f(name=name)`, what the name may be
+    /// where that is written.
+    Default(&'a str, Values),
+    Import(Rc<str>, Import),
+    Star(Arc<str>, AstNodeId),
+}
+
+impl Binding<'_> {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Other(name) | Self::Default(name, _) => Some(name),
+            Self::Import(name, _) => Some(name),
+            Self::Star(..) => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ScopeKind {
+    Module,
+    Class,
+    Function,
+    Comprehension,
+}
+
+/// What each name may be at one place.
+#[derive(Clone, Default)]
+struct State {
+    /// Those that something has named.
+    named: BTreeMap<usize, Values>,
+    /// All others, which only an `import *` may bring.
+    others: Values,
+}
+
+impl State {
+    fn get(&self, at: usize) -> Values {
+        self.named.get(&at).copied().unwrap_or(self.others)
+    }
+
+    fn set(&mut self, at: usize, value: Values) {
+        self.named.insert(at, value);
+    }
+
+    /// Makes of each name it concerns what `merge` says of its values before and after.
+    fn change(&mut self, change: Change, merge: impl Fn(Values, Values) -> Values) {
+        match change {
+            Change::Name(at, value) => self.set(at, merge(self.get(at), value)),
+            Change::Star(star) => {
+                for value in self.named.values_mut().chain([&mut self.others]) {
+                    *value = merge(*value, value.after_star(star));
+                }
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &State, merge: impl Fn(Values, Values) -> Values) {
+        for &at in other.named.keys() {
+            self.named.entry(at).or_insert(self.others);
+        }
+        for (&at, value) in &mut self.named {
+            *value = merge(*value, other.get(at));
+        }
+        self.others = merge(self.others, other.others);
+    }
+
+    /// Leaves out what the names cannot be in `other`.
+    fn keep(&mut self, other: &State) {
+        self.merge(other, Values::keep);
+    }
+
+    /// Adds what the names may be on another way to the same place.
+    fn join(&mut self, other: &State) {
+        self.merge(other, Values::join);
+    }
+}
+
+#[derive(Clone)]
+struct Scope {
+    kind: ScopeKind,
+    /// The values at the current statement.
+    now: State,
+    /// Every value the scope ever gives each name.
+    ever: State,
+    /// Names that functions in it also assign, by `global` or `nonlocal`.
+    shared: FxHashMap<usize, Shared>,
+    /// Names from further out that only this function assigns, so it knows their values.
+    controls: FxHashSet<usize>,
+    /// Names it declares `global`, which they are in the functions in it as well.
+    globals: FxHashSet<usize>,
+}
+
+#[derive(Copy, Clone)]
+struct Shared {
+    /// What the functions make of the name.
+    values: Values,
+    /// The body of the function if only one does.
+    only: Option<AstNodeId>,
+}
+
+/// The place of `item` in a list of what is known, where it is added if it is new and `max` allows.
+fn place<T: Clone + PartialEq>(known: &mut Vec<T>, item: &T, max: usize) -> Option<usize> {
+    let at = known.iter().position(|known| known == item);
+    at.or_else(|| {
+        let at = known.len();
+        (at < max).then(|| known.push(item.clone()))?;
+        Some(at)
+    })
+}
+
+/// A function body, its parameters and the scopes between it and the module.
+struct Later<'a> {
+    body: Vec<AstNodeId>,
+    parameters: Vec<Binding<'a>>,
+    around: Vec<Scope>,
+}
+
+struct Resolver<'a> {
+    ast: &'a NormalizedAst,
+    targets: &'a ImportTargets,
+    limits: &'a ParseLimits<'a>,
+    index: FxHashMap<Box<str>, usize>,
+    tracked: Vec<Tracked>,
+    /// Each `import *` and its module, in the order of the file. The last one that has a name
+    /// counts, also if an earlier one is for the same module.
+    stars: Vec<(AstNodeId, Arc<str>)>,
+    /// What each import statement binds.
+    statements: FxHashMap<AstNodeId, Rc<[Binding<'a>]>>,
+    scopes: Vec<Scope>,
+    /// Functions to follow when the module's own statements are done.
+    later: Vec<Later<'a>>,
+    names: ImportedNamesBuilder,
+    uses: BTreeMap<Meaning, BTreeSet<Box<str>>>,
+    /// Whether the file has a `global` or `nonlocal` statement at all.
+    declares_outer: bool,
+    /// A name has more imports than fit in [`Values`].
+    exceeded: bool,
+    steps: u32,
+    interrupted: bool,
+}
+
+/// `None` if the time for the file ran out.
+pub(crate) fn resolve(
+    ast: &NormalizedAst,
+    targets: &ImportTargets,
+    limits: &ParseLimits<'_>,
+) -> Option<ResolvedNames> {
+    let mut resolver = Resolver {
+        ast,
+        targets,
+        limits,
+        index: FxHashMap::default(),
+        tracked: Vec::new(),
+        stars: Vec::new(),
+        statements: FxHashMap::default(),
+        scopes: Vec::new(),
+        later: Vec::new(),
+        names: ImportedNamesBuilder::default(),
+        uses: BTreeMap::new(),
+        declares_outer: false,
+        exceeded: false,
+        steps: 0,
+        interrupted: false,
+    };
+    resolver.track();
+    let mut exports = PythonExports::default();
+    let body = ast.child_ids(ast.root);
+    if !resolver.tracked.is_empty() || !resolver.statements.is_empty() {
+        resolver.enter(ScopeKind::Module, body, &[]);
+        resolver.walk_all(body);
+        resolver.export(&mut exports);
+        for function in std::mem::take(&mut resolver.later) {
+            resolver.scopes.truncate(1);
+            resolver.scopes.extend(function.around);
+            resolver.walk_body(&function.body, &function.parameters);
+        }
+    }
+    resolver.define(body, &mut exports);
+    if resolver.interrupted {
+        return None;
+    }
+    let uses = std::mem::take(&mut resolver.uses);
+    Some(ResolvedNames {
+        names: resolver.names.finish(),
+        facts: Some(ImportFacts::Python(PythonImports { uses, exports })),
+        exceeded: resolver.exceeded,
+    })
+}
+
+/// The name an import has if nothing is known about its module. `import *` only makes that a
+/// guess, and none for a private name.
+pub(crate) fn name_alone(import: &Import) -> Option<FullName> {
+    // A relative import keeps its dots until its place in the project is known, so `$X.f(...)`
+    // finds `f` and `pkg.m.f(...)` does not.
+    let text = match (&*import.module, &*import.path) {
+        // What `.f` is read from.
+        (module, "") => module.strip_suffix('.').unwrap_or(module).to_string(),
+        (module, path) if module.ends_with('.') => format!("{module}{path}"),
+        (module, path) => format!("{module}.{path}"),
+    };
+    if !import.is_star() {
+        return Some(FullName::sure(text));
+    }
+    (!import.path.starts_with('_')).then(|| FullName::guess(text))
+}
+
+/// The names an `import` statement binds.
+fn import_bindings<'a>(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding<'a>> {
+    let bind = |import| match import {
+        PyImport::Module { module, alias, .. } => {
+            let first = module.split('.').next().unwrap_or(&module);
+            let (name, module) = match &alias {
+                Some(alias) => (alias.as_str(), module.as_str()),
+                None => (first, first),
+            };
+            Binding::Import(name.into(), Import::module(module.into()))
+        }
+        PyImport::From {
+            level,
+            module,
+            name,
+            alias,
+            ..
+        } => {
+            let module = Arc::from(".".repeat(level) + module.as_deref().unwrap_or(""));
+            if name == "*" {
+                return Binding::Star(module, statement);
+            }
+            let local = alias.as_deref().unwrap_or(&name);
+            Binding::Import(local.into(), Import::name(module, name.as_str()))
+        }
+    };
+    let imports = import_statement(ast, statement).into_iter();
+    imports.map(bind).collect()
+}
+
+impl<'a> Resolver<'a> {
+    /// Finds the names worth following: those an import binds, or every name if one is a `*`, and
+    /// parameters with a default value that is a name.
+    fn track(&mut self) {
+        let ast = self.ast;
+        let mut star = false;
+        for (at, node) in ast.nodes.iter().enumerate() {
+            match node.kind {
+                AstNodeKind::Import => {
+                    let id = AstNodeId(at as u32);
+                    let bindings = import_bindings(ast, id);
+                    for binding in &bindings {
+                        match binding {
+                            Binding::Import(name, _) => self.track_name(name),
+                            _ => star = true,
+                        }
+                    }
+                    if !bindings.is_empty() {
+                        self.statements.insert(id, bindings.into());
+                    }
+                }
+                AstNodeKind::Parameters | AstNodeKind::Lambda => {
+                    for (name, ..) in named_defaults(ast, AstNodeId(at as u32)) {
+                        self.track_name(ast.node_text(name));
+                    }
+                }
+                AstNodeKind::ControlJump => {
+                    self.declares_outer |= matches!(
+                        node.detail,
+                        AstNodeDetail::Jump(JumpKind::Global | JumpKind::Nonlocal)
+                    );
+                }
+                _ => {}
+            }
+        }
+        if star {
+            for node in &ast.nodes {
+                if node.kind == AstNodeKind::Identifier {
+                    self.track_name(ast.slice(node.span));
+                }
+            }
+        }
+    }
+
+    fn track_name(&mut self, name: &str) {
+        if !self.index.contains_key(name) {
+            self.index.insert(name.into(), self.tracked.len());
+            self.tracked.push(Tracked {
+                name: name.into(),
+                imports: Vec::new(),
+            });
+        }
+    }
+
+    /// Whether to go on; asks the clock now and then.
+    fn tick(&mut self) -> bool {
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps.is_multiple_of(1024) {
+            self.interrupted |= self.limits.interrupted();
+        }
+        !self.interrupted
+    }
+
+    /// What a binding does; `None` if its name is not followed.
+    fn change(&mut self, binding: &Binding<'a>) -> Option<Change> {
+        let at = binding.name().map(|name| self.index.get(name).copied());
+        let change = match binding {
+            Binding::Other(_) | Binding::Default(..) => {
+                return Some(Change::Name(at??, Values::named(OTHER)));
+            }
+            Binding::Import(_, import) => {
+                let at = at??;
+                place(&mut self.tracked[at].imports, import, MAX_IMPORTS)
+                    .map(|number| Change::Name(at, Values::named(2 << number)))
+            }
+            Binding::Star(module, statement) => {
+                let star = (*statement, Arc::clone(module));
+                place(&mut self.stars, &star, MAX_STARS).map(|number| Change::Star(1 << number))
+            }
+        };
+        self.exceeded |= change.is_none();
+        change
+    }
+
+    /// Every binding in a statement or expression that belongs to the scope it is written in.
+    fn bindings(&self, id: AstNodeId, out: &mut Vec<Binding<'a>>) {
+        let ast = self.ast;
+        let children = ast.child_ids(id);
+        let node = ast.node(id);
+        match node.kind {
+            AstNodeKind::Import => {
+                out.extend(
+                    self.statements
+                        .get(&id)
+                        .into_iter()
+                        .flat_map(|b| b.iter().cloned()),
+                );
+                return;
+            }
+            AstNodeKind::FunctionDef | AstNodeKind::ClassDef => {
+                if let Some(&name) = children.first() {
+                    out.push(Binding::Other(ast.node_text(name)));
+                }
+                return;
+            }
+            AstNodeKind::Lambda => return,
+            AstNodeKind::Assign | AstNodeKind::AugAssign | AstNodeKind::NamedExpr => {
+                self.targets(children.first().copied(), out);
+            }
+            AstNodeKind::Loop if self.is_for(id) => {
+                self.targets(children.first().copied(), out);
+            }
+            AstNodeKind::Container
+                if node.detail == AstNodeDetail::Container(ContainerKind::AsPattern) =>
+            {
+                self.targets(children.last().copied(), out);
+            }
+            _ if self.is_case(id) => self.captures(children[0], out),
+            _ if self.is_type_alias(id) => self.targets(children.first().copied(), out),
+            _ => {}
+        }
+        for &child in children {
+            self.bindings(child, out);
+        }
+    }
+
+    fn is_for(&self, id: AstNodeId) -> bool {
+        self.ast.node(id).detail == AstNodeDetail::Loop(octo_core::LoopKind::For)
+    }
+
+    /// A `case` clause: a pattern, perhaps a guard, and a block.
+    fn is_case(&self, id: AstNodeId) -> bool {
+        matches!(self.ast.node(id).kind, AstNodeKind::Opaque(_))
+            && self.ast.node_text(id).starts_with("case")
+            && self.ast.child_ids(id).len() > 1
+    }
+
+    /// `type name = ...`
+    fn is_type_alias(&self, id: AstNodeId) -> bool {
+        let is_target = |id: &AstNodeId| self.ast.node(*id).kind == AstNodeKind::Container;
+        matches!(self.ast.node(id).kind, AstNodeKind::Opaque(_))
+            && self.ast.node_text(id).starts_with("type ")
+            && self.ast.child_ids(id).first().is_some_and(is_target)
+    }
+
+    /// The `[T]` of `def f[T](x)` and `class C[T]`.
+    fn is_type_parameters(&self, id: AstNodeId) -> bool {
+        matches!(self.ast.node(id).kind, AstNodeKind::Opaque(_))
+            && self.ast.node_text(id).starts_with('[')
+    }
+
+    /// `name: type` without a value, which binds nothing.
+    fn is_annotation(&self, id: AstNodeId) -> bool {
+        let ast = self.ast;
+        matches!(*ast.child_ids(id), [target, _] if {
+            let after = ast.node(target).span.end as usize;
+            ast.text[after..].trim_start().starts_with(':')
+        })
+    }
+
+    /// The names an assignment target binds. `a.b` and `a[0]` bind none.
+    fn targets(&self, id: Option<AstNodeId>, out: &mut Vec<Binding<'a>>) {
+        let Some(id) = id else { return };
+        match self.ast.node(id).kind {
+            AstNodeKind::Identifier => out.push(Binding::Other(self.ast.node_text(id))),
+            AstNodeKind::Attribute | AstNodeKind::Subscript | AstNodeKind::Call => {}
+            _ => {
+                for &child in self.ast.child_ids(id) {
+                    self.targets(Some(child), out);
+                }
+            }
+        }
+    }
+
+    /// The names a `case` pattern binds: lone names, but not the class of `P(...)`.
+    fn captures(&self, id: AstNodeId, out: &mut Vec<Binding<'a>>) {
+        let ast = self.ast;
+        match (ast.node(id).kind, ast.child_ids(id)) {
+            (AstNodeKind::Import, [name]) => {
+                let after = ast.node(id).span.end as usize;
+                if !ast.text[after..].trim_start().starts_with('(') {
+                    out.push(Binding::Other(ast.node_text(*name)));
+                }
+            }
+            (AstNodeKind::Import, _) => {}
+            (AstNodeKind::Identifier, _) => out.push(Binding::Other(ast.node_text(id))),
+            (_, children) => {
+                for &child in children {
+                    self.captures(child, out);
+                }
+            }
+        }
+    }
+
+    /// The bindings nested functions make here through `global` or `nonlocal`, each with the
+    /// body it is in.
+    fn outer_bindings(
+        &self,
+        id: AstNodeId,
+        jump: JumpKind,
+        out: &mut Vec<(AstNodeId, Binding<'a>)>,
+    ) {
+        let ast = self.ast;
+        let children = ast.child_ids(id);
+        let mut inner = Vec::new();
+        for &child in children {
+            self.outer_bindings(child, jump, &mut inner);
+        }
+        let kind = ast.node(id).kind;
+        if matches!(kind, AstNodeKind::FunctionDef | AstNodeKind::ClassDef)
+            && let Some((&body, signature)) = children.split_last()
+        {
+            let declared = self.declared(body, jump);
+            let is_declared =
+                |binding: &Binding| binding.name().is_some_and(|name| declared.contains(name));
+            let is_owner = jump == JumpKind::Nonlocal && kind == AstNodeKind::FunctionDef;
+            if !declared.is_empty() || (is_owner && !inner.is_empty()) {
+                let mut own = Vec::new();
+                self.bindings(body, &mut own);
+                if is_owner {
+                    // The nearest function that has the name is the one that is meant.
+                    let mut names = own.clone();
+                    signature
+                        .iter()
+                        .for_each(|&part| self.parameter_names(part, &mut names));
+                    names.retain(|name| !is_declared(name));
+                    inner.retain(|(_, binding)| {
+                        names.iter().all(|name| name.name() != binding.name())
+                    });
+                }
+                let own = own.into_iter().filter(is_declared);
+                out.extend(own.map(|binding| (body, binding)));
+            }
+        }
+        out.append(&mut inner);
+    }
+
+    /// The names of a parameter list; none for another part of a signature.
+    fn parameter_names(&self, list: AstNodeId, out: &mut Vec<Binding<'a>>) {
+        let ast = self.ast;
+        if ast.node(list).kind != AstNodeKind::Parameters {
+            return;
+        }
+        for &parameter in ast.child_ids(list) {
+            let name = match ast.node(parameter).kind {
+                AstNodeKind::Parameter => ast.child_ids(parameter).first().copied(),
+                _ => Some(parameter),
+            };
+            self.targets(name, out);
+        }
+    }
+
+    /// The names a function body declares `global` or `nonlocal`.
+    fn declared(&self, body: AstNodeId, jump: JumpKind) -> FxHashSet<&'a str> {
+        let ast = self.ast;
+        let mut names = FxHashSet::default();
+        let mut pending = vec![body];
+        while let Some(id) = pending.pop() {
+            let node = ast.node(id);
+            if node.detail == AstNodeDetail::Jump(jump) {
+                names.extend(ast.child_ids(id).iter().map(|&name| ast.node_text(name)));
+            } else if !matches!(
+                node.kind,
+                AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Lambda
+            ) {
+                pending.extend(ast.child_ids(id));
+            }
+        }
+        names
+    }
+
+    fn enter(&mut self, kind: ScopeKind, body: &[AstNodeId], parameters: &[Binding<'a>]) {
+        let mut scope = Scope {
+            kind,
+            now: State::default(),
+            ever: State::default(),
+            shared: FxHashMap::default(),
+            controls: FxHashSet::default(),
+            globals: FxHashSet::default(),
+        };
+        for parameter in parameters {
+            let Some(&at) = parameter.name().and_then(|name| self.index.get(name)) else {
+                continue;
+            };
+            let outside = match parameter {
+                Binding::Default(_, values) => *values,
+                _ => Values::default(),
+            };
+            scope.now.set(at, Values::named(OTHER).or(outside));
+        }
+        scope.ever = scope.now.clone();
+        let mut own = Vec::new();
+        for &id in body {
+            self.bindings(id, &mut own);
+        }
+        let mut elsewhere = FxHashSet::default();
+        if self.declares_outer {
+            if matches!(kind, ScopeKind::Function | ScopeKind::Class) {
+                for &id in body {
+                    elsewhere.extend(self.declared(id, JumpKind::Global));
+                }
+                let globals = elsewhere.iter().filter_map(|&name| self.index.get(name));
+                scope.globals = globals.copied().collect();
+                for &id in body {
+                    elsewhere.extend(self.declared(id, JumpKind::Nonlocal));
+                }
+            }
+            let jump = match kind {
+                ScopeKind::Module => Some(JumpKind::Global),
+                ScopeKind::Function => Some(JumpKind::Nonlocal),
+                _ => None,
+            };
+            if let Some(jump) = jump {
+                let mut outer = Vec::new();
+                for &id in body {
+                    self.outer_bindings(id, jump, &mut outer);
+                }
+                // The rest belongs further out.
+                let own = own.iter().chain(parameters).filter_map(Binding::name);
+                let own: FxHashSet<&str> = own.collect();
+                outer.retain(|(_, binding)| {
+                    let is_own = |name| own.contains(name) && !elsewhere.contains(name);
+                    kind == ScopeKind::Module || binding.name().is_some_and(is_own)
+                });
+                for (function, binding) in outer {
+                    let Some(change) = self.change(&binding) else {
+                        continue;
+                    };
+                    scope.ever.change(change, Values::or);
+                    if let Change::Name(at, values) = change {
+                        let only = Some(function);
+                        let shared = scope.shared.entry(at).or_insert(Shared { values, only });
+                        shared.values = shared.values.or(values);
+                        shared.only = shared.only.filter(|_| shared.only == only);
+                    }
+                }
+            }
+        }
+        for binding in own {
+            if binding.name().is_some_and(|name| elsewhere.contains(name)) {
+                continue;
+            }
+            if let Some(change) = self.change(&binding) {
+                scope.ever.change(change, Values::or);
+            }
+        }
+        self.scopes.push(scope);
+        for name in elsewhere {
+            if let Some(&at) = self.index.get(name)
+                && let Some((owner, values)) = self.find(at)
+                && owner.shared.get(&at).and_then(|shared| shared.only) == body.first().copied()
+            {
+                self.scope().now.set(at, values);
+                self.scope().controls.insert(at);
+            }
+        }
+    }
+
+    /// What `at` may be in the current statement.
+    fn lookup(&self, at: usize) -> Values {
+        self.find(at)
+            .map_or(Values::default(), |(_, values)| values)
+    }
+
+    /// The scope that has the name, and what it may be in the current statement.
+    fn find(&self, at: usize) -> Option<(&Scope, Values)> {
+        // Whether the scopes further out are where they were when this code was reached.
+        let mut current = true;
+        let mut is_global = false;
+        for (depth, scope) in self.scopes.iter().enumerate().rev() {
+            if (scope.kind == ScopeKind::Class && depth + 1 != self.scopes.len())
+                || (scope.kind != ScopeKind::Module && is_global)
+            {
+                continue;
+            }
+            is_global |= scope.globals.contains(&at);
+            let (now, ever) = (scope.now.get(at), scope.ever.get(at));
+            if current && scope.controls.contains(&at) {
+                return Some((scope, now));
+            }
+            let values = match scope.shared.get(&at) {
+                None if current || (scope.kind == ScopeKind::Module && now.is_bound()) => now,
+                // Any call may have run one of the functions.
+                Some(shared) if current => now.or(shared.values),
+                _ => Values {
+                    // Nothing gives a default value back.
+                    named: ever.named & (now.named | !DEFAULT),
+                    either: now.either,
+                    maybe: now.maybe | (ever.stars & !now.stars),
+                    ..ever
+                },
+            };
+            if scope.kind == ScopeKind::Module
+                || (ever.is_bound() && (scope.kind != ScopeKind::Class || values.is_bound()))
+            {
+                return Some((scope, values));
+            }
+            current &= scope.kind != ScopeKind::Function;
+            // A class body does not see what the functions around it call by a name of its own.
+            is_global |= ever.is_bound();
+        }
+        None
+    }
+
+    /// Whether the name that `binding` binds may be that import already, perhaps in another
+    /// spelling: `from a import b` and `import a.b as b`.
+    fn may_be_already(&self, binding: &Binding<'a>) -> bool {
+        let Binding::Import(name, import) = binding else {
+            return false;
+        };
+        let Some(&at) = self.index.get(&**name) else {
+            return false;
+        };
+        let now = self.scopes[self.scopes.len() - 1].now.get(at);
+        let text = |import| name_alone(import).map(|name| name.text);
+        let known = self.meaning(at, now).imports;
+        known.iter().any(|known| text(known) == text(import))
+    }
+
+    /// Binds names in order.
+    fn bind_all(&mut self, bindings: &[Binding<'a>]) {
+        for binding in bindings {
+            if let Some(change) = self.change(binding) {
+                self.scope().now.change(change, |_, after| after);
+            }
+        }
+    }
+
+    /// Binds names in `state`, though it may not come to that.
+    fn may_bind(&mut self, state: &mut State, bindings: &[Binding<'a>]) {
+        for binding in bindings {
+            if let Some(change) = self.change(binding) {
+                state.change(change, Values::join);
+            }
+        }
+    }
+
+    fn may_bind_now(&mut self, bindings: &[Binding<'a>]) {
+        let mut now = std::mem::take(&mut self.scope().now);
+        self.may_bind(&mut now, bindings);
+        self.scope().now = now;
+    }
+
+    /// The scope statements bind names in.
+    fn scope(&mut self) -> &mut Scope {
+        self.scopes.last_mut().expect("inside a scope")
+    }
+
+    fn join(&mut self, other: &State) {
+        self.scope().now.join(other);
+    }
+
+    fn walk_all(&mut self, ids: &[AstNodeId]) {
+        for &id in ids {
+            self.walk(id);
+        }
+    }
+
+    /// Follows one statement or expression in the order it runs.
+    fn walk(&mut self, id: AstNodeId) {
+        if !self.tick() {
+            return;
+        }
+        let ast = self.ast;
+        let node = ast.node(id);
+        let children = ast.child_ids(id);
+        match node.kind {
+            AstNodeKind::Identifier => self.use_name(id),
+            // Only what an attribute is read from is a name here.
+            AstNodeKind::Attribute => self.walk_all(children.get(..1).unwrap_or_default()),
+            AstNodeKind::KeywordArg => {
+                self.walk_all(children.get(1..).unwrap_or_default());
+            }
+            AstNodeKind::Import => {
+                if let Some(bindings) = self.statements.get(&id).cloned() {
+                    for (binding, name) in bindings.iter().zip(imported_names(ast, id)) {
+                        if self.may_be_already(binding) {
+                            self.names.insert_repeated(name);
+                        }
+                    }
+                    self.bind_all(&bindings);
+                }
+            }
+            AstNodeKind::ControlJump | AstNodeKind::Return | AstNodeKind::Raise => {
+                let ends = !matches!(
+                    node.detail,
+                    AstNodeDetail::Jump(JumpKind::Pass | JumpKind::Global | JumpKind::Nonlocal)
+                );
+                if node.kind != AstNodeKind::ControlJump {
+                    self.walk_all(children);
+                }
+                if ends {
+                    // Nothing after this in the block runs, so it adds nothing where paths meet.
+                    self.scope().now = State::default();
+                }
+            }
+            AstNodeKind::Assign | AstNodeKind::NamedExpr => {
+                let [target, values @ ..] = children else {
+                    return;
+                };
+                self.walk_all(values);
+                if !(node.kind == AstNodeKind::Assign && self.is_annotation(id)) {
+                    let kept = self.kept(*target, values);
+                    self.assign(*target);
+                    for (at, value) in kept {
+                        self.scope()
+                            .now
+                            .change(Change::Name(at, value), Values::join);
+                    }
+                }
+            }
+            AstNodeKind::AugAssign => {
+                self.walk_all(children);
+                if let Some(&target) = children.first() {
+                    self.assign(target);
+                }
+            }
+            AstNodeKind::Container
+                if node.detail == AstNodeDetail::Container(ContainerKind::AsPattern) =>
+            {
+                if let [value, target] = *children {
+                    self.walk(value);
+                    self.assign(target);
+                }
+            }
+            AstNodeKind::Delete => {
+                self.walk_all(children);
+                let mut names = Vec::new();
+                for &child in children {
+                    self.targets(Some(child), &mut names);
+                }
+                for name in names {
+                    if let Some(Change::Name(at, _)) = self.change(&name) {
+                        self.scope().now.set(at, Values::default());
+                    }
+                }
+            }
+            AstNodeKind::FunctionDef => self.walk_function(children),
+            AstNodeKind::Lambda => self.walk_lambda(children),
+            AstNodeKind::ClassDef => {
+                let [name, bases @ .., body] = children else {
+                    return;
+                };
+                let mut parameters = Vec::new();
+                for &part in bases {
+                    match self.is_type_parameters(part) {
+                        true => self.targets(Some(part), &mut parameters),
+                        false => self.walk(part),
+                    }
+                }
+                let body = std::slice::from_ref(body);
+                self.enter(ScopeKind::Class, body, &parameters);
+                self.walk_all(body);
+                self.scopes.pop();
+                self.assign(*name);
+            }
+            AstNodeKind::Comprehension if node.detail == AstNodeDetail::None => {
+                self.walk_comprehension(id, children);
+            }
+            AstNodeKind::If => self.walk_if(children),
+            AstNodeKind::BoolOp if children.len() == 2 && assigns(ast, id) => {
+                let otherwise = self.walk_condition(id);
+                self.join(&otherwise);
+            }
+            AstNodeKind::Assert if assigns(ast, id) => {
+                let [condition, message @ ..] = children else {
+                    return;
+                };
+                let fails = self.walk_condition(*condition);
+                let holds = std::mem::replace(&mut self.scope().now, fails);
+                self.walk_all(message);
+                self.scope().now = holds;
+            }
+            AstNodeKind::Conditional if let &[then, condition, other] = children => {
+                let otherwise = self.walk_condition(condition);
+                self.walk(then);
+                let after = std::mem::replace(&mut self.scope().now, otherwise);
+                self.walk(other);
+                self.join(&after);
+            }
+            AstNodeKind::Loop => self.walk_loop(id, children),
+            AstNodeKind::Try => self.walk_try(children),
+            _ if self.is_type_alias(id) => {
+                self.walk_all(&children[1..]);
+                self.assign(children[0]);
+            }
+            _ if self.is_case(id) => {
+                let before = self.scope().now.clone();
+                let mut captured = Vec::new();
+                self.captures(children[0], &mut captured);
+                self.bind_all(&captured);
+                self.walk_all(&children[1..]);
+                self.join(&before);
+            }
+            _ => self.walk_all(children),
+        }
+    }
+
+    /// What the names in `target` are now, for those that `values` may give back: after
+    /// `f = wrap(f)` or `f = f or g`, `f` may still be what it was.
+    fn kept(&self, target: AstNodeId, values: &[AstNodeId]) -> Vec<(usize, Values)> {
+        let mut names = Vec::new();
+        self.targets(Some(target), &mut names);
+        let mut given = FxHashSet::default();
+        for &value in values {
+            self.given_back(value, &mut given);
+        }
+        let names = names.iter().filter_map(Binding::name);
+        let kept = names.filter(|name| given.contains(name));
+        let kept = kept.filter_map(|name| self.index.get(name).copied());
+        kept.map(|at| (at, self.lookup(at))).collect()
+    }
+
+    /// The names that `value` may be. A call may give back what it gets.
+    fn given_back(&self, value: AstNodeId, out: &mut FxHashSet<&'a str>) {
+        let children = self.ast.child_ids(value);
+        let parts = match self.ast.node(value).kind {
+            AstNodeKind::Identifier => {
+                out.insert(self.ast.node_text(value));
+                return;
+            }
+            AstNodeKind::Attribute
+            | AstNodeKind::Subscript
+            | AstNodeKind::Lambda
+            | AstNodeKind::Comprehension => return,
+            AstNodeKind::Call | AstNodeKind::KeywordArg => children.get(1..).unwrap_or_default(),
+            _ => children,
+        };
+        for &part in parts {
+            self.given_back(part, out);
+        }
+    }
+
+    /// Walks what a target reads, then binds the names it writes.
+    fn assign(&mut self, target: AstNodeId) {
+        let mut names = Vec::new();
+        self.targets(Some(target), &mut names);
+        let mut pending = vec![target];
+        while let Some(id) = pending.pop() {
+            match self.ast.node(id).kind {
+                AstNodeKind::Identifier => {}
+                AstNodeKind::Attribute | AstNodeKind::Subscript | AstNodeKind::Call => {
+                    self.walk(id);
+                }
+                _ => pending.extend(self.ast.child_ids(id)),
+            }
+        }
+        self.bind_all(&names);
+    }
+
+    /// The names of a parameter list; their defaults and types are read outside the function.
+    fn parameters(&mut self, list: AstNodeId) -> Vec<Binding<'a>> {
+        let ast = self.ast;
+        let mut names = Vec::new();
+        for &parameter in ast.child_ids(list) {
+            if ast.node(parameter).kind != AstNodeKind::Parameter {
+                self.targets(Some(parameter), &mut names);
+            } else if let Some((&name, rest)) = ast.child_ids(parameter).split_first() {
+                // `*args: T` nests the starred name.
+                self.targets(Some(name), &mut names);
+                self.walk_all(rest);
+            }
+        }
+        for (name, _, value) in named_defaults(ast, list) {
+            let text = ast.node_text(name);
+            let outside = self.index.get(text).filter(|_| value == text);
+            let mut values = outside.map(|&at| self.lookup(at)).unwrap_or_default();
+            values.named |= DEFAULT;
+            names.push(Binding::Default(text, values));
+        }
+        names
+    }
+
+    fn walk_function(&mut self, children: &[AstNodeId]) {
+        let [name, signature @ .., body] = children else {
+            return;
+        };
+        let mut parameters = Vec::new();
+        for &part in signature {
+            if self.ast.node(part).kind == AstNodeKind::Parameters {
+                parameters.extend(self.parameters(part));
+            } else if self.is_type_parameters(part) {
+                self.targets(Some(part), &mut parameters);
+            } else {
+                self.walk(part);
+            }
+        }
+        self.assign(*name);
+        self.function_body(std::slice::from_ref(body), parameters);
+    }
+
+    /// Follows a function body now, or later if it is not inside another function.
+    fn function_body(&mut self, body: &[AstNodeId], parameters: Vec<Binding<'a>>) {
+        let around = self.scopes[1..].iter();
+        if around
+            .clone()
+            .any(|scope| scope.kind == ScopeKind::Function)
+        {
+            self.walk_body(body, &parameters);
+        } else {
+            self.later.push(Later {
+                body: body.to_vec(),
+                parameters,
+                // Functions do not see the names of a class around them.
+                around: around
+                    .filter(|scope| scope.kind != ScopeKind::Class)
+                    .cloned()
+                    .collect(),
+            });
+        }
+    }
+
+    fn walk_body(&mut self, body: &[AstNodeId], parameters: &[Binding<'a>]) {
+        self.enter(ScopeKind::Function, body, parameters);
+        self.walk_all(body);
+        self.scopes.pop();
+    }
+
+    fn walk_lambda(&mut self, children: &[AstNodeId]) {
+        let (parameters, body) = match children {
+            [list, body @ ..] if self.ast.node(*list).kind == AstNodeKind::Lambda => {
+                (self.parameters(*list), body)
+            }
+            _ => (Vec::new(), children),
+        };
+        self.function_body(body, parameters);
+    }
+
+    fn walk_comprehension(&mut self, id: AstNodeId, children: &[AstNodeId]) {
+        let ast = self.ast;
+        let (clauses, rest): (Vec<AstNodeId>, Vec<AstNodeId>) = children
+            .iter()
+            .partition(|&&c| ast.node(c).detail == AstNodeDetail::Clause(ClauseKind::ForIn));
+        // The first iterable belongs to the scope outside.
+        if let Some(&first) = clauses.first()
+            && let Some(&iterable) = ast.child_ids(first).last()
+        {
+            self.walk(iterable);
+        }
+        self.enter(ScopeKind::Comprehension, &[], &[]);
+        for (at, &clause) in clauses.iter().enumerate() {
+            let [targets @ .., iterable] = ast.child_ids(clause) else {
+                continue;
+            };
+            if at > 0 {
+                self.walk(*iterable);
+            }
+            let mut names = Vec::new();
+            for &target in targets {
+                self.targets(Some(target), &mut names);
+            }
+            self.bind_all(&names);
+            let scope = self.scope();
+            scope.ever.clone_from(&scope.now);
+        }
+        for part in rest {
+            self.walk(part);
+        }
+        self.scopes.pop();
+        // `:=` inside binds outside.
+        let mut names = Vec::new();
+        self.bindings(id, &mut names);
+        self.may_bind_now(&names);
+    }
+
+    /// Leaves what the names are if `id` is true, and returns what they are if it is not. An operand
+    /// of `and` or `or` may not run.
+    fn walk_condition(&mut self, id: AstNodeId) -> State {
+        let ast = self.ast;
+        let operator = ast.op_text(id).trim();
+        match (ast.node(id).kind, ast.child_ids(id)) {
+            (AstNodeKind::BoolOp, &[a, b]) if assigns(ast, id) => {
+                let mut otherwise = self.walk_condition(a);
+                if operator == "and" {
+                    otherwise.join(&self.walk_condition(b));
+                    otherwise
+                } else {
+                    let then = std::mem::replace(&mut self.scope().now, otherwise);
+                    let otherwise = self.walk_condition(b);
+                    self.join(&then);
+                    otherwise
+                }
+            }
+            (AstNodeKind::UnaryOp, &[operand]) if operator == "not" => {
+                let otherwise = self.walk_condition(operand);
+                std::mem::replace(&mut self.scope().now, otherwise)
+            }
+            _ => {
+                self.walk(id);
+                self.scope().now.clone()
+            }
+        }
+    }
+
+    fn walk_if(&mut self, children: &[AstNodeId]) {
+        let detail = |id: AstNodeId| self.ast.node(id).detail;
+        let is_else = |&id: &AstNodeId| detail(id) == AstNodeDetail::Clause(ClauseKind::Else);
+        let exhaustive = children.last().is_some_and(is_else);
+        let [condition, then, clauses @ ..] = children else {
+            return self.walk_all(children);
+        };
+        let mut before = self.walk_condition(*condition);
+        let mut after = State::default();
+        self.walk(*then);
+        after.join(&self.scope().now);
+        for &clause in clauses {
+            self.scope().now.clone_from(&before);
+            let parts = self.ast.child_ids(clause);
+            if let [condition, _] = parts {
+                before = self.walk_condition(*condition);
+            }
+            if let Some(&block) = parts.last() {
+                self.walk(block);
+            }
+            after.join(&self.scope().now);
+        }
+        if !exhaustive {
+            after.join(&before);
+        }
+        self.scope().now = after;
+    }
+
+    /// A body that may run any number of times: its start may follow its end.
+    fn walk_loop(&mut self, id: AstNodeId, children: &[AstNodeId]) {
+        let (target, rest) = match children {
+            [target, iterable, rest @ ..] if self.is_for(id) => {
+                self.walk(*iterable);
+                (Some(*target), rest)
+            }
+            _ => (None, children),
+        };
+        if let (Some(target), [_, iterable, ..]) = (target, children)
+            && is_filled_literal(self.ast, *iterable)
+        {
+            self.assign(target);
+        }
+        // `break` and `continue` leave with whatever the body has bound so far.
+        let mut names = Vec::new();
+        self.bindings(id, &mut names);
+        self.may_bind_now(&names);
+        let left = self.scope().now.clone();
+        if let Some(target) = target {
+            self.assign(target);
+        }
+        for &part in rest {
+            if self.ast.node(part).kind == AstNodeKind::Else {
+                // It may also run without the body.
+                self.join(&left);
+            }
+            if target.is_none() && Some(&part) == children.first() {
+                // The body runs if the condition of a `while` is true.
+                self.walk_condition(part);
+            } else {
+                self.walk(part);
+            }
+        }
+        self.join(&left);
+    }
+
+    /// A handler may start after any part of the body.
+    fn walk_try(&mut self, children: &[AstNodeId]) {
+        let ast = self.ast;
+        let Some((&body, clauses)) = children.split_first() else {
+            return;
+        };
+        let mut failed = self.scope().now.clone();
+        self.walk(body);
+        let mut done = self.scope().now.clone();
+        let finished = done.clone();
+        // An import that fails binds nothing, and after the last one nothing is left to fail.
+        let imports_one = |id| self.statements.get(id).is_some_and(|b| b.len() == 1);
+        let before_failing = match ast.child_ids(body) {
+            [before @ .., last] if imports_one(last) => before,
+            all => all,
+        };
+        let mut names = Vec::new();
+        for &statement in before_failing {
+            self.bindings(statement, &mut names);
+        }
+        self.may_bind(&mut failed, &names);
+        let mut handled = State::default();
+        let mut last = None;
+        for &clause in clauses {
+            match ast.node(clause).kind {
+                AstNodeKind::Except => {
+                    self.scope().now.clone_from(&failed);
+                    self.walk_all(ast.child_ids(clause));
+                    handled.join(&self.scope().now);
+                }
+                AstNodeKind::Finally => last = Some(clause),
+                _ => {
+                    self.scope().now.clone_from(&done);
+                    self.walk_all(ast.child_ids(clause));
+                    done.clone_from(&self.scope().now);
+                }
+            }
+        }
+        self.scope().now = done;
+        self.join(&handled);
+        if let Some(last) = last {
+            // It also runs when the body or a clause fails, but then nothing after it does.
+            let mut after = self.scope().now.clone();
+            let mut names = Vec::new();
+            for &clause in clauses.iter().filter(|&&clause| clause != last) {
+                self.bindings(clause, &mut names);
+            }
+            failed.join(&finished);
+            self.may_bind(&mut failed, &names);
+            self.join(&failed);
+            self.walk_all(ast.child_ids(last));
+            let mut names = Vec::new();
+            self.bindings(last, &mut names);
+            self.may_bind(&mut after, &names);
+            self.scope().now.keep(&after);
+        }
+    }
+
+    fn use_name(&mut self, id: AstNodeId) {
+        let ast = self.ast;
+        let Some(&at) = self.index.get(ast.node_text(id)) else {
+            return;
+        };
+        let values = self.lookup(at);
+        if values.named & DEFAULT != 0 {
+            self.names.insert_default(id);
+        }
+        let meaning = &self.meaning(at, values);
+        if meaning.imports.is_empty() {
+            return;
+        }
+        for name in meaning.names(self.targets, name_alone) {
+            let name = self.names.intern(&name);
+            self.names.insert(id, name);
+        }
+        // `name.a.b`: a module of the project may pass on what it imported.
+        let mut attributes = String::new();
+        let mut inner = id;
+        while let Some(outer) = ast.node(inner).parent
+            && ast.node(outer).kind == AstNodeKind::Attribute
+            && let [base, attribute] = *ast.child_ids(outer)
+            && base == inner
+        {
+            if !attributes.is_empty() {
+                attributes.push('.');
+            }
+            attributes.push_str(ast.node_text(attribute));
+            for name in self.targets.get(meaning, &attributes).unwrap_or_default() {
+                let name = self.names.intern(name);
+                self.names.insert(outer, name);
+            }
+            inner = outer;
+        }
+        if !self.uses.contains_key(meaning) {
+            self.uses.insert(meaning.clone(), BTreeSet::new());
+        }
+        if let Some(known) = self.uses.get_mut(meaning)
+            && !known.contains(&*attributes)
+        {
+            known.insert(attributes.into());
+        }
+    }
+
+    fn meaning(&self, at: usize, values: Values) -> Meaning {
+        let tracked = &self.tracked[at];
+        let named = tracked.imports.iter().enumerate();
+        let named = named.filter(|(number, _)| values.named & (2 << number) != 0);
+        let mut imports: Vec<Import> = named.map(|(_, import)| import.clone()).collect();
+        imports.extend(self.star_imports(values, &tracked.name));
+        Meaning {
+            imports,
+            own: values.named & OTHER != 0,
+            replaced: values.named & LAST == 0,
+        }
+    }
+
+    /// Each `import *` that may bring `name`, once.
+    fn star_imports(&self, values: Values, name: &str) -> Vec<Import> {
+        let mut imports = Vec::new();
+        for (number, (_, module)) in self.stars.iter().enumerate() {
+            let has = |stars: u64| stars & (1 << number) != 0;
+            if has(values.stars) {
+                let star = if has(values.maybe) {
+                    Star::Maybe
+                } else if has(values.either) {
+                    Star::Either
+                } else {
+                    Star::Always
+                };
+                let import = Import {
+                    star,
+                    ..Import::name(Arc::clone(module), name)
+                };
+                imports.retain(|known| *known != import);
+                imports.push(import);
+            }
+        }
+        imports
+    }
+
+    /// The imports the module's top level ends with.
+    fn export(&self, exports: &mut PythonExports) {
+        exports.stars = self.star_imports(self.scopes[0].now.others, "");
+        for (at, tracked) in self.tracked.iter().enumerate() {
+            let values = self.lookup(at);
+            if !values.is_bound() && !exports.stars.is_empty() {
+                exports.deleted.insert(tracked.name.clone());
+            }
+            let meaning = self.meaning(at, values);
+            // What only a `*` may bring is asked for when it is needed.
+            if meaning.imports.iter().any(|import| !import.is_star())
+                || (meaning.own && !meaning.imports.is_empty())
+            {
+                exports.imported.insert(tracked.name.clone(), meaning);
+            }
+        }
+    }
+
+    /// The other names of the module's top level, `__all__` and `import *`.
+    fn define(&self, body: &[AstNodeId], exports: &mut PythonExports) {
+        let ast = self.ast;
+        let (mut bindings, mut outer) = (Vec::new(), Vec::new());
+        // How many bindings came before the last `del` of a name.
+        let mut gone: FxHashMap<String, usize> = FxHashMap::default();
+        for &id in body {
+            self.bindings(id, &mut bindings);
+            if ast.node(id).kind == AstNodeKind::Delete {
+                let mut names = Vec::new();
+                self.targets(Some(id), &mut names);
+                let names = names.iter().filter_map(Binding::name);
+                gone.extend(names.map(|name| (name.to_string(), bindings.len())));
+            }
+            if self.declares_outer {
+                self.outer_bindings(id, JumpKind::Global, &mut outer);
+            }
+        }
+        bindings.extend(outer.into_iter().map(|(_, binding)| binding));
+        let mut lists = 0;
+        for (at, binding) in bindings.into_iter().enumerate() {
+            let deleted = binding.name().and_then(|name| gone.get(name));
+            if deleted.is_some_and(|&before| at < before) {
+                continue;
+            }
+            match binding {
+                Binding::Other("__all__") => lists += 1,
+                Binding::Other(name) | Binding::Default(name, _) => {
+                    exports.defined.insert(name.into());
+                }
+                Binding::Import(..) | Binding::Star(..) => {}
+            }
+        }
+        if lists > 0 {
+            let listed = body.iter().find_map(|&id| match *ast.child_ids(id) {
+                [target, .., value]
+                    if ast.node(id).kind == AstNodeKind::Assign
+                        && ast.node_text(target) == "__all__" =>
+                {
+                    string_list(ast, value)
+                }
+                _ => None,
+            });
+            let is_only = lists == 1 && !gone.contains_key("__all__");
+            exports.all = match listed {
+                Some(names) if is_only && !ast.text.contains("__all__.") => {
+                    DunderAll::Listed(names)
+                }
+                _ => DunderAll::Unknown,
+            };
+        }
+    }
+}
+
+/// The strings of a list or tuple that holds nothing else.
+pub(crate) fn string_list(ast: &NormalizedAst, id: AstNodeId) -> Option<Vec<Box<str>>> {
+    if !matches!(
+        ast.node(id).detail,
+        AstNodeDetail::Container(ContainerKind::List | ContainerKind::Tuple)
+    ) {
+        return None;
+    }
+    ast.child_ids(id)
+        .iter()
+        .map(|&item| {
+            if ast.node(item).detail != AstNodeDetail::Literal(LiteralKind::String) {
+                return None;
+            }
+            let parts = string_literal_parts(ast.language, ast.node_text(item))?;
+            Some(parts.iter().map(|part| part.body.as_ref()).collect())
+        })
+        .collect()
+}

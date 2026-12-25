@@ -264,7 +264,7 @@ import (
 )
 
 func f(a string) {
-	run.Command(a) //~ report, gap #28
+	run.Command(a) //~ report
 	run.LookPath(a)
 }
 
@@ -281,7 +281,7 @@ import (
 
 func f(b []byte) {
 	rand.Read(b) //~ report
-	mrand.Read(b) //~ report, gap #28
+	mrand.Read(b) //~ report
 }
 
 === rule-local-variable-named-like-package-is-clean

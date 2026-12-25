@@ -16,10 +16,10 @@ mod memory_workspace;
 
 use memory_workspace::{InMemoryWatchAdapter, PollAndApply};
 use octo_cli::engine::{CacheConfig, EngineConfig, WatchEvent, WorkspaceEngine, WorkspaceSource};
-use octo_core::{ExitCode, ScanReport, render_json};
+use octo_core::{ExitCode, IncompleteCode, ScanReport, render_json};
 use octo_match::RuleSource;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -676,6 +676,65 @@ rules:
         rules,
         &[],
     );
+
+    // A second build finds another `cfg.h`, which comes, changes and goes.
+    dir.write("inc/cfg.h", "#define DO_EXEC(x) system(sanitize(x))\n");
+    let entry = |include: &str| {
+        serde_json::json!({
+            "directory": dir.path(),
+            "file": "app.c",
+            "arguments": ["cc", include, "-c", "app.c"]
+        })
+    };
+    engine.apply_events(&[WatchEvent::Modified("inc/cfg.h".to_string())], &disk);
+    let two_builds = serde_json::json!([entry("-Iinc"), entry("-Itwo")]);
+    let cc = || "compile_commands.json".to_string();
+    let header = || "two/cfg.h".to_string();
+    for (label, path, text, event, count) in [
+        (
+            "two-builds",
+            cc(),
+            Some(two_builds.to_string()),
+            WatchEvent::Modified(cc()),
+            0,
+        ),
+        (
+            "header-comes",
+            header(),
+            Some("#define DO_EXEC(x) system(x)\n".into()),
+            WatchEvent::Created(header()),
+            1,
+        ),
+        (
+            "header-changes",
+            header(),
+            Some("#define DO_EXEC(x) puts(x)\n".into()),
+            WatchEvent::Modified(header()),
+            0,
+        ),
+        (
+            "header-goes",
+            header(),
+            None,
+            WatchEvent::Deleted(header()),
+            0,
+        ),
+    ] {
+        match text {
+            Some(text) => dir.write(&path, &text),
+            None => fs::remove_file(dir.path().join(&path)).unwrap(),
+        }
+        let result = engine.apply_events(&[event], &disk);
+        assert_disk_eq_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            dir.path(),
+            rules,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), count, "{label}");
+    }
 }
 
 #[test]
@@ -902,6 +961,82 @@ rules:
             rules,
             &[],
         );
+    }
+}
+
+/// A parameter keeps its place whatever its declaration looks like, also while that is edited. What is
+/// not understood is reported.
+#[test]
+fn parameters_keep_their_place_in_watch_and_in_a_cold_scan() {
+    let rules = r#"
+rules:
+  - id: third-argument
+    languages: [c, cpp]
+    severity: ERROR
+    message: m
+    mode: taint
+    pattern-sources:
+      - pattern: getenv(...)
+    pattern-sinks:
+      - pattern: system(...)
+"#;
+    let sources = [RuleSource {
+        file: "rules.yaml",
+        content: rules,
+    }];
+    let dir = TempDir::new("params_watch_eq");
+    let call = "void out(int n, char *a, char *s);\nint main(void) { char *b = 0; out(1, b, getenv(\"A\")); }\n";
+    dir.write("a.c", call);
+    dir.write("b.cc", &call.replace("out", "outcc"));
+    let define = |params: &str| {
+        dir.write("out.c", &format!("void out({params}) {{ system(s); }}\n"));
+        dir.write(
+            "out.cc",
+            &format!("void outcc({params}) {{ system(s); }}\n"),
+        );
+    };
+    define("int n, char *a, char *s");
+    let disk = DiskSource::new(dir.path());
+    let mut engine = WorkspaceEngine::initialize(EngineConfig::default(), &sources, &disk).unwrap();
+    for (params, findings, is_understood) in [
+        ("int, char *, char *s", 2, true),
+        ("int n, char *s, char *a", 0, true),
+        ("int, char *s, char *", 0, true),
+        ("int n, char *a __attribute__((unused)), char *s", 2, true),
+        ("int n, char *s __attribute__((unused)), char *a", 0, true),
+        (
+            "[[maybe_unused]] int n, char *a [[maybe_unused]], char *s",
+            2,
+            true,
+        ),
+        ("int n, char *a, __declspec(noalias) char *s", 2, true),
+        ("int n, __declspec(noalias) char *s, char *a", 0, true),
+        (
+            "int n ONE TWO, char * __attribute__((nonnull)) a, char *s",
+            2,
+            false,
+        ),
+        (
+            "int n ONE TWO, char *s, char * __attribute__((nonnull)) a",
+            0,
+            false,
+        ),
+    ] {
+        define(params);
+        let events = ["out.c", "out.cc"].map(|file| WatchEvent::Modified(file.to_string()));
+        let result = engine.apply_events(&events, &disk);
+        let report = &result.report;
+        assert_eq!(report.findings.len(), findings, "{params}");
+        let gaps = report.completeness.diagnostics.iter();
+        let errors = gaps.filter(|gap| gap.code == IncompleteCode::SyntaxParseError);
+        let files: BTreeSet<_> = errors.map(|gap| gap.file.as_str()).collect();
+        let not_understood = if is_understood {
+            vec![]
+        } else {
+            vec!["out.c", "out.cc"]
+        };
+        assert!(files.into_iter().eq(not_understood), "{params}");
+        assert_disk_eq_cold(params, report, result.exit_code, dir.path(), rules, &[]);
     }
 }
 
@@ -1757,4 +1892,23 @@ rules:
         leftovers.is_empty(),
         "found leftover atomic temp files: {leftovers:?}"
     );
+}
+
+/// Without these settings, watch keeps hundreds of MiB of free memory after each report.
+#[cfg(unix)]
+#[test]
+fn the_allocator_reads_its_settings() {
+    let out = Command::new(bin())
+        .arg("--version")
+        // Makes the allocator tell which settings it has read.
+        .env("_RJEM_MALLOC_CONF", "confirm_conf:true")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for setting in ["narenas:4", "dirty_decay_ms:1000"] {
+        assert!(
+            stderr.contains(&format!("Set conf value: {setting}\n")),
+            "{stderr}"
+        );
+    }
 }

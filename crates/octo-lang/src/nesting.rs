@@ -489,7 +489,9 @@ fn find_captures(
 }
 
 /// The functions around each function of the file.
-fn enclosing_functions(symbols: &FileSymbols) -> BTreeMap<CallableId, BTreeSet<CallableId>> {
+pub(crate) fn enclosing_functions(
+    symbols: &FileSymbols,
+) -> BTreeMap<CallableId, BTreeSet<CallableId>> {
     let mut around = BTreeMap::new();
     for scope in &symbols.scopes {
         let Some(callable) = scope.callable else {

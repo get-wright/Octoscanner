@@ -115,6 +115,24 @@ impl CompiledRuleSet {
         }
     }
 
+    /// The rules whose results may differ in a file of `language` in which something no longer
+    /// has one of the names in `changed`, or has it now. Every other rule finds the same.
+    pub fn rules_that_tell(&self, language: LanguageId, changed: &BTreeSet<&str>) -> Vec<RuleId> {
+        self.plan.names.that_tell(language, changed)
+    }
+
+    /// Whether one of `rules` could find something in a text of `language`. `words` are the
+    /// identifiers of the text and the parts of the names that are given to it.
+    pub fn may_find(
+        &self,
+        rules: &[RuleId],
+        language: LanguageId,
+        words: &FxHashSet<&str>,
+    ) -> bool {
+        self.plan
+            .may_find(language, words, |rule| rules.contains(&self.meta[rule].id))
+    }
+
     /// Compares `self` (old) against `next` (new) by rule name, separating presentation-only
     /// metadata updates from pattern/exactness/language/mode changes.
     pub fn diff_against(&self, next: &CompiledRuleSet) -> RuleSetDiff {
