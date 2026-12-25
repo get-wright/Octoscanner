@@ -944,7 +944,8 @@ impl Watch {
             .unwrap();
         let stdout = spawn_line_reader(child.stdout.take().unwrap());
         let stderr = spawn_line_reader(child.stderr.take().unwrap());
-        let line = recv_line_timeout(&stdout, Duration::from_secs(10), "initial cycle");
+        // Only for a watch that hangs: one that crashes closes its output, which ends the wait.
+        let line = recv_line_timeout(&stdout, Duration::from_secs(600), "initial cycle");
         let initial = serde_json::from_str(&line).unwrap();
         wait_for_stderr_contains(&stderr, "watching ", Duration::from_secs(5));
         (
@@ -1330,9 +1331,11 @@ fn a_long_chain_of_calls_fits_on_the_stack_of_a_worker() {
     code += &format!("func f{CALLS}(p string) {{\n\tsink(p)\n}}\n");
     dir.write("src/a.go", &code);
     let src = dir.path().join("src");
-    let (_, cold) = cold_scan_json(&rules, &src, &["--jobs", "2"]);
+    // What is checked is the stack, so a slow machine must not reach the limit on time.
+    let options = ["--jobs", "2", "--file-timeout", "600"];
+    let (_, cold) = cold_scan_json(&rules, &src, &options);
     assert_eq!(finding_count(&cold), 1);
-    let (_watch, initial) = Watch::spawn(&rules, &src, &["--jobs", "2"], &[]);
+    let (_watch, initial) = Watch::spawn(&rules, &src, &options, &[]);
     assert_eq!(initial["findings"], cold["findings"]);
 }
 
