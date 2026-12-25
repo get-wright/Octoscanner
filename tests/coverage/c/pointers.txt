@@ -1,0 +1,246 @@
+=== pointer-to-one-of-two
+static void f(int second) {
+    char *x = src(), *y = src();
+    char **p = &x;
+    if (second) p = &y;
+    *p = "ok";
+    sink(y); //~ report
+    sink(x); //~ report
+}
+int main() {
+    f(0);
+    f(1);
+}
+
+=== pointer-from-both-branches
+int main(int argc, char **argv) {
+    char *x = "x", *y = src(), *z = src();
+    char **p, **q;
+    if (argc < 5) p = &x; else p = &y;
+    *p = "ok";
+    sink(y); //~ report
+    if (argc < 5) q = &z; else q = &z;
+    *q = "ok";
+    sink(z);
+}
+
+=== pointer-moved-later-in-the-loop
+int main() {
+    char *x = "x", *y = "y";
+    char **p = &x;
+    for (int i = 0; i < 2; i++) {
+        x = src();
+        *p = "ok";
+        p = &y;
+    }
+    sink(x); //~ report
+    sink(y);
+}
+
+=== pointer-moved-in-a-loop-without-turns
+int main(int argc, char **argv) {
+    char *x = "x", *y = src();
+    char **p = &x;
+    while (argc > 5) {
+        p = &y;
+        argc--;
+    }
+    *p = "ok";
+    sink(y); //~ report
+    sink(x);
+}
+
+=== pointer-moved-in-a-switch
+int main(int argc, char **argv) {
+    char *x = "x", *y = src();
+    char **p = &x;
+    switch (argc) {
+    case 9:
+        p = &y;
+        break;
+    default:
+        break;
+    }
+    *p = "ok";
+    sink(y); //~ report
+    sink(x);
+}
+
+=== pointer-moved-before-jumping-back
+int main() {
+    char *x = "x", *y = "y";
+    char **p = &x;
+    int turns = 0;
+again:
+    x = src();
+    *p = "ok";
+    p = &y;
+    if (turns++ < 1) goto again;
+    sink(x); //~ report
+    sink(y);
+}
+
+=== pointer-moved-in-a-condition
+int main(int argc, char **argv) {
+    char *x = "x", *y = src();
+    char **p = &x;
+    if (argc > 5 && (p = &y)) argc = 1;
+    *p = "ok";
+    sink(y); //~ report
+    sink(x);
+}
+
+=== pointer-moved-by-a-function
+static char *other = "other";
+static void move(char ***p) { *p = &other; }
+int main() {
+    char *x = src(), *y = src();
+    char **p = &x;
+    move(&p);
+    *p = "ok";
+    sink(x); //~ report
+    p = &y;
+    *p = "ok";
+    sink(y);
+}
+
+=== global-pointer-moved-by-a-function
+static char *other = "other", *x;
+static char **p;
+static void move(void) { p = &other; }
+int main() {
+    x = src();
+    p = &x;
+    move();
+    *p = "ok";
+    sink(x); //~ report
+    p = &x;
+    *p = "ok";
+    sink(x);
+}
+
+=== pointer-moved-through-an-uncertain-pointer
+int main(int argc, char **argv) {
+    char *x = src(), *y = "y";
+    char **p = &x, **q = &x;
+    char ***pp = &q;
+    if (argc < 5) pp = &p;
+    *pp = &y;
+    *p = "ok";
+    sink(x); //~ report
+}
+
+=== pointer-to-a-pointer-to-one-of-two
+int main(int argc, char **argv) {
+    char *x = "x", *y = src();
+    char **p = &x, **q = &y;
+    char ***pp = &p;
+    if (argc > 5) pp = &q;
+    **pp = "ok";
+    sink(y); //~ report
+}
+
+=== pointer-stepped-to-the-next-field
+struct S { char *a; char *b; };
+int main() {
+    struct S s = {0};
+    s.a = src();
+    char **p = &s.a;
+    p++;
+    *p = "ok";
+    sink(s.a); //~ report
+}
+
+=== field-behind-a-pointer-that-moves
+struct S { char *a; };
+struct T { struct S *s; };
+int main() {
+    struct S s = {0}, t = {0};
+    struct S *q = &s;
+    char **p = &q->a;
+    q = &t;
+    q->a = src();
+    *p = "ok";
+    sink(q->a); //~ report
+    struct T o = {&s};
+    char **r = &o.s->a;
+    o.s = &t;
+    o.s->a = src();
+    *r = "ok";
+    sink(o.s->a); //~ report
+}
+
+=== field-through-a-pointer-to-one-of-two
+struct S { char *a; };
+int main(int argc, char **argv) {
+    struct S s = {"x"}, t = {"y"};
+    t.a = src();
+    struct S *p = &s;
+    if (argc > 5) p = &t;
+    (*p).a = "ok";
+    sink(t.a); //~ report
+}
+
+=== parameter-that-may-point-elsewhere
+static void f(int argc, char **p) {
+    char *y = src();
+    if (argc > 5) p = &y;
+    *p = "ok";
+    sink(y); //~ report
+}
+int main(int argc, char **argv) {
+    char *x = "x";
+    f(argc, &x);
+}
+
+=== sure-pointer-cleans
+struct S { char *a; };
+static void fill(struct S *s) { s->a = src(); }
+static void f(struct S *s) {
+    char **p = &s->a;
+    *p = "ok";
+    sink(s->a);
+}
+int main(int argc, char **argv) {
+    char *x = src(), *y = src();
+    char **p = &x;
+    *p = "ok";
+    p = &y;
+    *p = "ok";
+    sink(x);
+    sink(y);
+    if (argc < 5) {
+        char **q = &x;
+        x = src();
+        sink(x); //~ report
+        *q = "ok";
+        sink(x);
+    }
+    char *z = "z", **r = &z;
+    for (int i = 0; i < 2; i++) {
+        z = src();
+        *r = "ok";
+    }
+    sink(z);
+    struct S s;
+    fill(&s);
+    char **t = &s.a;
+    *t = "ok";
+    sink(s.a);
+    fill(&s);
+    f(&s);
+    char **u = &z;
+    z = src();
+    *u = "ok";
+    sink(z);
+    fill((struct S *)&u);
+}
+
+=== value-read-back-through-an-uncertain-pointer
+int main(int argc, char **argv) {
+    char *x = "x", *y = src();
+    char **p = &x;
+    if (argc > 5) p = &y;
+    *p = "ok";
+    sink(*p); //~ clean, gap no-issue: what was just written through a pointer with several targets
+}

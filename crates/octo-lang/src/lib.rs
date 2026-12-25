@@ -9,6 +9,7 @@ mod c_family;
 mod c_index;
 mod c_lower;
 mod c_pattern;
+mod c_pointers;
 mod c_preproc;
 mod chain;
 mod cpp_cfg;
