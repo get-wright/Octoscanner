@@ -171,15 +171,12 @@ impl<'a> RuleMatcher<'a> {
                                     if !self.tick() {
                                         return Vec::new();
                                     }
-                                    let (inner, outer) = if h.range().contains(p.range()) {
-                                        (p, h)
-                                    } else if p.range().contains(h.range()) {
-                                        (h, p)
-                                    } else {
-                                        continue;
-                                    };
-                                    if let Some(env) = inner.env.merge(self.ast, &outer.env) {
-                                        joined.push(MatchHit { env, ..*inner });
+                                    for (inner, outer) in [(p, h), (h, p)] {
+                                        if outer.range().contains(inner.range())
+                                            && let Some(env) = inner.env.merge(self.ast, &outer.env)
+                                        {
+                                            joined.push(inner.inside(outer, env));
+                                        }
                                     }
                                 }
                             }
@@ -213,7 +210,7 @@ impl<'a> RuleMatcher<'a> {
                             if ins.range().contains(m.range())
                                 && let Some(env) = m.env.merge(self.ast, &ins.env)
                             {
-                                next.push(MatchHit { env, ..*m });
+                                next.push(m.inside(ins, env));
                             }
                         }
                     }

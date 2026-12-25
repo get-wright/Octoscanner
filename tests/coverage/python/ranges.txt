@@ -400,3 +400,35 @@ patterns:
 def f(a, b): #~ clean, gap no-issue: a bare metavariable matches the name of a parameter
     g(a) #~ report
     return b #~ report
+
+=== range-same-metavariable-found-twice
+--- rule
+patterns:
+  - patterns:
+      - pattern: run(...)
+      - pattern-inside: |
+          def $F(..., $X, ...):
+              ...
+  - pattern: run($X)
+  - focus-metavariable: $X
+--- a.py
+def f(x):
+    run(x) #~ report
+def g(x):
+    run(1)
+
+=== range-taint-sink-focus-in-the-second-of-two
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - patterns:
+      - pattern: $X
+      - patterns:
+          - pattern: sink($A, $X)
+          - focus-metavariable: $X
+--- a.py
+x = src()
+sink(x, 1)
+sink(1, x) #~ report

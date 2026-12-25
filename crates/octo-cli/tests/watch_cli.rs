@@ -1342,3 +1342,38 @@ fn watch_sees_a_new_file_that_shadows_an_included_one() {
 fn watch_sees_a_gitignored_header_that_shadows_an_included_one() {
     assert_a_shadowing_header_matches_cold("shadow_ignored", "/x.h\n", "x.h");
 }
+
+const NESTED_RANGES_TAINT: &str = r#"rules:
+  - id: inner-in-outer
+    languages: [python]
+    message: inner
+    severity: ERROR
+    mode: taint
+    pattern-sources:
+      - pattern: src(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: outer(...)
+          - pattern: inner(...)
+"#;
+
+#[test]
+fn watch_finds_sinks_inside_other_patterns_like_a_cold_scan() {
+    let dir = TempDir::new("nested_ranges");
+    let rules = dir.write("rules.yaml", NESTED_RANGES_TAINT);
+    dir.write("src/b.py", "from a import run\nrun(src())\n");
+    dir.write("src/a.py", "def run(x):\n    outer(inner(1), x)\n");
+    let src = dir.path().join("src");
+    let (watch, first) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&first), 0);
+    for (body, findings) in [
+        ("outer(inner(x))", 1),
+        ("inner(x)", 0),
+        ("outer(g(inner(x)))", 1),
+    ] {
+        dir.write("src/a.py", &format!("def run(x):\n    {body}\n"));
+        let (_, cold) = cold_scan_json(&rules, &src, &[]);
+        assert_eq!(finding_count(&cold), findings, "{body}");
+        watch.expect(body, &cold);
+    }
+}

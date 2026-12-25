@@ -3205,6 +3205,19 @@ fn a_focus_is_the_smaller_of_the_match_and_what_the_metavariable_stands_for() {
         "patterns:\n- pattern: outer($X, ...)\n- pattern: load($X)\n- focus-metavariable: $X";
     assert_texts(py, both, "outer(one, load(one))\n", &["one"]);
 
+    // Where both ranges are the same, a metavariable stands for the code that either one found.
+    let either =
+        "patterns:\n- pattern: load($X, ...)\n- pattern: load(..., $X)\n- focus-metavariable: $X";
+    assert_texts(py, either, "load(a, a)\n", &["a", "a"]);
+    let block = "- patterns:\n  - pattern: run(...)\n  - pattern-inside: |\n      def $F(..., $X, ...):\n          ...\n";
+    let call = "- pattern: run($X)\n";
+    for entries in [[block, call], [call, block]] {
+        let formula = format!("patterns:\n{}- focus-metavariable: $X", entries.concat());
+        let source = "def f(xyz):\n    run( xyz )\n";
+        assert_texts(py, &formula, source, &["xyz"]);
+        assert_lines(py, &formula, source, &[2]);
+    }
+
     // The outer block sees only the focus of the one inside.
     let nested = |rest: &str| {
         format!(

@@ -46,6 +46,17 @@ impl<Env> MatchHit<Env> {
         self.focus.map_or(self.span, |focus| focus.span)
     }
 
+    /// This match as one that lies in `around`, where both together bind `env`. A focus on the same
+    /// code is kept, whichever of the two has it.
+    pub(crate) fn inside(&self, around: &Self, env: Env) -> Self {
+        let same = around.focus.filter(|focus| focus.span == self.range());
+        Self {
+            focus: self.focus.or(same),
+            env,
+            ..*self
+        }
+    }
+
     /// Narrows the range to `target`. There is no match left if the two lie apart.
     pub(crate) fn focused_on(mut self, target: FocusTarget) -> Option<Self> {
         if self.range().contains(target.span) {

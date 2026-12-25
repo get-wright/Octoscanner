@@ -454,10 +454,11 @@ impl<'a> OptRuleMatcher<'a> {
                         .map(|h| remap_hit(h, remap, sc))
                         .collect();
                     if let Some(mut prev) = current.take() {
-                        let mut joined = self.join_nested(&mut prev, &mut hits, |_, _| true);
-                        joined.extend(
-                            self.join_nested(&mut hits, &mut prev, |inner, outer| inner != outer),
-                        );
+                        let mut joined = self.join_nested(&mut prev, &mut hits);
+                        joined.extend(self.join_nested(&mut hits, &mut prev));
+                        // One range can lie in many others, and the same one in both.
+                        let mut seen = FxHashSet::default();
+                        joined.retain(|hit| seen.insert((hit.range(), hit.env.clone())));
                         hits = joined;
                     }
                     if self.aborted() || hits.is_empty() {
@@ -475,7 +476,7 @@ impl<'a> OptRuleMatcher<'a> {
                     };
                     let mut inside_hits = self.eval_pattern_ref(iref, sc);
                     inside_hits.retain(|hit| !surely || hit.env.doubts.is_empty());
-                    matches = self.join_nested(&mut matches, &mut inside_hits, |_, _| true);
+                    matches = self.join_nested(&mut matches, &mut inside_hits);
                     if self.aborted() || matches.is_empty() {
                         return Vec::new();
                     }
@@ -547,17 +548,12 @@ impl<'a> OptRuleMatcher<'a> {
         }
     }
 
-    /// The hits of `inner` that lie in a hit of `outer` and bind the same, once for each way to
-    /// bind. `accept` gets both ranges. Sorts both lists, then sweeps over them.
-    fn join_nested(
-        &mut self,
-        inner: &mut [MatchHit],
-        outer: &mut [MatchHit],
-        accept: impl Fn(ByteSpan, ByteSpan) -> bool,
-    ) -> Vec<MatchHit> {
+    /// The hits of `inner` that lie in a hit of `outer` and bind the same, once for each such hit.
+    /// Sorts both lists, then sweeps over them.
+    fn join_nested(&mut self, inner: &mut [MatchHit], outer: &mut [MatchHit]) -> Vec<MatchHit> {
         sort_hits_by_range(inner);
         sort_hits_by_range(outer);
-        let mut joined: Vec<MatchHit> = Vec::new();
+        let mut joined = Vec::new();
         // Those that start before the current hit and reach it.
         let mut active: Vec<&MatchHit> = Vec::new();
         let mut upcoming = outer.iter().peekable();
@@ -567,17 +563,14 @@ impl<'a> OptRuleMatcher<'a> {
                 active.push(around);
             }
             active.retain(|around| around.range().end >= range.start);
-            let first = joined.len();
             for around in &active {
                 if !self.tick() {
                     return Vec::new();
                 }
                 if around.range().contains(range)
-                    && accept(range, around.range())
                     && let Some(env) = merge_slots(self.ast, &hit.env, &around.env)
-                    && joined[first..].iter().all(|other| other.env != env)
                 {
-                    joined.push(MatchHit { env, ..*hit });
+                    joined.push(hit.inside(around, env));
                 }
             }
         }
