@@ -322,18 +322,26 @@ rules:
     );
 }
 
-/// A broad pattern is only evaluated if those that match in few places do match, wherever they are
-/// written.
+/// What a `patterns` reports lies in a match of each of its patterns. So broad patterns cost little next
+/// to one that matches in few places or in none, wherever they are written.
 #[test]
 fn broad_patterns_do_not_use_up_the_steps_of_a_rule() {
     let dir = TempDir::new("broad_patterns");
+    let nested: String = (0..2000)
+        .map(|i| format!("x{i} = f(f(f(f({i}))))\n"))
+        .collect();
     let items = "item(0)\n".repeat(1000);
-    let source = format!("{items}start()\nend()\n");
+    let source = format!("{items}{nested}start()\nend()\nsink(f(1))\n");
     let input = dir.write("a.py", &source);
     let items = r#""item(...)\n...\nitem(...)""#;
-    for patterns in [
-        vec!["start()", "end()", items, "absent()"],
-        vec![items, "absent()"],
+    for (patterns, found) in [
+        (vec!["start()", "end()", items, "absent()"], 0),
+        (vec![items, "absent()"], 0),
+        (vec!["start()", "end()", items], 0),
+        (vec![items, "end()", "start()"], 0),
+        (vec!["sink(...)", "$X", "$Y"], 5),
+        (vec!["$X", "sink(...)", "$Y"], 5),
+        (vec!["$X", "$Y", "sink(...)"], 5),
     ] {
         let list: String = patterns
             .iter()
@@ -352,7 +360,7 @@ fn broad_patterns_do_not_use_up_the_steps_of_a_rule() {
         let reached = &report["completeness"]["has_degradation"];
         assert_eq!(
             (findings, reached),
-            (0, &Value::Bool(false)),
+            (found, &Value::Bool(false)),
             "{patterns:?}"
         );
     }
