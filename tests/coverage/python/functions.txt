@@ -1193,3 +1193,15 @@ def main():
     sink(a.v) #~ report
     sink(a.w)
     sink(b.v)
+
+=== function-in-an-assignment-expression
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def main(call=None):
+    if (first := one):
+        first(src())
+    (call := call or two)(src())
+    call(src())
+main()

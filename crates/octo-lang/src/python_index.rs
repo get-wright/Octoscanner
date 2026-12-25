@@ -1418,6 +1418,7 @@ fn resolve_file_calls_with_resolver(
                         member_names,
                         var_classes: &var_classes,
                         outer_classes: &classes_in_file,
+                        max_poly,
                     };
                     let leads = objects.leads(s.file_id, callee_name, resolver);
                     let found: Vec<ClassId> = classes_of(&leads).collect();
@@ -1464,9 +1465,9 @@ fn resolve_file_calls_with_resolver(
                 member_names,
                 var_classes: &var_classes,
                 outer_classes: &classes_in_file,
+                max_poly,
             },
             guessed_vars: &guessed_vars,
-            max_poly,
         };
         let mut inner: BTreeMap<CallSiteKey, CallSiteMeta> =
             inner_call_sites(local_to_func, (s.file_id, f.callable), &f.inner_calls).collect();
@@ -1872,6 +1873,7 @@ struct Objects<'a> {
     var_classes: &'a FxHashMap<SymbolId, BTreeSet<ClassId>>,
     /// Those of the functions before this one in the file, among them the functions around it.
     outer_classes: &'a FxHashMap<SymbolId, BTreeSet<ClassId>>,
+    max_poly: usize,
 }
 
 impl Objects<'_> {
@@ -1917,30 +1919,28 @@ impl Objects<'_> {
     }
 
     /// What `lead` stands for if it reads something from a class or an object. That may always be
-    /// something else as well: any code can assign `object.name`. A method of an object that the call
-    /// shows is left to the call.
+    /// something else as well, as any code can assign `object.name`, so `lead` itself stays. A
+    /// method of an object that the call shows is left to the call.
     fn read(&self, lead: Lead, is_held: bool, resolver: &mut PyResolver<'_>) -> Vec<Lead> {
-        if let Some(ResolvedEntity::ClassAttribute(class, name)) = &lead.target {
-            if self.is_method(*class, name) || !self.has(*class, name) {
-                return vec![lead];
-            }
-            let mut leads = self.members(&[*class], name, false, resolver);
-            leads.push(Lead {
-                origin: Origin::Other(Other::Local),
-                target: None,
-                ..lead
-            });
-            return leads;
-        }
         let mut leads = Vec::new();
-        if let Some((classes, name)) = self.object(&lead).filter(|_| lead.target.is_none()) {
+        if let Some(ResolvedEntity::ClassAttribute(class, name)) = &lead.target {
+            if !self.is_method(*class, name) {
+                leads = self.members(&[*class], name, false, resolver);
+            }
+        } else if let Some((classes, name)) = self.object(&lead).filter(|_| lead.target.is_none()) {
             for class in classes {
-                if self.has(*class, name) && (is_held || !self.is_method(*class, name)) {
+                if self.is_method(*class, name) {
+                    if is_held {
+                        leads.append(&mut self.members(&[*class], name, true, resolver));
+                    }
+                } else if self.member_names.assigned.contains(name) {
                     let classes = &self.member_names.subclasses[class];
-                    leads.extend(self.members(classes, name, true, resolver));
+                    leads.append(&mut self.members(classes, name, true, resolver));
                 }
             }
         }
+        // The call has a note already, which covers the rest.
+        leads.truncate(self.max_poly);
         leads.push(lead);
         leads
     }
@@ -1967,38 +1967,41 @@ impl Objects<'_> {
                 continue;
             }
             for value in &owner.attributes[name].values {
-                let mut found = resolver.leads(owner.file, value);
-                // In the body of a class, a name may also be that of a method.
-                let method = owner.methods.get(&value.text);
-                if let Some((&method, lead)) = method.zip(found.last().cloned())
-                    && lead.origin != Origin::Import
-                {
-                    let target = Some(ResolvedEntity::Func(method));
-                    found.push(Lead { target, ..lead });
-                }
-                for lead in &mut found {
-                    if let Some(ResolvedEntity::Func(function)) = lead.target
-                        && is_object
-                        && !value.is_static
-                    {
-                        lead.target = Some(ResolvedEntity::Method(function));
+                let kind = match is_object && !value.is_static {
+                    true => ResolvedEntity::Method,
+                    false => ResolvedEntity::Func,
+                };
+                for lead in resolver.leads(owner.file, value) {
+                    let mut functions = match &lead.target {
+                        Some(ResolvedEntity::Func(function)) => vec![*function],
+                        Some(ResolvedEntity::ClassAttribute(class, name)) => {
+                            self.methods(*class, name, 0)
+                        }
+                        _ => Vec::new(),
+                    };
+                    // In the body of a class, a name may also be that of a method.
+                    if lead.origin != Origin::Import {
+                        functions.extend(owner.methods.get(&value.text));
+                    }
+                    let targets = functions.iter().map(|&function| Some(kind(function)));
+                    leads.extend(targets.map(|target| Lead {
+                        target,
+                        ..lead.clone()
+                    }));
+                    if functions.is_empty() {
+                        leads.push(lead);
                     }
                 }
-                leads.append(&mut found);
             }
         }
         leads
     }
 
-    fn has(&self, class: ClassId, name: &str) -> bool {
-        !self.owners(&[class], name).is_empty()
-    }
-
-    /// Whether an object of `class` surely has a method by that name.
+    /// Whether what an object of `class` has by that name is a method.
     fn is_method(&self, class: ClassId, name: &str) -> bool {
         let owners = self.owners(&[class], name);
-        let mut owners = owners.iter().map(|owner| &self.classes[owner.0]);
-        owners.all(|owner| owner.methods.contains_key(name))
+        let has_method = |owner: &ClassId| self.classes[owner.0].methods.contains_key(name);
+        !owners.is_empty() && owners.iter().all(has_method)
     }
 
     /// The classes that give an object of one of `classes` the name, with a method or an assignment.
@@ -2026,7 +2029,6 @@ struct CallResolveCtx<'a> {
     nested_map: Option<&'a BTreeMap<String, FuncId>>,
     objects: Objects<'a>,
     guessed_vars: &'a FxHashSet<SymbolId>,
-    max_poly: usize,
 }
 
 /// Builtin exception constructors, by their naming convention.
@@ -2098,8 +2100,8 @@ fn is_python_builtin(name: &str) -> bool {
     )
 }
 
-/// Finds what a call may run. If that rests on the class of an object which may have another
-/// (`is_guess`), or on the default value of a parameter, it may run something else as well.
+/// Finds what a call may run. It may run something else as well if the object may have another class,
+/// or the variable that is called another value.
 /// `inner` are the inner functions that the name may be bound to.
 fn resolve_call(
     ctx: &CallResolveCtx<'_>,
@@ -2134,9 +2136,9 @@ fn resolve_call(
         join_resolutions(is_guess, &found)
     };
     if let Some(targets) = resolution.targets_mut()
-        && targets.len() > ctx.max_poly
+        && targets.len() > ctx.objects.max_poly
     {
-        targets.truncate(ctx.max_poly);
+        targets.truncate(ctx.objects.max_poly);
         let code = IncompleteCode::PolymorphicTargetBudgetExceeded;
         report(call, code, resolver);
     }
@@ -2288,8 +2290,8 @@ fn resolve_call_site(
         && let Some(method) = &call.method_name
         && let Some(ResolvedEntity::Class(class)) = created.target
     {
-        let methods = ctx.objects.methods(class, method, 0);
-        if !methods.is_empty() {
+        if ctx.objects.is_method(class, method) {
+            let methods = ctx.objects.methods(class, method, 0);
             return (CallResolution::Resolved(methods), SelfArg::Bound);
         }
         let assigned = ctx.objects.members(&[class], method, true, resolver);

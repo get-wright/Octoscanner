@@ -1,4 +1,5 @@
-//! What a Python name means where it is used, according to the imports that reach it.
+//! What a Python name means where it is used, according to the imports and assignments that
+//! reach it.
 //!
 //! Python decides per scope: a name bound anywhere in a function is local to it. Within a scope
 //! the statements are followed in order, so `f = None` after `from a import f` ends the import,
@@ -13,7 +14,7 @@ use crate::ParseLimits;
 use crate::names::{
     Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star,
 };
-use crate::python_cfg::{assigns, is_filled_literal};
+use crate::python_cfg::{assigns, is_annotation, is_filled_literal};
 use crate::python_index::{
     PyImport, dotted_expr_name, import_statement, imported_names, named_defaults,
 };
@@ -483,7 +484,7 @@ fn import_bindings<'a>(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding
 
 impl<'a> Resolver<'a> {
     /// Finds the names worth following: those an import binds, or every name if one is a `*`, and
-    /// parameters with a default value that is a name.
+    /// those that get a name as their value.
     fn track(&mut self) {
         let ast = self.ast;
         let mut star = false;
@@ -653,7 +654,7 @@ impl<'a> Resolver<'a> {
         let name = ast.node_text(target);
         let mut held = Held::default();
         match ast.node(id).kind {
-            _ if ast.node(target).kind != AstNodeKind::Identifier || self.is_annotation(id) => {
+            _ if ast.node(target).kind != AstNodeKind::Identifier || is_annotation(ast, value) => {
                 held.other = true;
             }
             AstNodeKind::Loop => {
@@ -783,15 +784,6 @@ impl<'a> Resolver<'a> {
     fn is_type_parameters(&self, id: AstNodeId) -> bool {
         matches!(self.ast.node(id).kind, AstNodeKind::Opaque(_))
             && self.ast.node_text(id).starts_with('[')
-    }
-
-    /// `name: type` without a value, which binds nothing.
-    fn is_annotation(&self, id: AstNodeId) -> bool {
-        let ast = self.ast;
-        matches!(*ast.child_ids(id), [target, _] if {
-            let after = ast.node(target).span.end as usize;
-            ast.text[after..].trim_start().starts_with(':')
-        })
     }
 
     /// The names an assignment target binds. `a.b` and `a[0]` bind none.
@@ -1140,7 +1132,10 @@ impl<'a> Resolver<'a> {
                     return;
                 };
                 self.walk_all(values);
-                if !(node.kind == AstNodeKind::Assign && self.is_annotation(id)) {
+                if !values
+                    .last()
+                    .is_some_and(|&value| is_annotation(ast, value))
+                {
                     let kept = self.kept(*target, values);
                     self.walk_target(*target);
                     self.bind_all(&self.assigned(id));
@@ -1506,7 +1501,8 @@ impl<'a> Resolver<'a> {
         self.bindings(id, &mut names);
         self.may_bind_now(&names);
         let left = self.scope().now.clone();
-        if target.is_some() {
+        if let Some(target) = target {
+            self.walk_target(target);
             self.bind_all(&self.assigned(id));
         }
         for &part in rest {

@@ -1177,3 +1177,54 @@ class A:
         sink(clean(src())) #~ report
 def main():
     A().run()
+
+=== class-attribute-that-is-a-method-of-another-class
+class Base:
+    def other(self, x):
+        sink(self)
+        sink(x) #~ report
+class A(Base):
+    show = Base.other
+    def go(self):
+        self.show(src())
+def main():
+    A().show(src())
+    A().go()
+
+=== class-attribute-in-front-of-a-method-of-the-base-class
+def loud(self, x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+class A:
+    def show(self, x):
+        pass
+class B(A):
+    show = loud
+class C:
+    @staticmethod
+    def step(x):
+        sink(x) #~ report
+class D(C):
+    if not C:
+        step = quiet
+def main():
+    B().show(src())
+    D.step(src())
+
+=== class-attribute-that-only-a-subclass-has
+class Form:
+    def __init__(self, x):
+        sink(x) #~ report
+class View:
+    form = None
+    def go(self):
+        self.form(src())
+        self.check(src())
+def check(x):
+    sink(x) #~ report
+class Edit(View):
+    form = Form
+    check = staticmethod(check)
+def main():
+    Edit().go()
