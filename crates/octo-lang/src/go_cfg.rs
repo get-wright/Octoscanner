@@ -1064,36 +1064,33 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// called code does not add it itself. The pointers among them are uncertain from here on, as the
     /// call may move them.
     fn follow_call(&mut self, call: &CallInstr) -> [SecondNames; 2] {
-        let mut found = [SecondNames::new(), SecondNames::new()];
-        loop {
-            let now = [self.second_names_in(call), self.pointees_in(call)];
-            for (found, now) in found.iter_mut().zip(now) {
-                for (first, others) in now {
-                    if let VarBase::Local(pointer) = first {
-                        self.update_pointer(pointer);
-                    }
-                    found.entry(first).or_default().extend(others);
+        let mut written = self.written_by(call);
+        let mut pointees = self.pointees_in(call);
+        for (&first, targets) in written.iter().chain(&pointees) {
+            if let VarBase::Local(pointer) = first {
+                self.update_pointer(pointer);
+            }
+            for &moved in targets {
+                if let VarBase::Local(moved) = moved {
+                    self.doubt(moved);
                 }
             }
-            let others = found.iter().flat_map(SecondNames::values).flatten();
-            let moved = others.filter_map(|&var| match var {
-                VarBase::Local(pointer) => Some(pointer),
-                _ => None,
-            });
-            let moved: BTreeSet<SymbolId> = moved.collect();
-            let was_known = moved.iter().any(|&var| self.pointers.get(var).is_some());
-            for var in moved {
-                self.doubt(var);
-            }
-            // A pointer that was known until now has a value of its own, which the call may write to.
-            if !was_known {
-                return found;
-            }
         }
+        // Only now is it known which pointers have a value of their own.
+        let pointers_to = self.pointers_to_each();
+        for &var in pointers_to.keys().filter(|&&var| self.is_shared(var)) {
+            written.entry(var).or_default();
+        }
+        for (&first, same) in written.iter_mut().chain(&mut pointees) {
+            add_pointers_to(first, same, &pointers_to);
+        }
+        written.retain(|_, others| !others.is_empty());
+        pointees.retain(|_, others| !others.is_empty());
+        [written, pointees]
     }
 
-    /// The [second names](FunctionCfg::second_names) of what the code that `call` runs may write to.
-    fn second_names_in(&self, call: &CallInstr) -> SecondNames {
+    /// What the code that `call` runs may write to, each with the variables that it then is.
+    fn written_by(&self, call: &CallInstr) -> SecondNames {
         // The variables that it may write to, each with other variables that are the same place.
         let mut written = SecondNames::new();
         for arg in call.receiver.iter().chain(&call.args) {
@@ -1115,19 +1112,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 written.entry(pointer).or_default().insert(var);
             }
         }
-        let pointers_to = self.pointers_to_each();
-        for &var in pointers_to.keys().filter(|&&var| self.is_shared(var)) {
-            written.entry(var).or_default();
-        }
-        for (&first, same) in &mut written {
-            add_pointers_to(first, same, &pointers_to);
-        }
-        written.retain(|_, others| !others.is_empty());
         written
     }
 
-    /// The [pointees](FunctionCfg::pointees) of what the code that `call` runs gets, with the other
-    /// pointers to them.
+    /// The [pointees](FunctionCfg::pointees) of what the code that `call` runs gets.
     fn pointees_in(&self, call: &CallInstr) -> SecondNames {
         let mut pointees = SecondNames::new();
         for arg in call.receiver.iter().chain(&call.args) {
@@ -1139,13 +1127,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 pointers.insert(place.base);
             }
             let targets = pointers.into_iter();
-            let mut targets: BTreeSet<_> = targets
-                .flat_map(|pointer| self.pointers.targets(pointer))
-                .collect();
-            if !targets.is_empty() {
-                add_pointers_to(place.base, &mut targets, &self.pointers_to_each());
-                pointees.entry(place.base).or_default().extend(targets);
-            }
+            let targets = targets.flat_map(|pointer| self.pointers.targets(pointer));
+            pointees.entry(place.base).or_default().extend(targets);
         }
         pointees
     }
