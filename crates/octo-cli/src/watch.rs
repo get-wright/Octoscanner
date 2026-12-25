@@ -251,6 +251,9 @@ impl FsWorkspaceSource {
     /// Lists all files. A root that is missing by now has none, and the user is told.
     fn discover_all(&self) -> Result<Vec<String>, String> {
         let missing = self.find_missing_roots();
+        // The relative paths stay the same without the missing roots.
+        let common_root =
+            (!missing.is_empty() && self.roots.len() > 1).then(|| self.probe_root.clone());
         let present = self.roots.iter().filter(|root| !missing.contains(root));
         let present: Vec<PathBuf> = present.cloned().collect();
         if let Ok(mut old) = self.missing_roots.lock() {
@@ -259,8 +262,6 @@ impl FsWorkspaceSource {
             }
             *old = missing;
         }
-        // The relative paths stay the same without the missing roots.
-        let common_root = (self.roots.len() > 1).then(|| self.probe_root.clone());
         let opts = DiscoveryOptions {
             include_set: self.include_set.as_ref(),
             exclude_set: self.exclude_set.as_ref(),
