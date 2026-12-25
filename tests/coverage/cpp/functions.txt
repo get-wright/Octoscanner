@@ -812,7 +812,7 @@ int main() {
 }
 
 === overload-for-a-negated-object
-struct Mask { Mask operator!() const; };
+struct Mask { Mask operator!() const { return *this; } };
 typedef Mask Bits;
 void f(Mask m, const char *b) { sink(b); } //~ report
 void f(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
