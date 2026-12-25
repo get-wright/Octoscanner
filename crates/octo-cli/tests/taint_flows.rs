@@ -4592,7 +4592,7 @@ fn a_focus_on_something_that_is_not_analyzed_is_reported() {
         ),
         (&LANGUAGES, "$X($Y)", "src().v(a)", true),
         (&LANGUAGES, "$X($Y)", "run(src())", false),
-        (&["python"], "run(lambda: $X)", "run(lambda: a)", true),
+        (&["python"], "run(lambda: $X)", "run(lambda: a)", false),
         // Nothing takes the value.
         (&["python"], "assert $X", "assert g(src(), a)", true),
         (&["python"], "assert $X", "assert a", true),

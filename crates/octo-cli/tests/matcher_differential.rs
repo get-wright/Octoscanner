@@ -3240,6 +3240,32 @@ fn a_focus_is_the_smaller_of_the_match_and_what_the_metavariable_stands_for() {
     }
 }
 
+/// Two that overlap do not match together, so it counts which are compared first: the last ones, as in
+/// Semgrep and OpenGrep.
+#[test]
+fn patterns_are_joined_from_last_to_first() {
+    let first = r#""start()\nprobe()""#;
+    let second = r#""probe()\nend()""#;
+    let small = "probe()";
+    for (order, expected) in [
+        ([first, second, small], &["probe()"][..]),
+        ([first, small, second], &["probe()"]),
+        ([second, first, small], &["probe()"]),
+        ([second, small, first], &["probe()"]),
+        ([small, first, second], &[]),
+        ([small, second, first], &[]),
+    ] {
+        let rule: String = order.map(|p| format!("      - pattern: {p}\n")).concat();
+        let source = "start()\nprobe()\nend()\n";
+        assert_texts(
+            LanguageId::Python,
+            &format!("patterns:\n{rule}"),
+            source,
+            expected,
+        );
+    }
+}
+
 /// Numbers that are the same in every run.
 struct Numbers(u64);
 
@@ -3301,6 +3327,11 @@ impl Numbers {
             "$X + $Y",
             "return $X",
             "x = $X",
+            // Two statements each, so that ranges can overlap without one lying in the other.
+            r#""x = $X\n$F(...)""#,
+            r#""$F($X)\nx = $Y""#,
+            r#""x = $X\nx = $Y""#,
+            r#""a(...)\nx = $X""#,
         ];
         let mut out = String::new();
         let mut bound = Vec::new();
@@ -3337,12 +3368,12 @@ impl Numbers {
     }
 }
 
-/// Random rules on random nested calls: the naive matcher compares every range with every other.
+/// Random rules on random programs: the naive matcher compares every range with every other.
 #[test]
 fn ranges_inside_each_other_have_parity() {
     let mut numbers = Numbers(1);
     let mut yaml = String::from("rules:\n");
-    for i in 0..100 {
+    for i in 0..150 {
         let head = "    languages: [python]\n    message: m\n    severity: INFO\n";
         let formula = numbers.conjunction(2, "      ");
         yaml += &format!("  - id: r{i}\n{head}    patterns:\n{formula}");

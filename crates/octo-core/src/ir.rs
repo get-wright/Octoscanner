@@ -793,6 +793,8 @@ pub struct RawSpecMatch {
     pub ast_node: AstNodeId,
     pub match_span: ByteSpan,
     pub focus: Option<FocusTarget>,
+    /// The code that the clause stands for: the focus, or else the whole match. This decides which
+    /// function it is in, because the match can reach around that function.
     pub report_span: ByteSpan,
 }
 

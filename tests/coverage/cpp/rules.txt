@@ -503,3 +503,19 @@ int main() {
     sink(c); //~ report
     sink(d);
 }
+
+=== rule-focus-in-a-lambda
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: "run([&]() { sink($X); })"
+      - focus-metavariable: $X
+--- a.cc
+void f(int a) {
+    run([&]() { sink(src()); }); //~ report
+    run([&]() { sink(a); });
+    walk([&]() { sink(src()); });
+}

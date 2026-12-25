@@ -432,3 +432,191 @@ pattern-sinks:
 x = src()
 sink(x, 1)
 sink(1, x) #~ report
+
+=== range-smallest-last
+--- rule
+patterns:
+  - pattern: |
+      a($X)
+      b($Y)
+  - pattern: |
+      b($Y)
+      c($Z)
+  - pattern: b($Q)
+--- a.py
+a(1)
+b(2) #~ report
+c(3)
+
+=== range-smallest-first
+--- rule
+patterns:
+  - pattern: b($Q)
+  - pattern: |
+      a($X)
+      b($Y)
+  - pattern: |
+      b($Y)
+      c($Z)
+--- a.py
+a(1)
+b(2)
+c(3)
+
+=== range-overlap-with-focus
+--- rule
+patterns:
+  - pattern: |
+      a($X)
+      b($Y)
+  - focus-metavariable: $Y
+  - pattern: |
+      b($Y)
+      c($Z)
+  - pattern: b($Q)
+--- a.py
+a(1)
+b(2) #~ report
+c(3)
+
+=== range-overlap-with-inside
+--- rule
+patterns:
+  - pattern: b($Q)
+  - pattern: |
+      a($X)
+      b($Y)
+  - pattern-inside: |
+      b($Y)
+      c($Z)
+--- a.py
+a(1)
+b(2) #~ report
+c(3)
+
+=== range-overlap-in-nested-patterns
+--- rule
+patterns:
+  - pattern: b($Y)
+  - patterns:
+      - pattern: |
+          a($X)
+          b($Y)
+      - pattern: |
+          b($Y)
+          c($Z)
+--- a.py
+a(1)
+b(2)
+c(3)
+
+=== range-source-in-lambda-focus-first
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - patterns:
+          - pattern: "run(lambda: sink($X))"
+          - focus-metavariable: $X
+      - pattern: read()
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+run(lambda: sink(read())) #~ report
+walk(lambda: sink(read()))
+run(lambda: sink(other()))
+
+=== range-source-in-lambda-focus-last
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: read()
+      - patterns:
+          - pattern: "run(lambda: sink($X))"
+          - focus-metavariable: $X
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+run(lambda: sink(read())) #~ report
+walk(lambda: sink(read()))
+
+=== range-source-in-lambda-only-focus
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: "run(lambda: sink($X))"
+      - focus-metavariable: $X
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+run(lambda: sink(read())) #~ report
+walk(lambda: sink(read()))
+
+=== range-sink-in-lambda-only-focus
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: "run(lambda: sink($X))"
+      - focus-metavariable: $X
+--- a.py
+run(lambda: sink(read())) #~ report
+walk(lambda: sink(read()))
+run(lambda: sink(other()))
+
+=== range-sanitizer-in-lambda-only-focus
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sanitizers:
+  - patterns:
+      - pattern: "run(lambda: sink($X))"
+      - focus-metavariable: $X
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+run(lambda: sink(read()))
+walk(lambda: sink(read())) #~ report
+
+=== range-source-in-nested-function-focus
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: |
+          def outer(...):
+              ...
+              def $F(...):
+                  ...
+                  $V = $X
+                  ...
+      - focus-metavariable: $X
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def outer():
+    def inner():
+        a = read()
+        sink(a) #~ report
+def other():
+    def inner():
+        a = read()
+        sink(a)
+
+=== range-sink-in-lambda-with-two-values
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: "run(lambda: sink($X, $Y))"
+      - focus-metavariable: $X
+--- a.py
+run(lambda: sink(read(), 1)) #~ report
+run(lambda: sink(1, read()))

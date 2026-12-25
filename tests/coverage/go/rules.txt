@@ -644,3 +644,36 @@ func f(a map[string]string, b []string) {
 	db.Run(a[x]) //~ report, gap #27
 	db.Run(b[1])
 }
+
+=== rule-focus-in-a-closure
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: "run(func() { sink($X) })"
+      - focus-metavariable: $X
+--- a.go
+package a
+func f(a int) {
+	run(func() { sink(src()) }) //~ report
+	run(func() { sink(a) })
+	walk(func() { sink(src()) })
+}
+
+=== rule-source-focus-in-a-closure
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: "run(func() { sink($X) })"
+      - focus-metavariable: $X
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package a
+func f(a int) {
+	run(func() { sink(b()) }) //~ report
+	walk(func() { sink(b()) })
+}

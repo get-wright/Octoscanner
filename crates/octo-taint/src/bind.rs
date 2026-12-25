@@ -461,7 +461,7 @@ fn bind_taint_specs_inner(
                 }
             }
         }
-        if !span_contains(cfg_span, spec.match_span) {
+        if !span_contains(cfg_span, spec.report_span) {
             continue;
         }
 
@@ -830,7 +830,7 @@ pub fn unanalyzed_matches_by_role(
         .collect();
     for cfg in &file_cfgs.cfgs {
         let cfg_span = ast_span_of(Some(ast), cfg.origin_ast, cfg.origin.range);
-        let is_inside = |spec: &RawSpecMatch| span_contains(cfg_span, spec.match_span);
+        let is_inside = |spec: &RawSpecMatch| span_contains(cfg_span, spec.report_span);
         lost.retain(|spec| {
             let (_, span) = bound_part(spec);
             !cfg.unreached.iter().any(|&dead| span_contains(dead, span))
@@ -990,7 +990,7 @@ fn bind_chain_bases(
         .filter(|s| {
             s.rule_id == rule_id
                 && s.role != TaintClauseKind::Sink
-                && span_contains(cfg_span, s.match_span)
+                && span_contains(cfg_span, s.report_span)
         })
         .map(|s| {
             let (node, span) = bound_part(s);

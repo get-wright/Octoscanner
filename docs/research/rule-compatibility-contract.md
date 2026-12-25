@@ -180,9 +180,9 @@ C and C++:
 
 Every match has one range of code. How the entries of a `patterns` combine, as Semgrep 1.178.0 and OpenGrep 2.2.0 do:
 
-1. Two positive patterns match when one range lies inside the other, or both are the same. The smaller range is reported. The order in the rule does not matter.
+1. Two positive patterns match when one range lies inside the other, or both are the same. The smaller range is reported.
 2. A metavariable in both has to stand for the same code. The result has the metavariables of both.
-3. Of three patterns, each has to lie inside another in this way, and the smallest range is reported. Two that lie side by side inside the third do not match.
+3. Three or more are combined from last to first: the last two, then their smaller range with the pattern before them, and so on. `pattern-inside` comes after all of them, wherever it is written. So the smallest range is reported, and two that lie side by side inside a third do not match. The order in the rule only matters where two ranges overlap and neither lies inside the other: for `start()`, `probe()`, `end()`, the patterns `start()` + `probe()`, `probe()` + `end()` and `probe()` match in this order, but not with `probe()` first.
 4. Each small match inside a large one is reported, and once however many large ones are around it.
 5. Each alternative of a `pattern-either` counts on its own.
 6. `pattern-inside` has to lie around the range that is left, or be the same. It is never the range itself.
