@@ -9,11 +9,11 @@ use crate::names::{
     Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
 };
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder,
-    is_template_name, keywords_allow, literal_nodes_match, match_span, matched_declarator,
-    metavariable_target, statement_alternatives, string_content_matches, template_base,
-    wildcard_container_matches, written_around_children,
+    ClassNames, Gap, Shape, Step, align, align_loose, declares_function_type, has_statement_gap,
+    identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
+    is_placeholder, is_template_name, keywords_allow, literal_nodes_match, match_span,
+    matched_declarator, metavariable_target, statement_alternatives, string_content_matches,
+    template_base, wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
@@ -337,6 +337,7 @@ struct OptRuleMatcher<'a> {
     index: &'a FileIndex,
     pattern_cache: &'a mut [Option<Vec<CachedPatternHit>>],
     scratch: &'a mut SlotScratch,
+    classes: ClassNames<'a>,
     max_states: u64,
     states_used: u64,
     budget_exceeded: bool,
@@ -360,6 +361,7 @@ impl<'a> OptRuleMatcher<'a> {
     ) -> Self {
         Self {
             ast,
+            classes: ClassNames::new(),
             plan,
             index,
             pattern_cache,
@@ -699,6 +701,9 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         hits: &mut Vec<CachedPatternHit>,
     ) {
+        if declares_function_type(&pat.ast, pat_target, self.ast, src_id, &self.classes) {
+            return;
+        }
         let src_span = match_span(&pat.ast, pat_target, self.ast, src_id);
         let mark = self.scratch.mark();
         let first = hits.len();

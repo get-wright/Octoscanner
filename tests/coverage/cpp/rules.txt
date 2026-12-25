@@ -519,3 +519,40 @@ void f(int a) {
     run([&]() { sink(a); });
     walk([&]() { sink(src()); });
 }
+
+# The grammar reads `T a(get(n));` and `int f(Row(Arg));` alike. With a type as the argument it can
+# only be a function that takes a function.
+=== rule-prototype-parameter-is-no-call
+--- rule
+pattern: Row(...)
+--- a.cc
+struct Arg { };
+struct Row { Row(Arg); Row(int); };
+struct T { T(Row); };
+int f(Row(Arg));
+int g(Row(Row(Arg)));
+struct C { int h(Row(Arg)); };
+void m() {
+    T a(Row(1)); //~ report
+    use(Row(2)); //~ report
+}
+
+=== rule-prototype-pattern-finds-the-parameter
+--- rule
+pattern: int f(Row(Arg));
+--- a.cc
+struct Arg { };
+struct Row { Row(Arg); };
+int f(Row(Arg)); //~ report
+
+=== rule-call-in-the-parentheses-of-an-object
+--- rule
+pattern: get(...)
+--- a.cc
+struct Arg { };
+int get(int);
+struct T { T(int); };
+void m(int n) {
+    T a(get(n)); //~ report
+    T b(get(get(n))); //~ report
+}

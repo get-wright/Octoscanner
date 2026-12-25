@@ -1808,3 +1808,11 @@ std::string first(const char *text) { return text; }
 std::string second(const char *text) { return text; }
 std::string third(const Row &row) { return row.v; }
 std::string fourth(Row row) { return row.v; }
+
+=== object-constructed-from-a-call-in-parentheses
+char *get(char *p) { return p; }
+struct T { char *v; T(char *p) : v(p) { } void show() { sink(v); } }; //~ report
+int main() {
+    T a(get(src()));
+    a.show();
+}
