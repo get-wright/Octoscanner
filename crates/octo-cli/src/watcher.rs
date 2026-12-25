@@ -83,6 +83,11 @@ impl OsWatchAdapter {
         events
     }
 
+    /// Watches the roots from the start again.
+    pub fn reopen(&mut self, force_polling: bool) {
+        self.watcher = open_os_watcher(&self.roots, self.poll_interval, force_polling);
+    }
+
     /// Flushes any unpaired move cookies queued by the underlying backend.
     pub fn flush_raw(&mut self) -> Vec<RawWatchEvent> {
         self.watcher.flush_pending()

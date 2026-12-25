@@ -1104,6 +1104,8 @@ fn assert_a_missing_path_does_not_stop_the_others(
 ) {
     let dir = TempDir::new("missing_path");
     let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    // A path that is named is scanned although it is ignored, also when it comes back.
+    dir.write(".gitignore", "one/\n");
     dir.write("parent/one/a.py", "eval(x)\n");
     dir.write("two/b.py", "eval(x)\n");
     let one = dir.path().join("parent/one");
@@ -1126,6 +1128,56 @@ fn assert_a_missing_path_does_not_stop_the_others(
     let (_, cold) = cold_scan_json(rules.parent().unwrap(), &two, &extra);
     assert_eq!(finding_count(&cold), 4);
     watch.expect("path is back", &cold);
+}
+
+fn assert_a_path_that_is_back_is_watched_again(envs: &[(&str, &str)]) {
+    let dir = TempDir::new("path_is_back");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    dir.write("project/a.py", "eval(x)\n");
+    let (project, away) = (dir.path().join("project"), dir.path().join("away/project"));
+    fs::create_dir(dir.path().join("away")).unwrap();
+    let (watch, initial) = Watch::spawn(&rules, &project, &[], envs);
+    assert_eq!(finding_count(&initial), 1);
+
+    let wait = |label: &str, count: usize| {
+        recv_json_matching(&watch.stdout, Duration::from_secs(8), label, |v| {
+            finding_count(v) == count
+        });
+    };
+    fs::rename(&project, &away).unwrap();
+    wait("away", 0);
+    fs::rename(&away, &project).unwrap();
+    wait("back", 1);
+    dir.write("project/a.py", "eval(x)\neval(y)\n");
+    wait("edit", 2);
+}
+
+#[test]
+fn watch_sees_edits_in_a_path_that_is_back() {
+    assert_a_path_that_is_back_is_watched_again(&[]);
+}
+
+#[test]
+fn polling_watch_sees_edits_in_a_path_that_is_back() {
+    assert_a_path_that_is_back_is_watched_again(&[("OCTOSCANNER_WATCH_POLL", "1")]);
+}
+
+#[test]
+fn watch_ignores_the_files_beside_a_missing_file() {
+    let dir = TempDir::new("beside_missing_file");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    let first = dir.write("src/a.py", "eval(x)\n");
+    let second = dir.write("src/b.py", "eval(x)\n");
+    let extra = [first.to_str().unwrap()];
+    let (watch, _) = Watch::spawn(&rules, &second, &extra, &[]);
+
+    fs::remove_file(&first).unwrap();
+    wait_for_stderr_contains(&watch.stderr, "a.py` is missing", Duration::from_secs(8));
+    watch.drain(Duration::from_millis(600));
+    dir.write("src/other.py", "eval(x)\n");
+    fs::write(&second, "eval(x)\neval(y)\n").unwrap();
+    let report = recv_line_timeout(&watch.stdout, Duration::from_secs(8), "edit");
+    assert!(!report.contains("other.py"), "{report}");
 }
 
 fn remove_first_path(dir: &Path, watch: &Watch) -> bool {
