@@ -322,7 +322,7 @@ struct Gathered {
     methods: Vec<usize>,
     /// The least sure of the classes whose methods surely fit.
     certainty: Certainty,
-    /// The methods of one class may not fit.
+    /// A class has methods of the name, and none of them surely fits.
     in_doubt: bool,
     is_guess: bool,
     is_only_declared: bool,
@@ -469,11 +469,12 @@ impl Resolver<'_> {
         // Of the methods of several classes, those that fit best.
         let (mut target_fids, fit) =
             self.best_overloads(&gathered.methods, site.summary.file_id, &call.arg_types);
-        let mut certainty = gathered.certainty;
         let mut is_guess = gathered.is_guess;
         if is_virt {
-            target_fids =
-                self.with_overrides(site, &cls, &method_short, &target_fids, &mut certainty);
+            let (with_overrides, are_all_sure) =
+                self.with_overrides(site, &cls, &method_short, &target_fids);
+            target_fids = with_overrides;
+            is_guess |= !are_all_sure;
         }
         let mut chain = self.classes.transitive_bases(&cls).into_iter();
         let lacks_one = chain.any(|class| self.lacks_body(&class, &method_short));
@@ -482,9 +483,11 @@ impl Resolver<'_> {
         });
         is_guess |= gathered.in_doubt && fit > Fit::Unknown;
         is_guess |= lacks_one && (fit != Fit::Exact || uses_default);
-        if is_guess {
-            certainty = Certainty::MayBeOther;
-        }
+        let certainty = if is_guess {
+            Certainty::MayBeOther
+        } else {
+            gathered.certainty
+        };
         let class_of = |func: &FuncId| self.indexed_funcs[func.0 as usize].f.class_name.as_deref();
         let classes: BTreeSet<_> = target_fids.iter().map(class_of).collect();
         let tied = target_fids.len() > if is_virt { classes.len() } else { 1 };
@@ -554,15 +557,16 @@ impl Resolver<'_> {
     }
 
     /// Bounded project CHA: `target_fids` and what overrides them, whatever defaults it repeats.
+    /// The second value says whether it is sure that no other function may run.
     fn with_overrides(
         &self,
         site: &Site<'_>,
         cls: &str,
         method_short: &str,
         target_fids: &[FuncId],
-        certainty: &mut Certainty,
-    ) -> Vec<FuncId> {
+    ) -> (Vec<FuncId>, bool) {
         let mut chosen: Vec<usize> = target_fids.iter().map(|func| func.0 as usize).collect();
+        let mut are_all_sure = true;
         for sub in self
             .classes
             .transitive_subclasses(cls)
@@ -579,12 +583,13 @@ impl Resolver<'_> {
                     !cand.f.is_internal || cand.file == site.summary.file_id
                 });
                 if !is_sure || overrides.len() < found || self.lacks_body(sub, method_short) {
-                    *certainty = Certainty::MayBeOther;
+                    are_all_sure = false;
                 }
                 chosen.extend(overrides);
             }
         }
-        self.without_copies(&chosen, site.summary.file_id)
+        let targets = self.without_copies(&chosen, site.summary.file_id);
+        (targets, are_all_sure)
     }
 
     /// `ns::f`, `::f`, `Widget::helper` or `f`. Of the overloads that several namespaces bring,
