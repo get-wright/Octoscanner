@@ -731,7 +731,7 @@ func f() {
 	p := &x
 	q := &p
 	fill(q)
-	sink(x) //~ report, gap no-issue: a function that writes through a pointer to a pointer
+	sink(x) //~ report
 	sink(*p) //~ report
 }
 
@@ -2025,6 +2025,111 @@ func inLiteral() {
 	sink(z)
 }
 
+
+=== pointer-to-pointer-written-in-a-call
+package m
+
+type T struct{ v, w string }
+
+func deep(q **string)            { **q = src() }
+func given(q **string, v string) { **q = v }
+func field(q **T)                { (*q).v = src() }
+func replace(q **string)         { s := src(); *q = &s }
+func through(q **string)         { deep(q) }
+
+func f() {
+	a, b, c, d := "ok", "ok", "ok", "ok"
+	p, q, r, s := &a, &b, &c, &d
+	deep(&p)
+	sink(a)  //~ report
+	sink(*p) //~ report
+	given(&q, src())
+	sink(b) //~ report
+	replace(&r)
+	sink(c)
+	sink(*r) //~ report
+	given(&s, "ok")
+	sink(d)
+	sink(*s)
+	t := T{}
+	u := &t
+	field(&u)
+	sink(t.v) //~ report
+	sink(t.w)
+	sink(u.v) //~ report
+	e := "ok"
+	x := &e
+	through(&x)
+	sink(e) //~ report
+}
+
+=== pointer-to-pointer-variable-written-in-a-call
+package m
+
+func deep(q **string) { **q = src() }
+
+func f() {
+	x, y := "ok", "ok"
+	p, other, moved := &x, &x, &x
+	pp := &p
+	deep(pp)
+	sink(x)      //~ report
+	sink(*p)     //~ report
+	sink(**pp)   //~ report
+	sink(*other) //~ report
+	sink(*moved) //~ report
+	sink(y)
+	moved = &y
+	sink(*moved)
+}
+
+func again() {
+	x, y := src(), "ok"
+	p, q := &x, &y
+	pp, qq := &p, &q
+	**pp = "ok"
+	deep(pp)
+	q = &x
+	sink(**qq) //~ report
+	sink(*q)   //~ report
+	sink(y)
+}
+
+func either(yes bool) {
+	x, y, z := "ok", "ok", "ok"
+	p, q, r := &x, &y, &z
+	pp := &p
+	if yes {
+		pp = &q
+	}
+	deep(pp)
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(z)
+	sink(*r)
+}
+
+func inLiteral() {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	pp := &p
+	func() { deep(pp) }()
+	sink(x) //~ report
+	sink(y)
+	sink(*q)
+}
+
+func method() {
+	x := "ok"
+	h := holder{}
+	p := &x
+	h.fill(&p)
+	sink(x) //~ report
+}
+
+type holder struct{ n int }
+
+func (h *holder) fill(q **string) { **q = src() }
 
 === struct-replaced-with-field
 package m

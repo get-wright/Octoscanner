@@ -342,12 +342,18 @@ pub struct FunctionCfg {
     /// For a call, the other names of the places that it may write to, such as a pointer to `x` for
     /// `x`: what the call writes to a variable, it also writes to these.
     pub second_names: FxHashMap<IlNodeId, SecondNames>,
+    /// For a call of Go, what the pointers may point to whose address it gets: `x` for `p` in
+    /// `f(&p)` after `p := &x`. A function that [writes through both](Self::written_deeper) changes
+    /// that.
+    pub pointees: FxHashMap<IlNodeId, SecondNames>,
     /// Call arguments of Go that are an address, `&x`, or a pointer that surely has the address of
     /// something that this callable made. A call that cannot be followed may write there.
     pub address_args: FxHashSet<AstNodeId>,
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
+    /// Symbols of Go that are written through two pointers, as in `**q = v` and `(*q).v = v`.
+    pub written_deeper: BTreeSet<SymbolId>,
     /// Call arguments of C and C++ that name a whole value: an array, or a pointer that cannot
     /// have moved from where it first pointed. A write that goes there and ends the value leaves
     /// nothing of the old one.
@@ -651,10 +657,12 @@ impl FileCfgs {
                     .saturating_add(cfg.changed_since_base.capacity())
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
-            for names in cfg.second_names.values().flat_map(BTreeMap::values) {
+            let names = cfg.second_names.values().chain(cfg.pointees.values());
+            for names in names.flat_map(BTreeMap::values) {
                 bytes = bytes.saturating_add(names.len().saturating_mul(16).saturating_add(64));
             }
-            bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
+            let written = cfg.written_through.len() + cfg.written_deeper.len();
+            bytes = bytes.saturating_add(written.saturating_mul(16));
             bytes = bytes.saturating_add(cfg.unfollowed.len().saturating_mul(32));
             for var in &cfg.nesting.captures {
                 bytes = bytes

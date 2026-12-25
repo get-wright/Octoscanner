@@ -55,6 +55,8 @@ struct Effects {
     writes: BTreeMap<ParamRef, Origins>,
     /// As [`FunctionSummary::captures_written_through`](crate::interproc::FunctionSummary).
     captures_written_through: BTreeSet<ParamRef>,
+    /// As [`FunctionSummary::written_deeper`](crate::interproc::FunctionSummary).
+    written_deeper: BTreeSet<ParamRef>,
 }
 
 type Gaps = BTreeMap<(FileId, ByteSpan, IncompleteCode), Origins>;
@@ -356,6 +358,9 @@ impl<'a> LostTaintPass<'a> {
                     for param in found.captures_written_through {
                         changed |= entry.captures_written_through.insert(param);
                     }
+                    for param in found.written_deeper {
+                        changed |= entry.written_deeper.insert(param);
+                    }
                 }
                 if !is_cyclic || !changed {
                     break;
@@ -568,6 +573,9 @@ impl Function<'_> {
         let cfg = self.cfg;
         let mut entry = Env::default();
         for (param, symbol) in cfg.all_params() {
+            if cfg.written_deeper.contains(&symbol) {
+                self.effects.written_deeper.insert(param);
+            }
             let source = match param {
                 ParamRef::Declared(idx)
                     if self.specs.param_sources.contains_key(&(idx as usize)) =>
@@ -905,14 +913,27 @@ impl Function<'_> {
                             if binding.returns {
                                 result |= substitute(callee.ret, &actuals);
                             }
+                            for &param in &callee.written_deeper {
+                                for place in binding.written_to(call, param, extract_buffer_lval) {
+                                    let mut params = self.cfg.all_params();
+                                    let is_place =
+                                        |&(_, var): &(_, _)| VarBase::Local(var) == place.base;
+                                    let own = params.find(is_place).map(|(param, _)| param);
+                                    self.effects.written_deeper.extend(own);
+                                }
+                            }
                             for (&param, &written) in &callee.writes {
                                 let origins = substitute(written, &actuals);
                                 if binding.constructs && param == ParamRef::Declared(0) {
                                     result |= origins;
                                     continue;
                                 }
+                                let deeper = callee.written_deeper.contains(&param).then(|| {
+                                    binding.written_behind(call, param, extract_buffer_lval)
+                                });
                                 let mut places = binding
                                     .written_to(call, param, extract_buffer_lval)
+                                    .chain(deeper.into_iter().flatten())
                                     .peekable();
                                 if places.peek().is_none()
                                     && matches!(call.callee, CallTarget::Inner { .. })
