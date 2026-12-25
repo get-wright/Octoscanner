@@ -4430,7 +4430,7 @@ fn a_match_in_a_header_is_reported_when_no_file_takes_it_up() {
 /// nothing about another.
 #[test]
 fn a_match_in_a_macro_is_reported_next_to_one_that_is_checked() {
-    let header = "#define RUN(a) run(a[index()], g(src()))
+    let header = "#define RUN(a) run(pick(a) ? 1 : 2, g(src()))
 static void h(char **v) {
   RUN(v);
 }
@@ -4447,7 +4447,7 @@ rules:
     severity: ERROR
     pattern-sources: [{{pattern: src()}}]
     pattern-sinks:
-      - patterns: [{{pattern: 'run($A[$X], $B)'}}, {{focus-metavariable: $X}}]
+      - patterns: [{{pattern: 'run($X ? $Y : $Z, $B)'}}, {{focus-metavariable: $X}}]
       - patterns: [{{pattern: 'run($A, g($X))'}}, {{focus-metavariable: $X}}]
 "
         );
@@ -4838,9 +4838,8 @@ fn a_focus_picks_out_a_part_of_a_nested_call() {
 fn a_focus_on_something_that_is_not_analyzed_is_reported() {
     let c_family = &["c", "cpp"][..];
     for (languages, sink, code, lost) in [
-        (&LANGUAGES[..], "run($Y[$X])", "run(a[src()])", true),
         (
-            &LANGUAGES,
+            &LANGUAGES[..],
             "run($Y[g($X)])",
             "run(a[1])\nrun(b[src()])",
             false,

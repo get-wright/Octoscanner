@@ -3571,13 +3571,13 @@ fn a_match_in_a_macro_that_is_not_analyzed_matches_cold_scan_across_edits() {
     for language in ["c", "cpp"] {
         let rules_yaml = SRC_SINK_RULES.replace("python", language).replace(
             "- pattern: sink(...)",
-            "- patterns: [{pattern: 'sink($A[$X], $B)'}, {focus-metavariable: $X}]
+            "- patterns: [{pattern: 'sink($X ? $Y : $Z, $B)'}, {focus-metavariable: $X}]
       - patterns: [{pattern: 'sink($A, g($X))'}, {focus-metavariable: $X}]",
         );
         let header =
             |body| format!("#define RUN(a) {body}\nstatic void h(char **v) {{\n  RUN(v);\n}}\n");
         let (one, two) = (format!("one.{language}"), format!("two.{language}"));
-        let (checked, both) = ("sink(a, g(src()))", "sink(a[f()], g(src()))");
+        let (checked, both) = ("sink(a, g(src()))", "sink(f() ? 1 : 2, g(src()))");
         for cache in [CacheConfig::default().max_bytes, 0] {
             let mut adapter = InMemoryWatchAdapter::from_files([
                 ("run.h", header(checked).as_str()),
