@@ -322,6 +322,50 @@ rules:
     );
 }
 
+/// What a `patterns` reports lies in a match of each of its patterns. So broad patterns cost little next
+/// to one that matches in few places or in none, wherever they are written.
+#[test]
+fn broad_patterns_do_not_use_up_the_steps_of_a_rule() {
+    let dir = TempDir::new("broad_patterns");
+    let nested: String = (0..2000)
+        .map(|i| format!("x{i} = f(f(f(f({i}))))\n"))
+        .collect();
+    let items = "item(0)\n".repeat(1000);
+    let source = format!("{items}{nested}start()\nend()\nsink(f(1))\n");
+    let input = dir.write("a.py", &source);
+    let items = r#""item(...)\n...\nitem(...)""#;
+    for (patterns, found) in [
+        (vec!["start()", "end()", items, "absent()"], 0),
+        (vec![items, "absent()"], 0),
+        (vec!["start()", "end()", items], 0),
+        (vec![items, "end()", "start()"], 0),
+        (vec!["sink(...)", "$X", "$Y"], 5),
+        (vec!["$X", "sink(...)", "$Y"], 5),
+        (vec!["$X", "$Y", "sink(...)"], 5),
+    ] {
+        let list: String = patterns
+            .iter()
+            .map(|p| format!("      - pattern: {p}\n"))
+            .collect();
+        let head =
+            "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: INFO\n";
+        let rules = dir.write("rules.yaml", &format!("{head}    patterns:\n{list}"));
+        let out = Command::new(bin())
+            .args(["scan", "--format", "json", "--rules"])
+            .args([&rules, &input])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap().len();
+        let reached = &report["completeness"]["has_degradation"];
+        assert_eq!(
+            (findings, reached),
+            (found, &Value::Bool(false)),
+            "{patterns:?}"
+        );
+    }
+}
+
 #[test]
 fn enforces_file_and_scan_timeouts_and_rejects_invalid_limit_flags() {
     let dir = TempDir::new("timeouts");

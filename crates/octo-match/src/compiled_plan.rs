@@ -167,6 +167,13 @@ impl TokenBitSet {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline(bits) => *bits == 0,
+            Self::Heap(words) => words.iter().all(|&word| word == 0),
+        }
+    }
+
     #[inline]
     pub(crate) fn is_subset_of(&self, superset: &Self) -> bool {
         match (self, superset) {

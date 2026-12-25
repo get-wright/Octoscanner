@@ -4640,6 +4640,11 @@ fn a_focus_in_an_inner_function_does_not_hide_what_is_lost_there() {
     assert_eq!(out.findings(), lines("a.py", &[]));
     let lost = gap_sites("a.py", &["other.unknown(src(), 100000)"]);
     assert_eq!(out.gaps(&files), lost);
+    // Also where the lost call is what the sink checks.
+    let rule = focused_rule("python", "other.start(lambda: [$X, run(1)])");
+    let out = scan(&rule, &files, &[REPORT]);
+    assert_eq!(out.findings(), lines("a.py", &[2]));
+    assert_eq!(out.gaps(&files), lost);
 }
 
 /// The rule describes the call that the sink matches. The unknown calls inside are reported with
