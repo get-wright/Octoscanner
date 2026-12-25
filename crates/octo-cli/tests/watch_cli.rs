@@ -1006,6 +1006,9 @@ impl Unreadable {
         } else {
             fs::File::open(&guard.0).is_ok()
         };
+        if readable {
+            eprintln!("skipped: this user can read files without permission");
+        }
         (!readable).then_some(guard)
     }
 }
@@ -1057,6 +1060,81 @@ fn watch_surfaces_discovery_error_instead_of_reporting_deletions() {
 #[test]
 fn polling_watch_surfaces_discovery_error_instead_of_reporting_deletions() {
     assert_discovery_error_is_not_a_deletion(&[("OCTOSCANNER_WATCH_POLL", "1")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_watch_keeps_the_findings_of_a_project_in_an_unreadable_folder() {
+    let dir = TempDir::new("unreadable_parent");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("parent/project/a.py", "eval(x)\n");
+    dir.write("parent/project/sub/b.py", "eval(y)\n");
+    let project = dir.path().join("parent/project");
+    let (watch, initial) = Watch::spawn(&rules, &project, &[], &[("OCTOSCANNER_WATCH_POLL", "1")]);
+    assert_eq!(finding_count(&initial), 2);
+
+    let Some(guard) = Unreadable::new(dir.path().join("parent")) else {
+        return;
+    };
+    for cycle in watch.drain(Duration::from_millis(600)) {
+        assert_eq!(finding_count(&cycle), 2, "findings lost: {cycle}");
+    }
+    wait_for_stderr_contains(
+        &watch.stderr,
+        "error: failed to access target path",
+        Duration::from_secs(8),
+    );
+
+    // The report is right again without a restart and without an edit.
+    drop(guard);
+    watch.expect("readable again", &initial);
+
+    // A project that is really gone still counts as deleted.
+    fs::rename(dir.path().join("parent"), dir.path().join("elsewhere")).unwrap();
+    recv_json_matching(&watch.stdout, Duration::from_secs(8), "deleted", |v| {
+        finding_count(v) == 0
+    });
+}
+
+#[test]
+fn polling_watcher_reports_a_root_below_a_file_as_deleted() {
+    let dir = TempDir::new("root_below_file");
+    let file = dir.write("parent/project/a.py", "eval(x)\n");
+    let parent = dir.path().join("parent");
+    let mut poller = PollingWatcher::new(&[parent.join("project")], Duration::from_millis(20));
+
+    fs::rename(&parent, dir.path().join("elsewhere")).unwrap();
+    fs::write(&parent, "now a file\n").unwrap();
+    let file = fs::canonicalize(dir.path())
+        .unwrap()
+        .join(file.strip_prefix(dir.path()).unwrap());
+    assert_eq!(poller.poll_now(), [RawWatchEvent::Deleted(file)]);
+}
+
+/// Polling does not follow symbolic links, so this needs the events of `inotify`.
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_reports_an_inaccessible_metadata_file_but_not_a_deleted_one() {
+    let dir = TempDir::new("inaccessible_metadata");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a.py", "eval(x)\n");
+    dir.write("src/module/go.mod", "module example.com/m\n");
+    dir.write("locked/go.mod", "module example.com/m\n");
+    let src = dir.path().join("src");
+    let (watch, _) = Watch::spawn(&rules, &src, &[], &[]);
+
+    // The folder of a deleted file can be a file by now.
+    fs::remove_file(src.join("module/go.mod")).unwrap();
+    fs::remove_dir(src.join("module")).unwrap();
+    fs::write(src.join("module"), "now a file\n").unwrap();
+    recv_line_timeout(&watch.stdout, Duration::from_secs(8), "deleted go.mod");
+
+    let Some(_guard) = Unreadable::new(dir.path().join("locked")) else {
+        return;
+    };
+    std::os::unix::fs::symlink(dir.path().join("locked/go.mod"), src.join("go.mod")).unwrap();
+    let errors = wait_for_stderr_contains(&watch.stderr, "/src/go.mod`: ", Duration::from_secs(8));
+    assert_eq!(errors.matches("error: ").count(), 1, "{errors}");
 }
 
 #[test]

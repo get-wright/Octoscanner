@@ -13,7 +13,7 @@ use crate::scan::{
     resolve_explicit_python_roots, validate_scan_config, warn_of_unused_ignore_files,
     write_output_atomic,
 };
-use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher};
+use crate::watcher::{OsWatchAdapter, RawWatchEvent, is_missing, open_os_watcher};
 use globset::GlobSet;
 use ignore::WalkBuilder;
 use octo_core::{
@@ -598,7 +598,7 @@ fn validate_metadata_files(
                 affected_langs.insert(LanguageId::Cpp);
             }
         }
-        if !path.exists() {
+        if fs::metadata(path).is_err_and(|err| is_missing(&err)) {
             continue;
         }
         match name {

@@ -151,8 +151,8 @@ impl PollingWatcher {
         let mut current = scan_snapshot(&self.roots);
         let mut events = Vec::new();
 
-        // Files that cannot be listed have not been deleted: carry them over and ask for a
-        // full reconciliation, which reports the listing error.
+        // Files that cannot be read have not been deleted: carry them over and ask for a
+        // full reconciliation, which reports the error.
         if current.unreadable != self.snapshot.unreadable {
             events.push(RawWatchEvent::Overflow);
         }
@@ -221,14 +221,33 @@ fn normalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 #[derive(Default)]
 struct Snapshot {
     files: BTreeMap<PathBuf, FileFingerprint>,
-    /// Directories whose contents could not be listed.
+    /// Roots and directories that could not be read completely.
     unreadable: BTreeSet<PathBuf>,
+}
+
+impl Snapshot {
+    /// The value of `result`, which was read from `root_or_dir`. Any error other than a missing
+    /// path makes `root_or_dir` unreadable.
+    fn readable<T>(&mut self, root_or_dir: &Path, result: io::Result<T>) -> Option<T> {
+        if result.as_ref().is_err_and(|err| !is_missing(err)) {
+            self.unreadable.insert(root_or_dir.to_path_buf());
+        }
+        result.ok()
+    }
+}
+
+/// Whether `err` says that there is no such path. Any other error can hide one that exists.
+pub(crate) fn is_missing(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 fn scan_snapshot(roots: &[PathBuf]) -> Snapshot {
     let mut out = Snapshot::default();
     for root in roots {
-        let Ok(meta) = fs::metadata(root) else {
+        let Some(meta) = out.readable(root, fs::metadata(root)) else {
             continue;
         };
         if meta.is_file() {
@@ -243,37 +262,27 @@ fn scan_snapshot(roots: &[PathBuf]) -> Snapshot {
 }
 
 fn walk_snapshot_dir(dir: &Path, out: &mut Snapshot) {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => {
-            if err.kind() != io::ErrorKind::NotFound {
-                out.unreadable.insert(dir.to_path_buf());
-            }
-            return;
-        }
+    let Some(entries) = out.readable(dir, fs::read_dir(dir)) else {
+        return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Some(entry) = out.readable(dir, entry) else {
+            continue;
+        };
         let path = entry.path();
         if path.file_name().and_then(|s| s.to_str()) == Some(".git") {
             continue;
         }
-        let Ok(ft) = entry.file_type() else {
+        let Some(ft) = out.readable(dir, entry.file_type()) else {
             continue;
         };
         if ft.is_dir() {
             walk_snapshot_dir(&path, out);
-        } else if ft.is_file() {
-            match entry.metadata() {
-                Ok(meta) => {
-                    if let Some(fp) = fingerprint_file(&path, &meta) {
-                        out.files.insert(path, fp);
-                    }
-                }
-                Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                    out.unreadable.insert(dir.to_path_buf());
-                }
-                Err(_) => {}
-            }
+        } else if ft.is_file()
+            && let Some(meta) = out.readable(dir, entry.metadata())
+            && let Some(fp) = fingerprint_file(&path, &meta)
+        {
+            out.files.insert(path, fp);
         }
     }
 }
