@@ -777,3 +777,17 @@ int main() {
     Text text;
     strcpy(text, "x");
 }
+
+=== overload-for-a-pointer-to-another-type
+void f(int *to, const char *a) { sink(a); }
+void f(void *to, const char *a) { sink(a); } //~ report
+void g(int *to, const char *a) { sink(a); } //~ report
+void g(void *to, const char *a) { sink(a); }
+int main() {
+    char text[8];
+    int number;
+    f(text, src());
+    f(&number, "x");
+    g(&number, src());
+    g(text, "x");
+}

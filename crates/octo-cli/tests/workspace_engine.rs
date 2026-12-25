@@ -2885,6 +2885,9 @@ fn edited_overloads_match_cold_scan() {
     let class = "struct A { void g(int n, char *b) { sink(b); } };\n";
     let hides = "struct D : A { void g(double n, char *b) {} };\n";
     let shows = "struct D : A { using A::g; void g(double n, char *b) {} };\n";
+    let virtual_base = "struct D { virtual void g(int n, char *b, int k = 0) {} };\n";
+    let overrides = "struct E : D { void g(int n, char *b, int k) override { sink(b); } };\n";
+    let overloads = "struct E : D { void g(int n, char *b) { sink(b); } };\n";
     let edits = [
         (converts.to_string(), 1),
         (format!("{converts}{exact}"), 0),
@@ -2893,6 +2896,8 @@ fn edited_overloads_match_cold_scan() {
         (format!("{class}{hides}"), 0),
         (format!("{class}{shows}"), 1),
         (format!("{class}{hides}"), 0),
+        (format!("{virtual_base}{overrides}"), 1),
+        (format!("{virtual_base}{overloads}"), 0),
         (String::new(), 0),
     ];
     let rules_yaml = SRC_SINK_RULES.replace("python", "cpp");
