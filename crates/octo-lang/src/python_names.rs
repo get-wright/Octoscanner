@@ -214,8 +214,8 @@ enum ScopeKind {
 /// What each name may be at one place.
 #[derive(Clone, Default)]
 struct State {
-    /// Those that something has named.
-    named: BTreeMap<usize, Values>,
+    /// Those that something has named. Branches share them until one names something.
+    named: Rc<BTreeMap<usize, Values>>,
     /// All others, which only an `import *` may bring.
     others: Values,
 }
@@ -231,7 +231,7 @@ impl State {
     }
 
     fn set(&mut self, at: usize, value: Values) {
-        self.named.insert(at, value);
+        Rc::make_mut(&mut self.named).insert(at, value);
     }
 
     /// Makes of each name it concerns what `merge` says of its values before and after.
@@ -239,7 +239,8 @@ impl State {
         match change {
             Change::Name(at, value) => self.set(at, merge(self.get(at), value)),
             Change::Star(star) => {
-                for value in self.named.values_mut().chain([&mut self.others]) {
+                let named = Rc::make_mut(&mut self.named).values_mut();
+                for value in named.chain([&mut self.others]) {
                     *value = merge(*value, value.after_star(star));
                 }
             }
@@ -247,10 +248,11 @@ impl State {
     }
 
     fn merge(&mut self, other: &State, merge: impl Fn(Values, Values) -> Values) {
+        let named = Rc::make_mut(&mut self.named);
         for &at in other.named.keys() {
-            self.named.entry(at).or_insert(self.others);
+            named.entry(at).or_insert(self.others);
         }
-        for (&at, value) in &mut self.named {
+        for (&at, value) in named {
             *value = merge(*value, other.get(at));
         }
         self.others = merge(self.others, other.others);
@@ -263,7 +265,12 @@ impl State {
 
     /// Adds what the names may be on another way to the same place.
     fn join(&mut self, other: &State) {
-        self.merge(other, Values::join);
+        let is_same = Rc::ptr_eq(&self.named, &other.named) && self.others == other.others;
+        if self.is_empty() {
+            self.clone_from(other);
+        } else if !is_same && !other.is_empty() {
+            self.merge(other, Values::join);
+        }
     }
 }
 
@@ -395,11 +402,7 @@ pub(crate) fn resolve(
             resolver.scopes.truncate(1);
             resolver.scopes.extend(function.around);
             resolver.walk_body(&function.body, &function.parameters);
-            for at in resolver.numbered.drain(..) {
-                let tracked = &mut resolver.tracked[at];
-                tracked.values.pop();
-                tracked.defaults &= !(1 << tracked.values.len());
-            }
+            resolver.free_numbers(0);
         }
     }
     if resolver.interrupted {
@@ -613,6 +616,15 @@ impl<'a> Resolver<'a> {
         };
         self.exceeded |= change.is_none();
         change
+    }
+
+    /// Forgets the values that names got since `numbered` had this length.
+    fn free_numbers(&mut self, since: usize) {
+        for at in self.numbered.drain(since..) {
+            let tracked = &mut self.tracked[at];
+            tracked.values.pop();
+            tracked.defaults &= !(1 << tracked.values.len());
+        }
     }
 
     /// What it means for the name `at` to get one of these values.
@@ -1179,15 +1191,18 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 let body = std::slice::from_ref(body);
+                let numbered = self.numbered.len();
                 self.enter(ScopeKind::Class, body, &parameters);
                 self.walk_all(body);
                 let scope = self.scopes.pop();
-                let names = scope.iter().flat_map(|scope| &scope.now.named);
+                let names = scope.iter().flat_map(|scope| scope.now.named.iter());
                 let held = names.filter_map(|(&at, &values)| self.held_as(at, values));
                 let held: BTreeMap<_, _> = held.collect();
                 if !held.is_empty() {
                     self.meanings.of_classes.insert(id, held);
                 }
+                // Nothing outside sees the names of the class.
+                self.free_numbers(numbered);
                 self.assign(*name);
             }
             AstNodeKind::Comprehension if node.detail == AstNodeDetail::None => {

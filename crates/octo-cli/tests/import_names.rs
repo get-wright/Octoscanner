@@ -3148,3 +3148,14 @@ fn names_are_followed_into_function_literals() {
         assert_lines("cpp", body, &format!("{cpp}{text}"), lines);
     }
 }
+
+/// Each class has its own values for a name, however many classes a file has.
+#[test]
+fn many_classes_that_assign_the_same_name_do_not_fill_it() {
+    let mut source = String::from("def show(x):\n    sink(x)\n");
+    for at in 0..70 {
+        source += &format!("class Meta{at}:\n    model = Model{at}\n");
+    }
+    source += "def run(flag):\n    model = show\n    model(src())\nrun(1)\n";
+    assert_lines("python", taint("src()", "sink(...)", None), &source, &[2]);
+}
