@@ -2568,9 +2568,15 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             }
             (_, &[_, params]) => {
                 let params = ast.child_ids(params);
+                // `U(y)` next to a value is one as well.
+                let is_type = |&param: &AstNodeId| self.is_only_a_type(param);
+                let is_argument = |&param: &AstNodeId| match ast.child_ids(param) {
+                    &[arg] => !is_type(&param) && self.is_value(arg),
+                    _ => false,
+                };
                 has(item, ContainerKind::DeclFn)
                     && !params.is_empty()
-                    && !params.iter().any(|&param| self.is_only_a_type(param))
+                    && (params.iter().any(is_argument) || !params.iter().any(is_type))
             }
             _ => false,
         }
