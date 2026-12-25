@@ -157,7 +157,7 @@ impl PollingWatcher {
             events.push(RawWatchEvent::Overflow);
         }
         for (path, old_fp) in &self.snapshot.files {
-            if current.unreadable.iter().any(|dir| path.starts_with(dir)) {
+            if path.ancestors().any(|p| current.unreadable.contains(p)) {
                 current.files.entry(path.clone()).or_insert(*old_fp);
             }
         }
@@ -221,16 +221,16 @@ fn normalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 #[derive(Default)]
 struct Snapshot {
     files: BTreeMap<PathBuf, FileFingerprint>,
-    /// Roots and directories that could not be read completely.
+    /// Files and directories that could not be read, or not completely.
     unreadable: BTreeSet<PathBuf>,
 }
 
 impl Snapshot {
-    /// The value of `result`, which was read from `root_or_dir`. Any error other than a missing
-    /// path makes `root_or_dir` unreadable.
-    fn readable<T>(&mut self, root_or_dir: &Path, result: io::Result<T>) -> Option<T> {
+    /// The value of `result`, which was read from `path`. Any error other than a missing path
+    /// makes `path` unreadable.
+    fn readable<T>(&mut self, path: &Path, result: io::Result<T>) -> Option<T> {
         if result.as_ref().is_err_and(|err| !is_missing(err)) {
-            self.unreadable.insert(root_or_dir.to_path_buf());
+            self.unreadable.insert(path.to_path_buf());
         }
         result.ok()
     }
@@ -273,13 +273,13 @@ fn walk_snapshot_dir(dir: &Path, out: &mut Snapshot) {
         if path.file_name().and_then(|s| s.to_str()) == Some(".git") {
             continue;
         }
-        let Some(ft) = out.readable(dir, entry.file_type()) else {
+        let Some(ft) = out.readable(&path, entry.file_type()) else {
             continue;
         };
         if ft.is_dir() {
             walk_snapshot_dir(&path, out);
         } else if ft.is_file()
-            && let Some(meta) = out.readable(dir, entry.metadata())
+            && let Some(meta) = out.readable(&path, entry.metadata())
             && let Some(fp) = fingerprint_file(&path, &meta)
         {
             out.files.insert(path, fp);
