@@ -431,3 +431,72 @@ fn a_template_argument_metavariable_cannot_be_focused() {
     .expect_err(yaml);
     assert_eq!(errors[0].code, octo_core::RuleConfigErrorCode::FocusUnbound);
 }
+
+#[test]
+fn a_malformed_fix_is_an_error() {
+    let compile = |fix: &str| {
+        let yaml = format!(
+            "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [python]\n    pattern: load($X)\n    {fix}\n"
+        );
+        compile_rules(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: &yaml,
+            }],
+            &LanguageRegistry::new(),
+        )
+        .map(|_| ())
+    };
+    for fix in [
+        "fix: safe_load($X)",
+        "fix: \"\"",
+        "fix-regex: {regex: load, replacement: safe_load}",
+        "fix-regex: {regex: load, replacement: \"\", count: 1}",
+        "fix: a\n    fix-regex: {regex: load, replacement: b}",
+    ] {
+        compile(fix).expect(fix);
+    }
+    for (fix, about) in [
+        ("fix:", "`fix` must be a string"),
+        ("fix: 1", "`fix` must be a string"),
+        ("fix: [a]", "`fix` must be a string"),
+        ("fix: {regex: a, replacement: b}", "`fix` must be a string"),
+        ("fix-regex: load", "`fix-regex` must be a mapping"),
+        (
+            "fix-regex: [{regex: a, replacement: b}]",
+            "`fix-regex` must be a mapping",
+        ),
+        (
+            "fix-regex: {replacement: b}",
+            "`fix-regex` is missing `regex`",
+        ),
+        (
+            "fix-regex: {regex: a}",
+            "`fix-regex` is missing `replacement`",
+        ),
+        (
+            "fix-regex: {regex: 1, replacement: b}",
+            "`regex` in `fix-regex` must be a string",
+        ),
+        (
+            "fix-regex: {regex: a, replacement: }",
+            "`replacement` in `fix-regex` must be a string",
+        ),
+        (
+            "fix-regex: {regex: a, replacement: b, count: many}",
+            "`count` in `fix-regex` must be an integer",
+        ),
+        (
+            "fix-regex: {regex: a, replacement: b, flags: i}",
+            "unexpected key `flags` in `fix-regex`",
+        ),
+    ] {
+        let errors = compile(fix).expect_err(fix);
+        assert_eq!(errors.len(), 1, "{fix}: {errors:?}");
+        let error = &errors[0];
+        assert_eq!(error.code, octo_core::RuleConfigErrorCode::RuleShape);
+        assert_eq!(error.rule_id.as_deref(), Some("r"));
+        assert_eq!(error.location.line, 7, "{fix}");
+        assert!(error.message.contains(about), "{fix}: {}", error.message);
+    }
+}
