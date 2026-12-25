@@ -17,6 +17,11 @@ pub struct DottedName {
     pub(crate) meaning: Option<Arc<Meaning>>,
     /// What `a` is otherwise.
     pub(crate) other: Other,
+    /// Whether it may be that, and not only what imports and assignments say.
+    pub(crate) is_own: bool,
+    /// The other names that assignments give `a` as its value, each with the attributes. They have
+    /// no values themselves.
+    pub(crate) values: Vec<DottedName>,
 }
 
 /// What a name may be that is not an import.
@@ -37,6 +42,8 @@ pub(crate) enum Origin {
 /// One thing a [`DottedName`] may stand for.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Lead {
+    /// The name as written where it was found.
+    pub(crate) text: String,
     pub(crate) origin: Origin,
     /// `None` if the project does not have it.
     pub(crate) target: Option<ResolvedEntity>,
@@ -65,7 +72,7 @@ pub(crate) struct ModuleNames {
     pub(crate) classes: BTreeMap<String, ClassId>,
     /// Variables that hold a lambda, and whether they can hold nothing else.
     pub(crate) lambdas: BTreeMap<String, (FuncId, bool)>,
-    /// Variables that are another name for something.
+    /// Variables that assignments make another name for something.
     pub(crate) aliases: BTreeMap<String, DottedName>,
     pub(crate) has_getattr: bool,
 }
@@ -152,10 +159,11 @@ impl<'a> PyResolver<'a> {
         }
         // Within the file, `nesting` knows better which variable is meant and what it may hold.
         if self.names[&file].lambdas.contains_key(&name.text) {
-            leads.retain(|lead| lead.origin == Origin::Import);
+            leads.retain(|lead| lead.origin == Origin::Import || lead.text != name.text);
         }
         if leads.is_empty() {
             leads.push(Lead {
+                text: name.text.clone(),
                 origin: Origin::Other(name.other),
                 target: None,
             });
@@ -165,38 +173,67 @@ impl<'a> PyResolver<'a> {
     }
 
     fn follow(&mut self, file: FileId, name: &DottedName, way: &mut Way) -> Vec<Lead> {
-        if let Some(meaning) = &name.meaning {
-            return self.meant(file, &name.text, meaning, name.other, way);
+        let mut leads = Vec::new();
+        for value in &name.values {
+            let mut of_value = self.follow(file, value, way);
+            if !name.text.contains('.') {
+                // `make = A.make`: a class method would be taken for a plain function.
+                let is_method = |target: &mut ResolvedEntity| {
+                    matches!(target, ResolvedEntity::ClassAttribute(..))
+                };
+                for lead in &mut of_value {
+                    lead.target.take_if(is_method);
+                }
+            }
+            leads.append(&mut of_value);
         }
-        let found = match name.other {
-            Other::Module => self.bound(file, &name.text, way),
-            Other::Local => Found::new(),
+        let own = |resolver: &mut Self, _: &mut Way| match name.other {
+            _ if !name.is_own => Found::new(),
+            Other::Module => resolver.defined(file, &name.text),
+            Other::Local => vec![None],
         };
-        let origin = Origin::Other(name.other);
-        let leads = found.into_iter().map(|target| Lead { origin, target });
-        leads.collect()
+        let lead = |target| Lead {
+            text: name.text.clone(),
+            origin: Origin::Other(name.other),
+            target,
+        };
+        let mut of_name: Vec<Lead> = match &name.meaning {
+            Some(meaning) => self.meant(file, &name.text, meaning, name.other, own, way),
+            None => own(self, way).into_iter().map(lead).collect(),
+        };
+        if of_name.is_empty() && name.is_own {
+            of_name.push(lead(None));
+        }
+        leads.append(&mut of_name);
+        leads
     }
 
-    /// Where `path` in `file` leads if this is what its first name means; imports come last.
+    /// Where `path` in `file` leads if this is what its first name means; imports come last. `own`
+    /// finds what the file itself has under the name.
     fn meant(
         &mut self,
         file: FileId,
         path: &str,
         meaning: &Meaning,
         other: Other,
+        own: impl FnOnce(&mut Self, &mut Way) -> Found,
         way: &mut Way,
     ) -> Vec<Lead> {
         let (_, attributes) = split_first(path);
         let (of_stars, is_on_every_way) = self.brought(file, path, &meaning.imports, way);
-        let with_origin = |origin| move |target| Lead { origin, target };
+        let with_origin = |origin| {
+            move |target| Lead {
+                text: path.to_string(),
+                origin,
+                target,
+            }
+        };
         let mut leads = Vec::new();
         if !(meaning.replaced && is_on_every_way) {
-            let own = match other {
-                Other::Module if meaning.own => self.bound(file, path, way),
-                Other::Local if meaning.own => vec![None],
-                _ => Found::new(),
-            };
-            leads.extend(own.into_iter().map(with_origin(Origin::Other(other))));
+            if meaning.own {
+                let own = own(self, way).into_iter();
+                leads.extend(own.map(with_origin(Origin::Other(other))));
+            }
             for import in meaning.imports.iter().filter(|import| !import.is_star()) {
                 let imported = self.imported(file, import, attributes, &meaning.loaded, way);
                 let imported = imported.into_iter();
@@ -207,26 +244,17 @@ impl<'a> PyResolver<'a> {
         leads
     }
 
-    /// `path` in `file`, whose first name the file binds to something of its own. Of a definition and
-    /// `name = other`, the order is not known here, so both count.
+    /// `path` in `file`, whose first name the file binds to something of its own at its end.
     fn bound(&mut self, file: FileId, path: &str, way: &mut Way) -> Found {
-        let mut found = self.defined(file, path);
         let (name, attributes) = split_first(path);
-        if let Some(alias) = self.names[&file].aliases.get(name)
-            && alias.text != name
-        {
-            let alias = alias.with(attributes);
-            let (of_alias, _) = way.step(Step::Alias, file, path, |way| {
-                let leads = self.follow(file, &alias, way).into_iter();
-                let found = leads.map(|lead| match lead.target {
-                    // `make = A.make`: a class method would be taken for a plain function.
-                    Some(ResolvedEntity::ClassAttribute(..)) if attributes.is_empty() => None,
-                    target => target,
-                });
-                (found.collect(), true)
-            });
-            found.extend(of_alias);
-        }
+        let Some(alias) = self.names[&file].aliases.get(name) else {
+            return self.defined(file, path);
+        };
+        let alias = alias.with(attributes);
+        let (found, _) = way.step(Step::Alias, file, path, |way| {
+            let leads = self.follow(file, &alias, way).into_iter();
+            (leads.map(|lead| lead.target).collect(), true)
+        });
         found
     }
 
@@ -405,7 +433,8 @@ impl<'a> PyResolver<'a> {
             let exports = &self.names[&file].imports;
             let is_sure = !exports.in_branch.contains(name);
             if let Some(meaning) = exports.imported.get(name) {
-                let leads = self.meant(file, path, meaning, Other::Module, way);
+                let own = |resolver: &mut Self, way: &mut Way| resolver.bound(file, path, way);
+                let leads = self.meant(file, path, meaning, Other::Module, own, way);
                 return (leads.into_iter().map(|lead| lead.target).collect(), is_sure);
             }
             if exports.defined.contains(name) {
@@ -423,9 +452,13 @@ impl<'a> PyResolver<'a> {
 impl DottedName {
     /// `self.attributes`.
     pub(crate) fn with(&self, attributes: &str) -> Self {
-        let dot = if attributes.is_empty() { "" } else { "." };
+        if attributes.is_empty() {
+            return self.clone();
+        }
+        let values = self.values.iter().map(|value| value.with(attributes));
         Self {
-            text: format!("{}{dot}{attributes}", self.text),
+            text: format!("{}.{attributes}", self.text),
+            values: values.collect(),
             ..self.clone()
         }
     }

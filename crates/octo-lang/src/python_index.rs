@@ -6,9 +6,9 @@
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
 use crate::LoweredFile;
-use crate::names::{ImportFacts, Meanings};
+use crate::names::{Held, ImportFacts, Meanings};
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
-use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_defaults};
+use crate::python_cfg::{assignment_parts, is_annotation, param_defaults};
 use crate::python_modules::{PythonModules, PythonRoot, RootKind};
 use crate::python_names::{PythonExports, string_list};
 use crate::python_resolve::{
@@ -118,7 +118,7 @@ pub struct FileIndexSummary {
     pub(crate) exports: Arc<PythonExports>,
     /// True when the module defines a top-level `def __getattr__(...)` (PEP 562).
     pub has_module_getattr: bool,
-    /// Top-level `name = other` aliases (module scope simple identifier aliases).
+    /// The names of the module that `name = other` makes another name for something at its end.
     pub module_aliases: BTreeMap<String, DottedName>,
     /// Classes defined in this file (indexed by local class index).
     pub classes: Vec<PyClassSummary>,
@@ -247,22 +247,12 @@ pub struct PyFuncSummary {
     /// The variables it captures from the functions around it.
     pub captures: Vec<SymbolId>,
 }
-
-/// The name a call goes by: `f`, `a.b.f`, or only `f` for `g().f`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CalleeName {
-    pub name: DottedName,
-    /// The same with the default value of the parameter that the name starts with, if the parameter
-    /// may still have it. The caller may have passed another.
-    pub default: Option<Box<DottedName>>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalBindingFact {
     /// `var = Callee(...)` (constructor call or function call).
     AssignCall {
         var: SymbolId,
-        callee_name: CalleeName,
+        callee_name: DottedName,
         /// If `callee_name` resolves to a class, `var` has that class.
         /// True when `callee` is `super()` (used for `super().method()`).
         is_super: bool,
@@ -282,12 +272,12 @@ pub enum LocalBindingFact {
 pub struct PyCallHint {
     pub instr: IlNodeId,
     pub origin: OriginSpan,
-    pub callee_name: Option<CalleeName>,
+    pub callee_name: Option<DottedName>,
     pub is_dynamic: bool,
     pub receiver_var: Option<SymbolId>,
     pub receiver_is_super: bool,
     pub receiver_is_self_attr: Option<String>,
-    pub receiver_dotted: Option<CalleeName>,
+    pub receiver_dotted: Option<DottedName>,
     pub method_name: Option<String>,
 }
 
@@ -339,6 +329,7 @@ pub fn extract_file_index_summary(
     };
 
     let names = CalleeNames::new(lowered, cfgs);
+    summary.module_aliases = names.aliases();
     let mut seen_funcs: FxHashSet<CallableId> = FxHashSet::default();
     let root_children = ast.child_ids(ast.root).to_vec();
 
@@ -527,9 +518,6 @@ impl<'a> SummaryExtractor<'a> {
                 ));
             }
             return;
-        }
-        if let Some(dotted) = self.names.dotted(rhs) {
-            self.summary.module_aliases.insert(name.to_string(), dotted);
         }
         let is_first = self.assigned.insert(name);
         let rhs = self.ast.node(rhs);
@@ -746,7 +734,7 @@ fn extract_param_type_hints(
     out
 }
 
-fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
+pub(crate) fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
     match ast.node(id).kind {
         AstNodeKind::Identifier => Some(ast.node_text(id).to_string()),
         AstNodeKind::Attribute => {
@@ -772,68 +760,19 @@ pub(crate) fn named_defaults(
         .filter_map(|(param, value)| Some((param, value, dotted_expr_name(ast, value)?)))
 }
 
-fn only_none(ast: &NormalizedAst, symbols: &FileSymbols) -> FxHashSet<SymbolId> {
-    let (mut none, mut others) = (FxHashSet::default(), FxHashSet::default());
-    let ids = (0..ast.nodes.len()).map(|at| AstNodeId(at as u32));
-    for id in ids.filter(|&id| ast.node(id).kind == AstNodeKind::Assign) {
-        let (targets, Some(value)) = assignment_parts(ast, id) else {
-            continue;
-        };
-        let is_none = ast.node_text(value) == "None";
-        let variables = if is_none { &mut none } else { &mut others };
-        let targets = targets.iter();
-        variables.extend(targets.filter_map(|&(_, target)| symbols.symbol_for_node(target)));
-    }
-    others.extend(symbols.callable_params.values().flatten());
-    none.retain(|variable| !others.contains(variable));
-    none
-}
-
 /// Finds out what the names in a file may stand for.
 struct CalleeNames<'a> {
     ast: &'a NormalizedAst,
     meanings: &'a Meanings,
-    /// The variables of functions that are assigned nothing but `None`, as after an import that
-    /// failed.
-    only_none: FxHashSet<SymbolId>,
     symbols: &'a FileSymbols,
-    /// The names that are default values of parameters (`def f(x, now=time.time)`).
-    defaults: FxHashMap<SymbolId, DottedName>,
 }
 
 impl<'a> CalleeNames<'a> {
     fn new(lowered: &'a LoweredFile, cfgs: &'a FileCfgs) -> Self {
-        let mut names = Self {
+        Self {
             ast: &lowered.ast,
             meanings: &lowered.meanings,
-            only_none: only_none(&lowered.ast, &cfgs.symbols),
             symbols: &cfgs.symbols,
-            defaults: FxHashMap::default(),
-        };
-        let mut functions: Vec<&FunctionCfg> = cfgs.cfgs.iter().collect();
-        // A function comes before the ones inside it.
-        functions.sort_by_key(|cfg| cfg.callable);
-        for cfg in functions {
-            names.add_defaults(cfg);
-        }
-        names
-    }
-
-    fn add_defaults(&mut self, cfg: &FunctionCfg) {
-        let Some(params) = (cfg.origin_ast).and_then(|id| function_params(self.ast, id)) else {
-            return;
-        };
-        for (param, value, text) in named_defaults(self.ast, params) {
-            let Some(symbol) = self.symbols.symbol_for_node(param) else {
-                continue;
-            };
-            // In `def g(call=call)`, that of the parameter of the function around it.
-            let value = self.name(&text, Some(value));
-            let is_outer = value.name.meaning.is_some() || value.name.other == Other::Module;
-            let default = is_outer.then_some(value.name);
-            if let Some(default) = default.or(value.default.map(|default| *default)) {
-                self.defaults.insert(symbol, default);
-            }
         }
     }
 
@@ -844,7 +783,7 @@ impl<'a> CalleeNames<'a> {
         };
         origin_ast.is_some_and(|callee| {
             let first = self.first(callee);
-            self.meanings.0.contains_key(&first) || self.default(first).is_some()
+            self.meanings.imports.contains_key(&first) || self.meanings.values.contains_key(&first)
         })
     }
 
@@ -857,17 +796,6 @@ impl<'a> CalleeNames<'a> {
             first = object;
         }
         first
-    }
-
-    /// The default value of a parameter that may still have it. Which may, and what may be an
-    /// import, is decided by the table that rules use too.
-    fn default(&self, first: AstNodeId) -> Option<&DottedName> {
-        let may_be_default = self.ast.names.may_be_default(first);
-        let param = self
-            .symbols
-            .symbol_for_node(first)
-            .filter(|_| may_be_default)?;
-        self.defaults.get(&param)
     }
 
     /// Whether `first` is a variable of a function, which hides a name of the module.
@@ -883,53 +811,104 @@ impl<'a> CalleeNames<'a> {
         })
     }
 
-    fn name(&self, text: &str, callee: Option<AstNodeId>) -> CalleeName {
+    fn name(&self, text: &str, callee: Option<AstNodeId>) -> DottedName {
         let first = callee.map(|callee| self.first(callee));
         let first = first.filter(|&first| self.ast.node(first).kind == AstNodeKind::Identifier);
         let Some(first) = first else {
             // A value without a name.
-            let name = DottedName {
+            return DottedName {
                 text: text.to_string(),
                 meaning: None,
                 other: Other::Local,
-            };
-            return CalleeName {
-                name,
-                default: None,
+                is_own: true,
+                values: Vec::new(),
             };
         };
-        let other = match self.is_local(first) {
-            true => Other::Local,
-            false => Other::Module,
-        };
-        let mut meaning = self.meanings.0.get(&first).cloned();
-        if other == Other::Local
-            && (self.symbols.symbol_for_node(first))
-                .is_some_and(|name| self.only_none.contains(&name))
-            && let Some(meaning) = &mut meaning
-        {
-            Arc::make_mut(meaning).own = false;
+        let mut name = self.without_values(first, text);
+        if let Some(held) = self.meanings.values.get(&first) {
+            (name.values, name.is_own) = self.values(held, attributes_of(text));
         }
-        let name = DottedName {
+        name
+    }
+
+    /// The name `text`, which starts at `first`, without what assignments say about it.
+    fn without_values(&self, first: AstNodeId, text: &str) -> DottedName {
+        DottedName {
             text: text.to_string(),
-            meaning,
-            other,
-        };
-        let attributes = text
-            .split_once('.')
-            .map_or("", |(_, attributes)| attributes);
-        let default = self.default(first);
-        CalleeName {
-            name,
-            default: default.map(|default| Box::new(default.with(attributes))),
+            meaning: self.meanings.imports.get(&first).cloned(),
+            other: match self.is_local(first) {
+                true => Other::Local,
+                false => Other::Module,
+            },
+            is_own: true,
+            values: Vec::new(),
         }
+    }
+
+    /// The names that a variable with these values stands for if `attributes` are read from it, and
+    /// whether it may be something else. A value may be a variable that has values itself.
+    fn values(&self, held: &Held, attributes: &str) -> (Vec<DottedName>, bool) {
+        let is_own = held.other;
+        let mut names = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut pending = vec![(held, attributes.to_string())];
+        while let Some((held, attributes)) = pending.pop() {
+            for &value in &held.values {
+                // `None` cannot be called.
+                let Some(text) = dotted_expr_name(self.ast, value) else {
+                    continue;
+                };
+                if seen.len() == MAX_VALUE_NAMES {
+                    return (names, true);
+                }
+                if !seen.insert((value, attributes.clone())) {
+                    continue;
+                }
+                let first = self.first(value);
+                let mut name = self.without_values(first, &text).with(&attributes);
+                if let Some(held) = self.meanings.values.get(&first) {
+                    name.is_own = held.other;
+                    pending.push((held, attributes_of(&name.text).to_string()));
+                }
+                if name.is_own || name.meaning.is_some() {
+                    names.push(name);
+                }
+            }
+        }
+        (names, is_own)
     }
 
     /// A name written as an expression, `a.b`.
     fn dotted(&self, id: AstNodeId) -> Option<DottedName> {
         let text = dotted_expr_name(self.ast, id)?;
-        Some(self.name(&text, Some(id)).name)
+        Some(self.name(&text, Some(id)))
     }
+
+    /// The names of the module that are another name for something at its end.
+    fn aliases(&self) -> BTreeMap<String, DottedName> {
+        let held = self.meanings.of_module.iter();
+        let alias = held.map(|(name, held)| {
+            let (values, is_own) = self.values(held, "");
+            let alias = DottedName {
+                text: name.to_string(),
+                meaning: None,
+                other: Other::Module,
+                is_own,
+                values,
+            };
+            (name.to_string(), alias)
+        });
+        alias.collect()
+    }
+}
+
+/// More names than these are not followed for one use of a variable.
+const MAX_VALUE_NAMES: usize = 64;
+
+/// What is read from the first name of `a.b.c`.
+fn attributes_of(text: &str) -> &str {
+    text.split_once('.')
+        .map_or("", |(_, attributes)| attributes)
 }
 
 fn extract_cfg_facts(
@@ -940,7 +919,7 @@ fn extract_cfg_facts(
 ) -> (Vec<LocalBindingFact>, Vec<PyCallHint>) {
     let mut bindings = Vec::new();
     let mut calls = Vec::new();
-    let mut temp_call_callee: FxHashMap<octo_core::TempId, (CalleeName, bool)> =
+    let mut temp_call_callee: FxHashMap<octo_core::TempId, (DottedName, bool)> =
         FxHashMap::default();
     let mut temp_copy_var: FxHashMap<octo_core::TempId, SymbolId> = FxHashMap::default();
     let mut super_vars: FxHashSet<SymbolId> = FxHashSet::default();
@@ -1003,7 +982,7 @@ fn extract_cfg_facts(
                     };
 
                     if let (Some(d), Some(cname)) = (dst, &callee_name) {
-                        let is_sup = cname.name.text == "super" && receiver.is_none();
+                        let is_sup = cname.text == "super" && receiver.is_none();
                         if d.offsets.is_empty() {
                             match d.base {
                                 VarBase::Temp(t) => {
@@ -1095,9 +1074,9 @@ fn extract_cfg_facts(
 
 fn inspect_receiver(
     recv: &Rval,
-    temp_call_callee: &FxHashMap<octo_core::TempId, (CalleeName, bool)>,
+    temp_call_callee: &FxHashMap<octo_core::TempId, (DottedName, bool)>,
     super_vars: &FxHashSet<SymbolId>,
-) -> (Option<SymbolId>, bool, Option<String>, Option<CalleeName>) {
+) -> (Option<SymbolId>, bool, Option<String>, Option<DottedName>) {
     match &recv.kind {
         RvalKind::Var(lv) => match (lv.base, lv.offsets.as_slice()) {
             (VarBase::Local(s) | VarBase::Global(s), []) => {
@@ -1368,13 +1347,10 @@ fn resolve_file_calls_with_resolver(
                     callee_name,
                     is_super,
                 } if !*is_super => {
-                    let mut leads = resolver.leads(s.file_id, &callee_name.name);
-                    if let Some(default) = &callee_name.default {
-                        leads.extend(resolver.leads(s.file_id, default));
-                    }
+                    let leads = resolver.leads(s.file_id, callee_name);
                     let found: Vec<ClassId> = classes_of(&leads).collect();
                     if !found.is_empty() {
-                        if callee_name.default.is_some() || found.len() < leads.len() {
+                        if found.len() < leads.len() {
                             guessed_vars.insert(*var);
                         }
                         var_classes.entry(*var).or_default().extend(found);
@@ -1909,8 +1885,9 @@ fn resolve_call(
     inner: Option<CallResolution>,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, SelfArgs) {
-    let callees = leads_of(ctx, call, &call.callee_name, inner.is_some(), resolver);
-    let created = leads_of(ctx, call, &call.receiver_dotted, false, resolver);
+    let (callees, may_be_other) = leads_of(ctx, call, &call.callee_name, inner.is_some(), resolver);
+    let (created, may_create_other) = leads_of(ctx, call, &call.receiver_dotted, false, resolver);
+    let is_guess = is_guess || may_be_other || may_create_other;
     let mut found = Vec::new();
     for callee in &callees {
         for created in &created {
@@ -1924,12 +1901,6 @@ fn resolve_call(
         }
     }
     found.extend(inner.map(|inner| (inner, SelfArg::None)));
-    let names = [&call.callee_name, &call.receiver_dotted];
-    let is_guess = is_guess
-        || names
-            .into_iter()
-            .flatten()
-            .any(|name| name.default.is_some());
     let (mut resolution, self_args) = if !is_guess && found.iter().all(|other| *other == found[0]) {
         let (resolution, self_arg) = found.swap_remove(0);
         (resolution, self_arg.into())
@@ -1946,32 +1917,33 @@ fn resolve_call(
     (resolution, self_args)
 }
 
-/// What `name`, one of those of `call`, may stand for, each with the name as written there.
-fn leads_of<'c>(
+/// What `name`, one of those of `call`, may stand for, and whether it may be something else, of which
+/// nothing is known.
+fn leads_of(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
-    name: &'c Option<CalleeName>,
+    name: &Option<DottedName>,
     is_inner: bool,
     resolver: &mut PyResolver<'_>,
-) -> Vec<Option<(&'c str, Lead)>> {
-    let Some(CalleeName { name, default }) = name else {
-        return vec![None];
+) -> (Vec<Option<Lead>>, bool) {
+    let Some(name) = name else {
+        return (vec![None], false);
     };
     let mut leads = resolver.leads(ctx.file, name);
     let is_known_object =
         (call.receiver_var).is_some_and(|variable| ctx.var_classes.contains_key(&variable));
-    // Of such a variable, no more is known than its default value or the inner functions.
-    if is_inner || (default.is_some() && !is_known_object) {
-        leads.retain(|lead| lead.origin != Origin::Other(Other::Local));
+    let is_unknown = |lead: &Lead| {
+        let is_variable = lead.origin == Origin::Other(Other::Local);
+        is_variable && (is_inner || lead.text == name.text)
+    };
+    let mut may_be_other = false;
+    if is_inner {
+        leads.retain(|lead| !is_unknown(lead));
+    } else if !name.values.is_empty() && !is_known_object && !leads.iter().all(is_unknown) {
+        may_be_other = leads.iter().any(is_unknown);
+        leads.retain(|lead| !is_unknown(lead));
     }
-    let with_text = |name: &'c DottedName| move |lead| Some((name.text.as_str(), lead));
-    let of_default = default.iter().flat_map(|default| {
-        let leads = resolver.leads(ctx.file, default).into_iter();
-        leads.map(with_text(default))
-    });
-    of_default
-        .chain(leads.into_iter().map(with_text(name)))
-        .collect()
+    (leads.into_iter().map(Some).collect(), may_be_other)
 }
 
 /// Makes one of what a call does in different cases.
@@ -2021,18 +1993,19 @@ fn lost_call(
 fn resolve_call_site(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
-    callee: Option<&(&str, Lead)>,
-    created: Option<&(&str, Lead)>,
+    callee: Option<&Lead>,
+    created: Option<&Lead>,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, SelfArg) {
     let dynamic = IncompleteCode::DynamicDispatchOrReflection;
     let unsupported = IncompleteCode::UnsupportedLanguageConstruct;
-    let Some((name, lead)) = callee.filter(|_| !call.is_dynamic) else {
+    let Some(lead) = callee.filter(|_| !call.is_dynamic) else {
         return lost_call(call, dynamic, resolver);
     };
+    let name = lead.text.as_str();
     let is_local = lead.origin == Origin::Other(Other::Local);
     // Reflection builtins.
-    if !is_local && matches!(*name, "getattr" | "setattr" | "__import__") {
+    if !is_local && matches!(name, "getattr" | "setattr" | "__import__") {
         return lost_call(call, dynamic, resolver);
     }
 
@@ -2043,7 +2016,7 @@ fn resolve_call_site(
         && call.method_name.is_none()
     {
         if is_local {
-            let nested = ctx.nested_map.and_then(|nested| nested.get(*name));
+            let nested = ctx.nested_map.and_then(|nested| nested.get(name));
             let resolution = match nested {
                 Some(&function) => CallResolution::Resolved(vec![function]),
                 None => CallResolution::Unresolved(unsupported),
@@ -2069,7 +2042,7 @@ fn resolve_call_site(
     }
 
     // 2. `super().method(...)` -> next class in C3 MRO after current class.
-    if (call.receiver_is_super || created.is_some_and(|(name, _)| *name == "super"))
+    if (call.receiver_is_super || created.is_some_and(|created| created.text == "super"))
         && let Some(method) = call.method_name.as_deref()
         && let Some(class) = ctx.current_class
     {
@@ -2085,7 +2058,7 @@ fn resolve_call_site(
     }
 
     // `MyClass().method(...)` (temporary constructor receiver).
-    if let Some((_, created)) = created
+    if let Some(created) = created
         && let Some(method) = &call.method_name
         && let Some(ResolvedEntity::Class(class)) = created.target
     {

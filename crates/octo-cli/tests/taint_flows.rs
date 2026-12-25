@@ -4390,6 +4390,30 @@ fn cpp_shift_statements_move_taint_through_streams() {
     }
 }
 
+/// A value that is the variable itself, or a name of which nothing is known, says nothing more.
+#[test]
+fn an_unknown_object_is_reported_whatever_its_variable_was_assigned() {
+    for value in ["str(x)", "x or {}", "x if x else y", "y"] {
+        let code = format!("def f(x, y):\n    x = {value}\n    x.run()\n");
+        let rule = taint_rule("python", &["src()"], &[], false);
+        let out = scan(&rule, &[("a.py", &code)], &[]);
+        assert_eq!(
+            out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION"),
+            1,
+            "{value}"
+        );
+    }
+    for code in [
+        "def f(x, y, get=getattr):\n    get(x, y)\n",
+        "def f(x, y):\n    get = getattr\n    get(x, y)\n",
+    ] {
+        let rule = taint_rule("python", &["src()"], &[], false);
+        let out = scan(&rule, &[("a.py", code)], &[]);
+        let gaps = out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION");
+        assert_eq!(gaps, 1, "{code}");
+    }
+}
+
 #[test]
 fn an_unknown_call_is_reported_whatever_other_functions_call() {
     // Both calls are the first of their function.

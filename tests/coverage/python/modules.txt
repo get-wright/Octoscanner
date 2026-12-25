@@ -1838,6 +1838,48 @@ plain = Legacy
 def plain(x):
     sink(x) #~ report
 def replaced(x):
-    sink(x) #~ clean, gap #150
+    sink(x)
 replaced("ok")
 replaced = Legacy
+
+=== variable-that-holds-something-of-a-module
+--- a.py
+import m
+from late import show, Kind, made
+def main():
+    call = m.first
+    call(src())
+    kind = m.Make
+    sink(kind(src()).text) #~ report
+    module = m
+    module.second(src())
+    done = kind.run
+    done(None, "ok")
+    show(src())
+    sink(Kind(src()).text) #~ report
+    made(src())
+main()
+--- m.py
+def first(x):
+    sink(x) #~ report
+def second(x):
+    sink(x) #~ report
+def third(x):
+    sink(x) #~ report
+def fourth(x):
+    sink(x) #~ report
+class Make:
+    def __init__(self, x):
+        self.text = x
+    def run(self, x):
+        sink(x)
+--- late.py
+import m
+def show(x):
+    return x
+show = m.third
+Kind = m.Make
+if len("ok") == 2:
+    made = m.fourth
+else:
+    made = str
