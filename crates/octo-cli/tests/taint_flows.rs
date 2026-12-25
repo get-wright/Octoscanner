@@ -4592,7 +4592,7 @@ fn a_focus_on_something_that_is_not_analyzed_is_reported() {
         ),
         (&LANGUAGES, "$X($Y)", "src().v(a)", true),
         (&LANGUAGES, "$X($Y)", "run(src())", false),
-        (&["python"], "run(lambda: $X)", "run(lambda: a)", true),
+        (&["python"], "run(lambda: $X)", "run(lambda: a)", false),
         // Nothing takes the value.
         (&["python"], "assert $X", "assert g(src(), a)", true),
         (&["python"], "assert $X", "assert a", true),
@@ -4618,6 +4618,28 @@ fn a_focus_on_something_that_is_not_analyzed_is_reported() {
             );
         }
     }
+}
+
+/// The sink is only what the focus names, not the rest of the function that the match reaches around.
+#[test]
+fn a_focus_in_an_inner_function_does_not_hide_what_is_lost_there() {
+    let go = "package m; func f(c chan int) {\nrun(func() {\nc <- 1000000000 + 1000000000\nsrc().v(1)\n})\n}\n";
+    let files = [("a.go", go)];
+    let out = scan(
+        &focused_rule("go", "run(func() { ...; $X(1) })"),
+        &files,
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.go", &[]));
+    assert_eq!(unanalyzed(&out, &files), lines("a.go", &[4]));
+
+    let python = "import other\nother.start(lambda: [other.unknown(src(), 100000), run(1)])\n";
+    let files = [("a.py", python)];
+    let rule = focused_rule("python", "other.start(lambda: [$F, run($X)])");
+    let out = scan(&rule, &files, &[REPORT]);
+    assert_eq!(out.findings(), lines("a.py", &[]));
+    let lost = gap_sites("a.py", &["other.unknown(src(), 100000)"]);
+    assert_eq!(out.gaps(&files), lost);
 }
 
 /// The rule describes the call that the sink matches. The unknown calls inside are reported with

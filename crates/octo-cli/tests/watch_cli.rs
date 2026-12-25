@@ -1263,6 +1263,9 @@ const NESTED_RANGES_TAINT: &str = r#"rules:
       - patterns:
           - pattern: outer(...)
           - pattern: inner(...)
+      - patterns:
+          - pattern: "later(lambda: call($X))"
+          - focus-metavariable: $X
 "#;
 
 #[test]
@@ -1278,6 +1281,9 @@ fn watch_finds_sinks_inside_other_patterns_like_a_cold_scan() {
         ("outer(inner(x))", 1),
         ("inner(x)", 0),
         ("outer(g(inner(x)))", 1),
+        ("later(lambda: call(1))", 0),
+        ("later(lambda: call(x))", 1),
+        ("now(lambda: call(x))", 0),
     ] {
         dir.write("src/a.py", &format!("def run(x):\n    {body}\n"));
         let (_, cold) = cold_scan_json(&rules, &src, &[]);

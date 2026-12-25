@@ -447,31 +447,29 @@ impl<'a> OptRuleMatcher<'a> {
                 focus_slot,
             } => {
                 let sc = *slot_count as usize;
-                let mut current: Option<Vec<MatchHit>> = None;
-
-                // 1. Of two positive terms, one has to match inside the other.
+                // 1. Of two positive terms, one has to match inside the other. They are joined from last
+                // to first, which only counts where two matches overlap and neither lies in the other.
+                let mut unjoined: Vec<Vec<MatchHit>> = Vec::with_capacity(positives.len());
                 for (pos_plan, remap) in positives {
-                    let mut hits: Vec<MatchHit> = self
-                        .eval_formula(pos_plan, surely)
-                        .into_iter()
-                        .map(|h| remap_hit(h, remap, sc))
-                        .collect();
-                    if let Some(mut prev) = current.take() {
-                        let mut joined = self.join_nested(&mut prev, &mut hits);
-                        joined.extend(self.join_nested(&mut hits, &mut prev));
-                        // One range can lie in many others, and the same one in both.
-                        let mut seen = FxHashSet::default();
-                        joined.retain(|hit| {
-                            seen.insert((hit.range(), hit.surrounds, hit.env.clone()))
-                        });
-                        hits = joined;
-                    }
+                    let hits = self.eval_formula(pos_plan, surely).into_iter();
+                    let hits: Vec<_> = hits.map(|h| remap_hit(h, remap, sc)).collect();
                     if self.aborted() || hits.is_empty() {
                         return Vec::new();
                     }
-                    current = Some(hits);
+                    unjoined.push(hits);
                 }
-                let mut matches = current.unwrap_or_default();
+                let mut matches = unjoined.pop().unwrap_or_default();
+                while let Some(mut hits) = unjoined.pop() {
+                    let mut joined = self.join_nested(&mut matches, &mut hits);
+                    joined.extend(self.join_nested(&mut hits, &mut matches));
+                    if self.aborted() || joined.is_empty() {
+                        return Vec::new();
+                    }
+                    // One range can lie in many others, and the same one in both.
+                    let mut seen = FxHashSet::default();
+                    joined.retain(|hit| seen.insert((hit.range(), hit.surrounds, hit.env.clone())));
+                    matches = joined;
+                }
 
                 // 2. `pattern-inside` has to match around the result.
                 for inside_refs in insides {

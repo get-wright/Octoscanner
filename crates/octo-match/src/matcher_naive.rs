@@ -161,8 +161,8 @@ impl<'a> RuleMatcher<'a> {
             } => {
                 let mut current: Option<Vec<MatchHit>> = None;
 
-                // 1. Of two positive terms, one has to match inside the other.
-                for pos in positives {
+                // 1. Of two positive terms, one has to match inside the other, from last to first.
+                for pos in positives.iter().rev() {
                     let hits = self.eval_formula(pos, surely);
                     if self.aborted() {
                         return Vec::new();

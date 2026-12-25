@@ -1453,8 +1453,8 @@ fn compile_conjunction(
         };
         positives.extend(insides.drain(..).map(surrounding));
     }
-    // The others are joined first, because what is left has to lie inside of these.
-    positives.sort_by_key(CompiledFormula::may_surround);
+    // They are joined last, because what the others leave has to lie inside of these.
+    positives.sort_by_key(|formula| !formula.may_surround());
 
     let focus_metavariable = if let Some((mv, mv_span)) = focus {
         if !bound.contains(&mv) {

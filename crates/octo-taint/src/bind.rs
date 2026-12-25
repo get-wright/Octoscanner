@@ -461,7 +461,7 @@ fn bind_taint_specs_inner(
                 }
             }
         }
-        if !span_contains(cfg_span, spec.match_span) {
+        if !is_in_function(cfg, cfg_span, spec) {
             continue;
         }
 
@@ -676,6 +676,14 @@ fn bound_part(spec: &RawSpecMatch) -> (AstNodeId, ByteSpan) {
     }
 }
 
+/// Whether what a clause stands for is in the function. The match itself can reach around it. A
+/// function that is the focus is a value of the code around it, and only a clause that is not exact
+/// also means what is inside.
+fn is_in_function(cfg: &FunctionCfg, cfg_span: ByteSpan, spec: &RawSpecMatch) -> bool {
+    let is_focus = |focus: FocusTarget| cfg.origin_ast == Some(focus.node);
+    span_contains(cfg_span, spec.report_span) && !(spec.exact && spec.focus.is_some_and(is_focus))
+}
+
 /// Where a sink is in the code of a function.
 struct SinkPlaces {
     /// The instructions and terminators that the sink matches, or that take the value it matches.
@@ -723,12 +731,19 @@ fn matched_by_sink(
     rval_sites: &[RvalSite],
     spec: &RawSpecMatch,
 ) -> Vec<RvalOwner> {
+    // Of a match that reaches around the function, only the focus says what is meant in it.
+    let cfg_span = ast_span_of(ast, cfg.origin_ast, cfg.origin.range);
+    let (node, span) = if span_contains(cfg_span, spec.match_span) {
+        (spec.ast_node, spec.match_span)
+    } else {
+        bound_part(spec)
+    };
     if spec.exact {
-        let instrs = select_exact_instrs(sites, spec.ast_node, spec.match_span);
+        let instrs = select_exact_instrs(sites, node, span);
         if !instrs.is_empty() {
             return instrs.into_iter().map(RvalOwner::Instr).collect();
         }
-        let Some(value) = select_exact_rval(rval_sites, spec.ast_node, spec.match_span) else {
+        let Some(value) = select_exact_rval(rval_sites, node, span) else {
             return Vec::new();
         };
         // The value is read once in every copy of a `finally`.
@@ -739,7 +754,7 @@ fn matched_by_sink(
         let same = rval_sites.iter().filter(is_same);
         return same.map(|site| site.owner).collect();
     }
-    let is_inside = |span| span_contains(spec.match_span, span);
+    let is_inside = |part| span_contains(span, part);
     let instrs = sites
         .iter()
         .filter(|site| is_inside(site.span))
@@ -830,7 +845,7 @@ pub fn unanalyzed_matches_by_role(
         .collect();
     for cfg in &file_cfgs.cfgs {
         let cfg_span = ast_span_of(Some(ast), cfg.origin_ast, cfg.origin.range);
-        let is_inside = |spec: &RawSpecMatch| span_contains(cfg_span, spec.match_span);
+        let is_inside = |spec: &RawSpecMatch| is_in_function(cfg, cfg_span, spec);
         lost.retain(|spec| {
             let (_, span) = bound_part(spec);
             !cfg.unreached.iter().any(|&dead| span_contains(dead, span))
@@ -990,7 +1005,7 @@ fn bind_chain_bases(
         .filter(|s| {
             s.rule_id == rule_id
                 && s.role != TaintClauseKind::Sink
-                && span_contains(cfg_span, s.match_span)
+                && is_in_function(cfg, cfg_span, s)
         })
         .map(|s| {
             let (node, span) = bound_part(s);
