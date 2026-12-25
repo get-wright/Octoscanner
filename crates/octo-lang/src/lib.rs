@@ -19,6 +19,7 @@ mod go_index;
 mod go_lower;
 mod go_names;
 mod go_pattern;
+mod go_pointers;
 mod header_lookup;
 mod index;
 mod names;
@@ -31,6 +32,7 @@ mod python_lower;
 mod python_modules;
 mod python_names;
 mod python_pattern;
+mod python_resolve;
 
 use octo_core::{
     ByteSpan, FileCfgs, FileId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
@@ -52,6 +54,7 @@ pub struct LoweredFile {
     pub include_facts: IncludeFacts,
     /// What a file of a language with modules imports and exports.
     pub imports: Option<ImportFacts>,
+    pub meanings: Meanings,
     pub cancelled: bool,
     pub timed_out: bool,
 }
@@ -63,7 +66,7 @@ pub use c_index::{
     parse_compile_flags_txt, parse_define_flag, read_build_file, read_regular_file,
     resolve_include_dir, split_shell_command,
 };
-pub use c_preproc::{ForcedInclude, IncludedHeader, PreprocConfig};
+pub use c_preproc::{ForcedInclude, ForcedIncludes, IncludedHeader, PreprocConfig};
 pub use cpp_cfg::{CppProjectTypes, extract_cpp_known_types};
 pub use cpp_index::{
     CppCallHint, CppClassSummary, CppFileIndexSummary, CppFuncSummary, CppIndexConfig,
@@ -83,7 +86,8 @@ pub use index::{
     ProgramIndex, PythonIndexAdapter,
 };
 pub use names::{
-    FollowedFile, FollowedImports, ImportFacts, ImportTargets, RulesThatTell, follow_imports,
+    FollowedFile, FollowedImports, ImportFacts, ImportTargets, Meanings, RulesThatTell,
+    follow_imports,
 };
 pub use nesting::InnerCall;
 pub use python_index::{
@@ -118,6 +122,7 @@ fn preprocess_and_lower_c_like(
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
             imports: None,
+            meanings: Meanings::default(),
             cancelled: true,
             timed_out: false,
         };
@@ -135,6 +140,7 @@ fn preprocess_and_lower_c_like(
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
             imports: None,
+            meanings: Meanings::default(),
             cancelled: false,
             timed_out: true,
         };
@@ -243,6 +249,7 @@ pub fn parse_and_lower_file_in_project(
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
             imports: None,
+            meanings: Meanings::default(),
             cancelled: true,
             timed_out: false,
         };
@@ -260,6 +267,7 @@ pub fn parse_and_lower_file_in_project(
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
             imports: None,
+            meanings: Meanings::default(),
             cancelled: false,
             timed_out: true,
         };
@@ -287,6 +295,7 @@ fn with_names(
         Some(resolved) => {
             lowered.ast.names = resolved.names;
             lowered.imports = resolved.facts;
+            lowered.meanings = resolved.meanings;
             if !resolved.exceeded {
                 return lowered;
             }

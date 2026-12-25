@@ -15,6 +15,7 @@ use crate::LoweredFile;
 use crate::ParseLimits;
 use crate::c_context::hide_class_macros;
 use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
+use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
@@ -157,6 +158,7 @@ fn parse_and_lower_buffer(
                 included_headers: Vec::new(),
                 include_facts: IncludeFacts::default(),
                 imports: None,
+                meanings: Meanings::default(),
                 cancelled,
                 timed_out,
             }
@@ -578,20 +580,14 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         ) {
             return false;
         }
-        let Some(decl) = node.child_by_field_name("declarator") else {
-            return false;
-        };
         // `Widget w(tainted);` (most vexing parse -> `function_declarator`) or
         // `Widget w(arg);` / `Widget w{arg};` (`init_declarator` with `argument_list`/`initializer_list`).
-        if decl.kind() == "function_declarator" {
-            return true;
-        }
-        if decl.kind() == "init_declarator"
-            && let Some(val) = decl.child_by_field_name("value")
-        {
-            return matches!(val.kind(), "argument_list" | "initializer_list");
-        }
-        false
+        let mut cursor = node.walk();
+        let mut declarators = node.children_by_field_name("declarator", &mut cursor);
+        declarators.any(|decl| match decl.child_by_field_name("value") {
+            Some(value) => matches!(value.kind(), "argument_list" | "initializer_list"),
+            None => decl.kind() == "function_declarator",
+        })
     }
 
     fn lower_current(
@@ -714,6 +710,16 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             let mut inner = Vec::new();
             self.lower_children(cursor, parent, depth + 1, &mut inner);
             if inner.is_empty() {
+                // `;` as the body of `parent`, which has a fixed number of parts. A syntax error
+                // already takes the place of one.
+                let kind = |id: AstNodeId| self.nodes[id.0 as usize].kind;
+                let error = AstNodeKind::Opaque(IncompleteCode::SyntaxParseError);
+                let is_body = matches!(kind(parent), AstNodeKind::If | AstNodeKind::Loop)
+                    && !out.iter().any(|&part| kind(part) == error);
+                if is_body && self.has_node_budget(span) {
+                    let detail = AstNodeDetail::Jump(JumpKind::Pass);
+                    out.push(self.push_node(AstNodeKind::ControlJump, span, Some(parent), detail));
+                }
                 return;
             }
             if inner.len() == 1 {
@@ -1200,6 +1206,7 @@ fn lower_tree(
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
         imports: None,
+        meanings: Meanings::default(),
         cancelled,
         timed_out,
     }

@@ -1,3 +1,4 @@
+use crate::compiled_plan::op_words;
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::names::{
@@ -6,8 +7,9 @@ use crate::names::{
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
     is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, keywords_allow,
-    literal_nodes_match, match_span, metavariable_target, statement_alternatives,
-    string_content_matches, wildcard_container_matches, written_around_children,
+    literal_nodes_match, match_span, matched_declarator, metavariable_target,
+    statement_alternatives, string_content_matches, wildcard_container_matches,
+    written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -903,7 +905,7 @@ impl<'a> RuleMatcher<'a> {
 }
 
 fn operators_equal(a: &str, b: &str) -> bool {
-    a.split_whitespace().eq(b.split_whitespace())
+    op_words(a).eq(op_words(b))
 }
 
 fn children_equal(
@@ -1077,7 +1079,15 @@ pub(crate) fn match_file_naive_with_control(
                             rule_id: meta.id,
                             role: clause.kind,
                             exact: clause.exact,
-                            ast_node: hit.node,
+                            ast_node: if clause.exact {
+                                matched_declarator(
+                                    ast,
+                                    hit.node,
+                                    hit.env.bindings.iter().map(|(_, bound)| bound.node),
+                                )
+                            } else {
+                                hit.node
+                            },
                             match_span: hit.span,
                             focus: hit.focus,
                             report_span,

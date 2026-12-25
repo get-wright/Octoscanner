@@ -19,7 +19,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind,
     IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan, PathExistenceProbe,
-    ProgramModel, RvalKind,
+    ProgramModel, RvalKind, SelfArg,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2257,7 +2257,7 @@ pub fn build_go_program_model_from_summaries(
                     CallSiteMeta {
                         caller: *caller_fid,
                         resolution: CallResolution::Resolved(Vec::new()),
-                        receiver_binds_self: false,
+                        self_args: SelfArg::None.into(),
                     },
                 );
                 continue;
@@ -2276,7 +2276,7 @@ pub fn build_go_program_model_from_summaries(
                         resolution: CallResolution::Unresolved(
                             IncompleteCode::DynamicDispatchOrReflection,
                         ),
-                        receiver_binds_self: false,
+                        self_args: SelfArg::None.into(),
                     },
                 );
                 continue;
@@ -2320,7 +2320,7 @@ pub fn build_go_program_model_from_summaries(
                 CallSiteMeta {
                     caller: *caller_fid,
                     resolution: final_resolution,
-                    receiver_binds_self,
+                    self_args: SelfArg::bound_if(receiver_binds_self).into(),
                 },
             );
         }

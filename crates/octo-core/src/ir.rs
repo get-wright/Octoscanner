@@ -81,6 +81,21 @@ pub enum LvalOffset {
     Repeat(Box<[LvalOffset]>),
 }
 
+/// No supported language allows this in a field name.
+const RESULT_NUMBER: char = '#';
+
+impl LvalOffset {
+    /// The step from what a call returns to result `idx`, if the function has several.
+    pub fn result(idx: usize) -> Self {
+        Self::Field(format!("{RESULT_NUMBER}{idx}"))
+    }
+}
+
+/// Whether `field` is the name of a [`LvalOffset::result`].
+pub fn is_result_number(field: &str) -> bool {
+    field.starts_with(RESULT_NUMBER)
+}
+
 /// Explicit assignable location: base variable plus zero or more field/index offsets.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Lval {
@@ -148,7 +163,7 @@ impl Rval {
                 left.for_each_var(visit);
                 right.for_each_var(visit);
             }
-            RvalKind::Container(items) | RvalKind::Format(items) => {
+            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
                 items.iter().for_each(|item| item.for_each_var(visit));
             }
         }
@@ -164,6 +179,9 @@ pub enum RvalKind {
     Binary(Box<Rval>, Box<Rval>),
     Container(Vec<Rval>),
     Format(Vec<Rval>),
+    /// What a function with several results returns, each apart from the others.
+    /// [`LvalOffset::result`] reads one of them.
+    Results(Vec<Rval>),
 }
 
 /// Keyword name marking a call with `*`/`**` argument unpacking. Its value is a literal: the
@@ -211,6 +229,23 @@ impl IlInstrKind {
             args: Vec::new(),
             kwargs: Vec::new(),
         }))
+    }
+
+    /// Visits every variable this reads, with the `Rval` that reads it.
+    pub fn for_each_read<'a>(&'a self, visit: &mut impl FnMut(&'a Rval, &'a Lval)) {
+        match self {
+            Self::Assign { src, .. } => src.for_each_var(visit),
+            Self::Call(call) => {
+                if let CallTarget::Dynamic(rv) = &call.callee {
+                    rv.for_each_var(visit);
+                }
+                let kwargs = call.kwargs.iter().map(|(_, v)| v);
+                for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
+                    rv.for_each_var(visit);
+                }
+            }
+            Self::Opaque { inputs, .. } => inputs.iter().for_each(|rv| rv.for_each_var(visit)),
+        }
     }
 }
 
@@ -274,6 +309,9 @@ pub struct BasicBlock {
     pub terminator: Terminator,
 }
 
+/// See [`FunctionCfg::second_names`].
+pub type SecondNames = BTreeMap<VarBase, BTreeSet<VarBase>>;
+
 /// Per-callable control-flow graph of linearized 3-address `IlInstr`s (Public IR Seam #2).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionCfg {
@@ -298,6 +336,12 @@ pub struct FunctionCfg {
     /// `chain node -> (base node, base span)` for every field, subscript and dereference read,
     /// so a spec matching a base expression still binds after the chain collapses into one [`Lval`].
     pub chain_bases: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
+    /// The chain nodes in [`Self::chain_bases`] whose value may have changed since the base was
+    /// evaluated: a sanitizer that matches the base does not clean them.
+    pub changed_since_base: FxHashSet<AstNodeId>,
+    /// For a call, the other names of the places that it may write to, such as a pointer to `x` for
+    /// `x`: what the call writes to a variable, it also writes to these.
+    pub second_names: FxHashMap<IlNodeId, SecondNames>,
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
@@ -338,7 +382,7 @@ pub struct Nesting {
     /// in the code on. What this function writes to the object after that is not followed.
     pub parted: BTreeMap<SymbolId, ByteSpan>,
     /// Whether what is passed to this function is expected in its result where the body gives it
-    /// to unknown code: it is a function literal, or a Python function with `nonlocal`.
+    /// to unknown code: it is a function literal, or a Python function with `nonlocal` or `global`.
     pub returns_unfollowed: bool,
 }
 
@@ -388,21 +432,7 @@ impl FunctionCfg {
     pub fn for_each_read<'a>(&'a self, mut visit: impl FnMut(&'a Rval, &'a Lval)) {
         for bb in &self.blocks {
             for instr in &bb.instrs {
-                match &instr.kind {
-                    IlInstrKind::Assign { src, .. } => src.for_each_var(&mut visit),
-                    IlInstrKind::Call(call) => {
-                        if let CallTarget::Dynamic(rv) = &call.callee {
-                            rv.for_each_var(&mut visit);
-                        }
-                        let kwargs = call.kwargs.iter().map(|(_, v)| v);
-                        for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
-                            rv.for_each_var(&mut visit);
-                        }
-                    }
-                    IlInstrKind::Opaque { inputs, .. } => {
-                        inputs.iter().for_each(|rv| rv.for_each_var(&mut visit));
-                    }
-                }
+                instr.kind.for_each_read(&mut visit);
             }
             match &bb.terminator {
                 Terminator::Branch { cond: rv, .. }
@@ -503,7 +533,7 @@ fn remap_rval_files(rv: &mut Rval, map_file: &impl Fn(FileId) -> FileId) {
             remap_rval_files(l, map_file);
             remap_rval_files(r, map_file);
         }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             for item in items {
                 remap_rval_files(item, map_file);
             }
@@ -613,10 +643,13 @@ impl FileCfgs {
                     size_of::<(AstNodeId, (AstNodeId, ByteSpan))>().saturating_add(1),
                 ));
             bytes = bytes.saturating_add(
-                cfg.whole_args
-                    .capacity()
+                (cfg.whole_args.capacity())
+                    .saturating_add(cfg.changed_since_base.capacity())
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
+            for names in cfg.second_names.values().flat_map(BTreeMap::values) {
+                bytes = bytes.saturating_add(names.len().saturating_mul(16).saturating_add(64));
+            }
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
             bytes = bytes.saturating_add(cfg.unfollowed.len().saturating_mul(32));
             for var in &cfg.nesting.captures {
@@ -677,7 +710,7 @@ fn rval_extra_heap_bytes(rv: &Rval) -> usize {
             .saturating_mul(2)
             .saturating_add(rval_extra_heap_bytes(l))
             .saturating_add(rval_extra_heap_bytes(r)),
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             let mut bytes = items.capacity().saturating_mul(std::mem::size_of::<Rval>());
             for item in items {
                 bytes = bytes.saturating_add(rval_extra_heap_bytes(item));

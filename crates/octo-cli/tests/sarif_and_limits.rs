@@ -143,6 +143,57 @@ fn sarif_reference_suite_determinism_and_output_file() {
     assert_eq!(written, j1.stdout);
 }
 
+/// A syntax tree that ends at a limit has nodes without the children they usually have.
+#[test]
+fn lowers_go_code_that_is_cut_off_anywhere() {
+    let dir = TempDir::new("cut_off_go");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"
+rules:
+  - id: hit
+    languages: [go]
+    message: Hit
+    severity: WARNING
+    mode: taint
+    pattern-sources: [{pattern: src()}]
+    pattern-sinks: [{pattern: sink(...)}]
+"#,
+    );
+    let code = dir.write(
+        "a.go",
+        r#"package m
+
+func f(xs []string, ps []*string) {
+	x, y := "ok", "ok"
+	var p = &x
+	for _, p = range ps {
+		for p, q := &y, &p; p != nil; *q = &x {
+			*p, x = src(), *p
+			func(p *string) { p = &y; copy(*p, x) }(p)
+		}
+	}
+	sink(x)
+}
+"#,
+    );
+    let limits = (1..30).map(|depth| ("--max-syntax-depth", depth));
+    let limits = limits.chain((1..120).map(|count| ("--max-syntax-nodes", count)));
+    for (option, limit) in limits {
+        let out = Command::new(bin())
+            .args(["scan", option, &limit.to_string(), "--rules"])
+            .arg(&rules)
+            .arg(&code)
+            .output()
+            .unwrap();
+        let code = out.status.code();
+        assert!(
+            matches!(code, Some(0 | 1 | 3)),
+            "{option} {limit}: {code:?}"
+        );
+    }
+}
+
 #[test]
 fn enforces_file_size_depth_node_and_match_state_limits() {
     let dir = TempDir::new("resource_limits");

@@ -7,8 +7,8 @@
 //! direct/struct-field function-pointer bindings.
 
 use crate::c_family::{
-    Condition, Pointees, alternatives, assigns, is_cast_to_characters, is_unary, joined,
-    partly_written, without_casts,
+    Condition, Pointees, alternatives, assigns, declaration_parts, declared_names, declared_params,
+    is_cast_to_characters, is_declaration, is_unary, joined, partly_written, without_casts,
 };
 use crate::c_lower::type_property_inputs;
 use crate::chain::{not_followed, written_through};
@@ -121,15 +121,19 @@ fn lower_c_function<'a>(
         }
     }
 
+    // The parameters of an old-style definition, `void f(s) char *s; {}`.
+    let declarations = kids.iter().filter(|&&kid| is_declaration(ast, kid));
+    for name in declarations.flat_map(|&kid| declared_names(ast, kid)) {
+        resolver.define_local(fn_scope, name);
+    }
     let mut param_syms = Vec::new();
     if let Some(pnode) = params_node {
-        for &p in ast.child_ids(pnode) {
-            if ast.node(p).kind == AstNodeKind::Parameter
-                && let Some(ident) = extract_declarator_ident(ast, p, true)
-            {
-                let sym = resolver.define_local(fn_scope, ident);
-                param_syms.push(sym);
-            }
+        for param in declared_params(ast, pnode) {
+            let name = param.and_then(|param| extract_declarator_ident(ast, param, true));
+            param_syms.push(match name {
+                Some(name) => resolver.define_local(fn_scope, name),
+                None => resolver.define_unnamed(fn_scope),
+            });
         }
     }
     resolver
@@ -207,18 +211,9 @@ fn extract_declarator_ident(
     match node.kind {
         AstNodeKind::Identifier => Some(id),
         AstNodeKind::Parameter => {
-            // Parameter has `[type_specifier, declarator?]`; take the last child if > 1 non-operator children.
-            let kids: Vec<AstNodeId> = ast
-                .child_ids(id)
-                .iter()
-                .copied()
-                .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
-                .collect();
-            if kids.len() >= 2 {
-                extract_declarator_ident(ast, *kids.last()?, false)
-            } else {
-                None
-            }
+            // A type and, if it has a name, a declarator.
+            let declarator = declaration_parts(ast, id).nth(1)?;
+            extract_declarator_ident(ast, declarator, false)
         }
         AstNodeKind::Container => {
             if node.detail == AstNodeDetail::Container(ContainerKind::DeclFn) {
@@ -407,6 +402,18 @@ impl<'a> CSymbolResolver<'a> {
         frame.locals.insert(name, id);
         self.symbols.node_symbols.insert(ident_node, id);
         self.pointees.declare(id, ident_node);
+        id
+    }
+
+    /// A parameter without a name.
+    fn define_unnamed(&mut self, scope: ScopeId) -> SymbolId {
+        let id = SymbolId(self.symbols.symbols.len() as u32);
+        self.symbols.symbols.push(SymbolInfo {
+            name: "(unnamed)".to_string(),
+            scope,
+            is_global: false,
+            def_span: ByteSpan::new(0, 0),
+        });
         id
     }
 
@@ -676,6 +683,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: self.indirect_call_targets,
             chain_bases: Default::default(),
+            changed_since_base: Default::default(),
+            second_names: Default::default(),
             whole_args: Default::default(),
             written_through: self.written_through,
             unfollowed: Default::default(),

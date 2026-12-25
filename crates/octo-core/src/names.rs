@@ -66,6 +66,10 @@ pub struct ImportedNames {
     index: FxHashMap<Option<NameId>, FxHashMap<Box<str>, NameId>>,
     /// Sorted by node.
     uses: Vec<(AstNodeId, NameUse)>,
+    /// The uses of a parameter that may still have its default value. Sorted.
+    defaults: Vec<AstNodeId>,
+    /// The names an import statement binds to what they may be already. Sorted.
+    repeated: Vec<AstNodeId>,
 }
 
 /// Collects the entries of an [`ImportedNames`].
@@ -98,8 +102,23 @@ impl ImportedNamesBuilder {
         self.0.uses.push((node, name));
     }
 
+    /// Records that `node` is a parameter that may still have its default value.
+    pub fn insert_default(&mut self, node: AstNodeId) {
+        self.0.defaults.push(node);
+    }
+
+    /// Records that the import at `node` binds a name to what it may be already.
+    pub fn insert_repeated(&mut self, node: AstNodeId) {
+        self.0.repeated.push(node);
+    }
+
     pub fn finish(self) -> ImportedNames {
         let mut table = self.0;
+        for nodes in [&mut table.defaults, &mut table.repeated] {
+            nodes.sort_unstable();
+            nodes.dedup();
+            nodes.shrink_to_fit();
+        }
         table.uses.sort_unstable();
         table.uses.dedup();
         table.uses.shrink_to_fit();
@@ -111,6 +130,16 @@ impl ImportedNames {
     /// Whether `node` has a name.
     pub fn has(&self, node: AstNodeId) -> bool {
         self.uses.binary_search_by_key(&node, |&(at, _)| at).is_ok()
+    }
+
+    /// Whether `node` is a parameter that may still have its default value.
+    pub fn may_be_default(&self, node: AstNodeId) -> bool {
+        self.defaults.binary_search(&node).is_ok()
+    }
+
+    /// Whether the import at `node` binds a name to what it may be already.
+    pub fn is_repeated(&self, node: AstNodeId) -> bool {
+        self.repeated.binary_search(&node).is_ok()
     }
 
     /// The names of `node`.

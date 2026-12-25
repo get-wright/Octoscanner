@@ -11,7 +11,7 @@
 
 use crate::ParseLimits;
 use crate::go_index::{GoImportAlias, extract_imports, strip_major_version_suffix};
-use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
+use crate::names::{Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames};
 use octo_core::{AstNodeId, AstNodeKind, ByteSpan, FullName, ImportedNamesBuilder, NormalizedAst};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
@@ -111,6 +111,7 @@ pub(crate) fn resolve(
     Some(ResolvedNames {
         names: names.finish(),
         facts: Some(ImportFacts::Go(facts)),
+        meanings: Meanings::default(),
         exceeded: false,
     })
 }

@@ -14,6 +14,7 @@ use octo_core::{
     VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The symbol written through when assigning to `target` lowered as `dst` (`*p = v`).
@@ -52,13 +53,11 @@ pub(crate) fn record_cfg_facts(
         cfg.for_each_read(|rv, _| reads.extend(rv.origin_ast));
         for mut node in reads {
             while let Some(base) = chain_base(ast, node) {
-                if cfg
-                    .chain_bases
-                    .insert(node, (base, ast.node(base).span))
-                    .is_some()
-                {
+                // Seen before, or a Go pointer that leads to the address it holds.
+                let Entry::Vacant(entry) = cfg.chain_bases.entry(node) else {
                     break;
-                }
+                };
+                entry.insert((base, ast.node(base).span));
                 node = base;
             }
         }

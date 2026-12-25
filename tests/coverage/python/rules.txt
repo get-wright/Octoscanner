@@ -262,9 +262,56 @@ load( #~ report
 --- rule
 pattern: $X = $A + $B
 --- a.py
-x = a + \ #~ report, gap #24
+x = a + \ #~ report
     b
 y = a + b #~ report
+
+=== rule-line-continued-in-every-position
+--- rule
+pattern-either:
+  - pattern: load($A, $B)
+  - pattern: $X.save("ab c")
+  - pattern: $A is not $B
+  - pattern: from m import n
+  - pattern: assert $A, $B
+--- a.py
+load( \ #~ report
+    1, \
+    2)
+load \ #~ report
+    (1, 2) # a comment
+db \ #~ report
+    .save("ab c")
+db.save("ab \ #~ report
+c")
+db.save("ab \
+    c")
+if a is \ #~ report
+        not b: pass
+if a is\ #~ report
+  not b: pass
+if a is \
+        b: pass
+from m \ #~ report
+    import n
+from m \
+    import o
+assert x, \ #~ report
+    y
+load(1, \
+    2, \
+    3)
+
+=== rule-with-line-continued-with-backslash
+--- rule
+pattern: |
+  $X = \
+    load($Y)
+--- a.py
+a = load(1) #~ report
+b = \ #~ report
+    load(1)
+c = store(1)
 
 === rule-either
 --- rule
@@ -875,3 +922,38 @@ def f(a, b):
     x = read()
     db.run(a[x]) #~ report, gap #27
     db.run(b[1])
+
+=== name-after-a-raise-that-a-with-statement-catches
+--- rule
+pattern: legacy.show(...)
+--- a.py
+from contextlib import suppress
+def main():
+    from real import show
+    show(0)
+    from legacy import show
+    with suppress(ValueError):
+        raise ValueError()
+    show(1) #~ report
+def returns(lock, flag):
+    from real import show
+    if flag:
+        from legacy import show
+        with lock:
+            return
+    show(2)
+def defines(lock):
+    from legacy import show
+    with lock:
+        def stop():
+            raise ValueError()
+        def load():
+            import legacy
+        show = print
+    show(3)
+    from legacy import show
+    with lock:
+        class Stop:
+            raise ValueError()
+        show = print
+    show(4) #~ report

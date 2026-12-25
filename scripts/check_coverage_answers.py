@@ -4,7 +4,8 @@
 Runs them with a src() that returns a marked value and a sink() that looks for it, and compares the
 lines where the marked value arrived with the stored answers. Every sink has to be reached, so that an
 answer of "not reported" is also seen to be right. Programs with a rule of their own are not run. The
-Python ones have to parse, and the Go ones to compile apart from names that they do not declare.
+Python ones have to parse, and the Go ones to compile apart from names that they do not declare. A
+Python program with `except ImportError` also runs once without each of its modules.
 
 Needs a gcc and g++ that know C++20 (tried with version 15), and --go PATH for the Go programs (tried
 with 1.27). Not part of the test suite. Known gaps make no difference here. Nothing is downloaded.
@@ -164,7 +165,14 @@ def check(language, files, expected, folder):
     problems = []
     if run.returncode < 0 or "Traceback" in run.stderr:
         problems.append(f"does not run: {run.stderr[-600:]}")
-    return problems + compare(files, expected, run.stderr)
+    output = run.stderr
+    if "except ImportError" in "\n".join(files.values()):
+        for file in files:
+            if file != MAIN_FILE[language]:
+                (source / file).unlink()
+                output += execute(command, cwd=source, stdin=subprocess.DEVNULL).stderr
+                write({file: files[file]}, source)
+    return problems + compare(files, expected, output)
 
 
 def check_go(go, selected, pool, jobs, root):

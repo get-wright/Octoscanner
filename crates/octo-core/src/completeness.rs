@@ -163,7 +163,7 @@ impl IncompleteCode {
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
             Self::MissingHeader => "included header file could not be resolved",
             Self::AmbiguousPreprocessorBranch => {
-                "preprocessor conditional depends on unknown macro; analyzing branches conservatively"
+                "preprocessor result depends on an unknown macro or differs between builds; analyzing the variants conservatively"
             }
             Self::AmbiguousExternalDefinition => {
                 "duplicate external symbol definitions across translation units"

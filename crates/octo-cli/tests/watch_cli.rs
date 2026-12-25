@@ -1272,6 +1272,29 @@ fn watch_reports_malformed_go_metadata_like_scan() {
     watch.expect("fixed go.mod", &cold);
 }
 
+/// The solver goes one call deeper for each function of a chain, on whatever thread it runs.
+#[test]
+fn a_long_chain_of_calls_fits_on_the_stack_of_a_worker() {
+    const CALLS: usize = 6_000;
+    let dir = TempDir::new("long_chain");
+    let rules = dir.write(
+        "rules.yaml",
+        "rules:\n  - {id: r, languages: [go], mode: taint, message: m, severity: ERROR, \
+         pattern-sources: [{pattern: src()}], pattern-sinks: [{pattern: sink(...)}]}\n",
+    );
+    let mut code = String::from("package p\nfunc start() {\n\tf0(src())\n}\n");
+    for i in 0..CALLS {
+        code += &format!("func f{i}(p string) {{\n\tf{}(p)\n}}\n", i + 1);
+    }
+    code += &format!("func f{CALLS}(p string) {{\n\tsink(p)\n}}\n");
+    dir.write("src/a.go", &code);
+    let src = dir.path().join("src");
+    let (_, cold) = cold_scan_json(&rules, &src, &["--jobs", "2"]);
+    assert_eq!(finding_count(&cold), 1);
+    let (_watch, initial) = Watch::spawn(&rules, &src, &["--jobs", "2"], &[]);
+    assert_eq!(initial["findings"], cold["findings"]);
+}
+
 /// A header beside the including file takes precedence over the `-I` one already resolved,
 /// whatever its extension or ignore status.
 fn assert_a_shadowing_header_matches_cold(label: &str, gitignore: &str, include: &str) {

@@ -7,7 +7,8 @@ use octo_core::{
     BasicBlock, BasicBlockId, ByteSpan, CallGraph, CallInstr, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, EdgeKind, FileId, FuncId, FuncMeta, FunctionCfg, IlInstr,
     IlInstrKind, IlNodeId, IncompleteCode, Lval, LvalOffset, OriginSpan, ProgramModel,
-    RawSpecMatch, RuleId, Rval, RvalKind, SymbolId, TaintClauseKind, TempId, Terminator, VarBase,
+    RawSpecMatch, RuleId, Rval, RvalKind, SelfArg, SymbolId, TaintClauseKind, TempId, Terminator,
+    VarBase,
 };
 use octo_taint::{
     AccessPath, IncrementalRuleCache, IncrementalSolveInput, InterprocOutput, LibraryModelCatalog,
@@ -81,6 +82,8 @@ fn mk_cfg(
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
         chain_bases: Default::default(),
+        changed_since_base: Default::default(),
+        second_names: Default::default(),
         whole_args: Default::default(),
         written_through: Default::default(),
         unfollowed: Default::default(),
@@ -241,7 +244,7 @@ fn context_sensitivity_does_not_poison_clean_call() {
         CallSiteMeta {
             caller: FuncId(1),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     cg.insert_site(
@@ -249,7 +252,7 @@ fn context_sensitivity_does_not_poison_clean_call() {
         CallSiteMeta {
             caller: FuncId(1),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     let model = ProgramModel {
@@ -465,7 +468,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
         CallSiteMeta {
             caller: FuncId(2),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     cg.insert_site(
@@ -473,7 +476,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
         CallSiteMeta {
             caller: FuncId(2),
             resolution: CallResolution::Resolved(vec![FuncId(1)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     let model = ProgramModel {
@@ -656,7 +659,7 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
         CallSiteMeta {
             caller: FuncId(2),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     cg.insert_site(
@@ -664,7 +667,7 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
         CallSiteMeta {
             caller: FuncId(2),
             resolution: CallResolution::PolymorphicMayTaint(vec![FuncId(0), FuncId(1)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     let model = ProgramModel {
@@ -791,7 +794,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
         CallSiteMeta {
             caller: FuncId(0),
             resolution: CallResolution::Resolved(vec![FuncId(1)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     cg.insert_site(
@@ -799,7 +802,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
         CallSiteMeta {
             caller: FuncId(1),
             resolution: CallResolution::Resolved(vec![FuncId(2)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     cg.insert_site(
@@ -807,7 +810,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
         CallSiteMeta {
             caller: FuncId(2),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     let model = ProgramModel {
@@ -1024,7 +1027,7 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
             CallSiteMeta {
                 caller: FuncId(1),
                 resolution: CallResolution::Resolved(vec![FuncId(0)]),
-                receiver_binds_self: false,
+                self_args: SelfArg::None.into(),
             },
         );
         let model = ProgramModel {
@@ -1230,7 +1233,7 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
         CallSiteMeta {
             caller: FuncId(3),
             resolution: CallResolution::PolymorphicMayTaint(vec![FuncId(0), FuncId(1), FuncId(2)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     let model = ProgramModel {
@@ -1408,7 +1411,7 @@ fn pass_through_call_preserves_field_sensitivity() {
         CallSiteMeta {
             caller: FuncId(1),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     let model = ProgramModel {
@@ -1497,6 +1500,8 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
         chain_bases: Default::default(),
+        changed_since_base: Default::default(),
+        second_names: Default::default(),
         whole_args: Default::default(),
         written_through: Default::default(),
         unfollowed: Default::default(),
@@ -1510,7 +1515,7 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         CallSiteMeta {
             caller: FuncId(0),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         },
     );
     let model = ProgramModel {
@@ -1620,7 +1625,7 @@ fn paths_from_a_parameter_to_a_sink_are_limited_and_reported() {
                 CallSiteMeta {
                     caller: FuncId(caller),
                     resolution: CallResolution::Resolved(vec![FuncId(callee)]),
-                    receiver_binds_self: false,
+                    self_args: SelfArg::None.into(),
                 },
             );
         }
@@ -1731,7 +1736,7 @@ fn solve_chain(calls: u32, sinks: u32, path: &[&str]) -> InterprocOutput {
             CallSiteMeta {
                 caller: FuncId(f),
                 resolution: CallResolution::Resolved(vec![FuncId(f - 1)]),
-                receiver_binds_self: false,
+                self_args: SelfArg::None.into(),
             },
         );
     }

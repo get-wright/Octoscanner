@@ -239,6 +239,12 @@ fn a_name_bound_to_something_else_is_not_the_import() {
         ("from a import f\nf(1)\nclass f: pass\nf(2)\n", &[2]),
         // An import inside a function is the function's. The references report line 4 as well.
         ("def g():\n    from a import f\n    f(1)\nf(2)\n", &[3]),
+        // A class body may keep the name of the module, and a loop may go on to its `else`.
+        ("from a import f\nclass A:\n    f = f\n    f(1)\n", &[4]),
+        (
+            "for x in y:\n    from a import f\n    if x:\n        continue\n    f = None\nelse:\n    f(1)\n",
+            &[7],
+        ),
         // A class body is not a scope for its methods.
         (
             "from a import f\nclass A:\n    f(1)\n    def f(self):\n        f(2)\n    f(3)\n",
@@ -289,6 +295,12 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             &[],
         ),
         ("def g(f=f):\n    f(1)\nfrom a import f\n", &[]),
+        // Something may stand between the parameter and its default.
+        (
+            "from a import f\ndef g(f  # note\n      = f):\n    f(1)\n",
+            &[4],
+        ),
+        ("from a import f\ndef g(f \\\n      = f):\n    f(1)\n", &[4]),
         // A type says nothing about the value.
         ("from a import f\ndef g(f: f):\n    f(1)\n", &[]),
         ("from a import f\ndef g(*, f: f):\n    f(1)\n", &[]),
@@ -1014,6 +1026,113 @@ fn watch_follows_names_through_edits() {
             &["user.py:2"],
         );
     }
+}
+
+#[test]
+fn imports_that_lead_to_each_other_end() {
+    let taint_rule = || taint("src()", "sink(...)", None);
+    // Each of these programs has more ways than can be gone.
+    let mut stars = vec![("a.py".to_string(), String::new())];
+    for i in 0..50 {
+        let others = (0..50).filter(|&other| other != i);
+        let imports = others.map(|other| format!("from m{other} import *\n"));
+        stars.push((format!("m{i}.py"), imports.collect()));
+    }
+    stars[0].1 = "from m0 import *\nmissing(src())\n".into();
+    let mut attributes = vec![("a.py".to_string(), "from m import f\nf(src())\n".into())];
+    let mut imports = String::from("if 0:\n    pass\n");
+    for i in 0..8 {
+        imports.push_str(&format!("elif c({i}):\n    from b{i} import f\n"));
+        attributes.push((format!("b{i}.py"), format!("import m\nf = m.f.p{i}\n")));
+    }
+    attributes.push(("m.py".into(), imports));
+    let mut layers = vec![("a.py".to_string(), "from l0 import f\nf(src())\n".into())];
+    for i in 0..30 {
+        let next = i + 1;
+        let text = format!(
+            "if c:\n    from l{next} import f, g\nelse:\n    from l{next} import g as f, f as g\n"
+        );
+        layers.push((format!("l{i}.py"), text));
+    }
+    let last = "def f(x):\n    sink(x)\ndef g(x):\n    sink(x)\n";
+    layers.push(("l30.py".into(), last.into()));
+    for (files, expected) in [
+        (stars, &[][..]),
+        (attributes, &[]),
+        (layers, &["l30.py:2", "l30.py:4"]),
+    ] {
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+        assert_places("python", taint_rule(), &files, expected);
+    }
+}
+
+#[test]
+fn watch_follows_calls_through_import_edits() {
+    let reports = "def show(x):\n    sink(x)\n";
+    let either = |first: &str, second: &str| {
+        format!(
+            "try:\n    from {first} import show\nexcept ImportError:\n    from {second} import show\n"
+        )
+    };
+    let direct = format!("{}show(src())\n", either("m", "n"));
+    let mut files = Watched::new(
+        rule("python", taint("src()", "sink(...)", None)),
+        &[
+            ("m.py", reports),
+            ("n.py", reports),
+            ("o.py", "\n\n\ndef show(x):\n    sink(x)\n"),
+            ("a.py", &direct),
+        ],
+    );
+    files.check(&["m.py:2", "n.py:2"]);
+    // One of the modules changes, inside the function and in what it has.
+    files.write("n.py", "def show(x):\n    pass\n", &["m.py:2"]);
+    files.write("m.py", "show = None\n", &[]);
+    files.write("n.py", reports, &["n.py:2"]);
+    files.edit(|files| files.delete("n.py"), &[]);
+    files.write("m.py", reports, &["m.py:2"]);
+    files.write("n.py", reports, &["m.py:2", "n.py:2"]);
+    // The import changes, for the call alone and for a base class.
+    files.write(
+        "a.py",
+        &format!("{}show(src())\n", either("m", "o")),
+        &["m.py:2", "o.py:5"],
+    );
+    files.write("a.py", "from n import show\nshow(src())\n", &["n.py:2"]);
+    files.write(
+        "a.py",
+        "from n import show\nshow(src())\nfrom m import show\n",
+        &["n.py:2"],
+    );
+    let base = "    class Base:\n        def show(self, x):\n            sink(x)\n";
+    for module in ["m.py", "n.py"] {
+        files.adapter.write(module, format!("if True:\n{base}"));
+    }
+    let child = "class A(Base):\n    pass\nA().show(src())\n";
+    let import = either("m", "n").replace("show", "Base");
+    files.write("a.py", &format!("{import}{child}"), &["m.py:4", "n.py:4"]);
+    files.write("a.py", &format!("from n import Base\n{child}"), &["n.py:4"]);
+    // A package passes the name on, and changes from where.
+    files.adapter.write("m.py", reports);
+    files.adapter.write("n.py", reports);
+    files
+        .adapter
+        .write("a.py", "from pkg import show\nshow(src())\n");
+    files.write("pkg/__init__.py", &either("m", "n"), &["m.py:2", "n.py:2"]);
+    files.write("pkg/__init__.py", &either("n", "o"), &["n.py:2", "o.py:5"]);
+    files.write("pkg/__init__.py", "from m import show\n", &["m.py:2"]);
+    files.write("pkg/__init__.py", "from o import *\n", &["o.py:5"]);
+    // The package binds the name itself.
+    files.write("pkg/__init__.py", "from o import *\nshow = None\n", &[]);
+    files.write("pkg/__init__.py", "from o import *\n", &["o.py:5"]);
+    files.write(
+        "pkg/__init__.py",
+        "from o import *\n__all__ = []\n",
+        &["o.py:5"],
+    );
+    files.write("o.py", &format!("{reports}__all__ = []\n"), &[]);
+    files.write("pkg/__init__.py", "", &[]);
+    files.write("pkg/show.py", reports, &[]);
 }
 
 #[test]
@@ -2315,6 +2434,46 @@ fn a_name_with_too_many_meanings_is_reported() {
     assert!(codes(&files).contains(&limit("main.py")));
 }
 
+/// Whatever makes a call have several targets.
+#[test]
+fn a_call_has_no_more_targets_than_the_option_allows() {
+    let class = "class Base:\n    def show(self, x):\n        sink(x)\n";
+    let function = "def show(x):\n    sink(x)\n";
+    let either = |name: &str| {
+        format!("try:\n    from m import {name}\nexcept ImportError:\n    from n import {name}\n")
+    };
+    let imported = either("show") + "show(src())\n";
+    let inherited = either("Base") + "class A(Base):\n    pass\nA().show(src())\n";
+    for (module, source) in [(function, imported), (class, inherited)] {
+        let files = [("m.py", module), ("n.py", module), ("a.py", &*source)];
+        for (limit, expected) in [("1", 1), ("2", 2)] {
+            let options = ["--max-polymorphic-targets", limit];
+            let rule = rule("python", taint("src()", "sink(...)", None));
+            let report = scan(&files, &rule, &options);
+            assert_eq!(places(&report).len(), expected, "{source}");
+            let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+            let is_limit = |note: &Value| note["code"] == "POLYMORPHIC_TARGET_BUDGET_EXCEEDED";
+            assert_eq!(diagnostics.iter().any(is_limit), limit == "1", "{source}");
+        }
+    }
+}
+
+/// A name with more imports than are followed is not the last one that was.
+#[test]
+fn one_import_too_many_is_not_the_import_before_it() {
+    let imports: String = (0..62).map(|at| format!("from m{at} import f\n")).collect();
+    let source = format!("{imports}f(1)\n");
+    let report = scan(
+        &[("a.py", &source)],
+        &rule("python", pattern("m60.f(...)")),
+        &[],
+    );
+    assert!(places(&report).is_empty());
+    let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+    let is_limit = |note: &Value| note["code"] == "IMPORTED_NAME_BUDGET_EXCEEDED";
+    assert!(diagnostics.iter().any(is_limit));
+}
+
 /// In C++ one file can make every name mean very much.
 #[test]
 fn a_cpp_file_with_too_many_names_is_reported() {
@@ -2497,6 +2656,32 @@ fn a_python_call_and_a_rule_agree_on_what_a_name_means() {
             ),
             ("import m as n\nreg(lambda: sink(n.g()))\n", &[2]),
             ("from m import *\nreg(lambda: sink(g()))\n", &[2]),
+            // The operand may not run.
+            (
+                "from m import g\ndef f(c):\n    from m import g as h\n    c or (h := k)\n    sink(h())\n",
+                &[5],
+            ),
+            (
+                "def f(c):\n    from m import g\n    1 if c else (g := k)\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f(c):\n    from m import g\n    (g := k) if c else (g := k)\n    sink(g())\n",
+                &[],
+            ),
+            // What is made from the import may still be it.
+            (
+                "def f():\n    from m import g\n    g = wrap(g)\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f(c):\n    from m import g\n    g = c or g\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f():\n    from m import g\n    g = k(g=1)\n    sink(g())\n",
+                &[],
+            ),
             // What an outer function imports, its inner functions see.
             (
                 "def f():\n    from m import g\n    reg(lambda: sink(g()))\n",

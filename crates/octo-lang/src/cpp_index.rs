@@ -5,7 +5,7 @@
 //! - Bounded project Class Hierarchy Analysis (CHA) for virtual method calls
 //!   (honoring `max_polymorphic_targets`)
 //! - Generic template summaries (ignoring template type args during call matching)
-//! - Constructor & destructor resolution with `receiver_binds_self: true`
+//! - Constructor & destructor resolution with a bound `self`
 //! - Internal linkage isolation (`static` and anonymous `namespace { ... }`). The text of a header
 //!   is part of the including file: when an `#include` was not found, a call that nothing else
 //!   resolves reaches the internal functions of the scanned files the include may mean.
@@ -23,7 +23,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NameUse, NormalizedAst, OriginSpan,
-    ProgramModel, without_std_prefix,
+    ProgramModel, SelfArg, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -946,7 +946,7 @@ pub fn build_cpp_program_model_from_summaries(
                             resolution: CallResolution::Unresolved(
                                 IncompleteCode::DynamicDispatchOrReflection,
                             ),
-                            receiver_binds_self: false,
+                            self_args: SelfArg::None.into(),
                         },
                     );
                     continue;
@@ -1100,7 +1100,7 @@ pub fn build_cpp_program_model_from_summaries(
                                 CallSiteMeta {
                                     caller: caller_fid,
                                     resolution,
-                                    receiver_binds_self: true,
+                                    self_args: SelfArg::Bound.into(),
                                 },
                             );
                         }
@@ -1140,7 +1140,7 @@ pub fn build_cpp_program_model_from_summaries(
                                 CallSiteMeta {
                                     caller: caller_fid,
                                     resolution,
-                                    receiver_binds_self: true,
+                                    self_args: SelfArg::Bound.into(),
                                 },
                             );
                         }
@@ -1171,7 +1171,7 @@ pub fn build_cpp_program_model_from_summaries(
                                 resolution: CallResolution::Unresolved(
                                     IncompleteCode::DynamicDispatchOrReflection,
                                 ),
-                                receiver_binds_self: true,
+                                self_args: SelfArg::Bound.into(),
                             },
                         );
                         continue;
@@ -1292,7 +1292,7 @@ pub fn build_cpp_program_model_from_summaries(
                             CallSiteMeta {
                                 caller: caller_fid,
                                 resolution,
-                                receiver_binds_self: true,
+                                self_args: SelfArg::Bound.into(),
                             },
                         );
                     }
@@ -1306,7 +1306,7 @@ pub fn build_cpp_program_model_from_summaries(
                         CallSiteMeta {
                             caller: caller_fid,
                             resolution: CallResolution::Resolved(Vec::new()),
-                            receiver_binds_self: false,
+                            self_args: SelfArg::None.into(),
                         },
                     );
                     continue;
@@ -1370,7 +1370,7 @@ pub fn build_cpp_program_model_from_summaries(
                             CallSiteMeta {
                                 caller: caller_fid,
                                 resolution,
-                                receiver_binds_self: false,
+                                self_args: SelfArg::None.into(),
                             },
                         );
                     }
@@ -1395,7 +1395,7 @@ pub fn build_cpp_program_model_from_summaries(
                     CallSiteMeta {
                         caller,
                         resolution: unknown_callee_resolution(is_known_library_call(call)),
-                        receiver_binds_self: false,
+                        self_args: SelfArg::None.into(),
                     },
                 );
             }
