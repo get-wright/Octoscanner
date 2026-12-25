@@ -310,7 +310,11 @@ enum Certainty {
 /// The functions a call may mean.
 struct Found {
     targets: Vec<FuncId>,
-    /// There are functions that the call may mean, even if none of them fits.
+    /// There are functions that the call may mean, even if none of them fits. Constructor and
+    /// plain calls ask this: such a call is a guess without targets, and is not taken for a library
+    /// function of its name. Destructor and method calls ask for `targets` instead, and leave a
+    /// call without any to the rule for unknown callees. No reason for that difference is known;
+    /// it is kept as it was.
     in_reach: bool,
     tied: bool,
     certainty: Certainty,
@@ -385,8 +389,8 @@ impl Resolver<'_> {
         f: &CppFuncSummary,
         call: &CppCallHint,
     ) -> CallResolution {
-        let site = (f.callable, call.instr);
-        if !summary.matched_indirect_sites.contains(&site) {
+        let key = (f.callable, call.instr);
+        if !summary.matched_indirect_sites.contains(&key) {
             self.note(call, IncompleteCode::DynamicDispatchOrReflection);
         }
         CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection)
@@ -626,8 +630,8 @@ impl Resolver<'_> {
             .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certainty))
     }
 
-    /// The resolution of `call` to `targets`, cut to as many as a call may have, and the notes on
-    /// what that leaves open.
+    /// The resolution of `call`, which may mean functions of the project: to `targets`, cut to as
+    /// many as a call may have, with the notes on what that leaves open.
     fn resolve_to(
         &mut self,
         call: &CppCallHint,
@@ -643,7 +647,25 @@ impl Resolver<'_> {
         if tied {
             self.note(call, IncompleteCode::AmbiguousExternalDefinition);
         }
-        resolution_of(targets, is_virtual, certainty)
+        match certainty {
+            // Functions of the project may be meant, but none that is known fits.
+            _ if targets.is_empty() => CallResolution::Guessed {
+                targets,
+                certain: false,
+            },
+            Certainty::MayBeOther => CallResolution::Guessed {
+                targets,
+                certain: false,
+            },
+            Certainty::SurelyOneOf => CallResolution::Guessed {
+                targets,
+                certain: true,
+            },
+            Certainty::Known if is_virtual || targets.len() > 1 => {
+                CallResolution::PolymorphicMayTaint(targets)
+            }
+            Certainty::Known => CallResolution::Resolved(targets),
+        }
     }
 
     fn note(&mut self, call: &CppCallHint, code: IncompleteCode) {
@@ -844,7 +866,7 @@ impl Resolver<'_> {
         (self.without_copies(&winners, tu_file), fit)
     }
 
-    /// The functions that `name` may mean in `f`: `ns::g`, `::g`, `Widget::helper` or `g`.
+    /// The functions that `callee` may mean in `f`: `ns::g`, `::g`, `Widget::helper` or `g`.
     fn functions_named(&self, callee: &str, f: &CppFuncSummary) -> Vec<usize> {
         let mut candidate_idxs: Vec<usize> = Vec::new();
         if let Some((scope, short)) = callee.rsplit_once("::") {
@@ -1017,28 +1039,6 @@ fn fit(param: &str, arg: &str, classes: &Classes<'_>, namespace: &str) -> Option
     let is_temporary = is_number_type(arg) || is_pointer(arg);
     let may_be_same = is_named && fit != Fit::Doubtful;
     (!is_changed || !is_temporary || may_be_same).then_some(fit)
-}
-
-/// The resolution of a call that may mean functions of the project, of which `targets` fit.
-fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certainty: Certainty) -> CallResolution {
-    match certainty {
-        _ if targets.is_empty() => CallResolution::Guessed {
-            targets,
-            certain: false,
-        },
-        Certainty::MayBeOther => CallResolution::Guessed {
-            targets,
-            certain: false,
-        },
-        Certainty::SurelyOneOf => CallResolution::Guessed {
-            targets,
-            certain: true,
-        },
-        Certainty::Known if is_virtual || targets.len() > 1 => {
-            CallResolution::PolymorphicMayTaint(targets)
-        }
-        Certainty::Known => CallResolution::Resolved(targets),
-    }
 }
 
 /// Whether a call by this name is a conversion to a built-in or standard type, or an operator
