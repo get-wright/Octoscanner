@@ -276,7 +276,7 @@ fn collect_rval_sites(
             collect_rval_sites(ast, owner, l, out);
             collect_rval_sites(ast, owner, r, out);
         }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             for item in items {
                 collect_rval_sites(ast, owner, item, out);
             }
@@ -1012,12 +1012,16 @@ fn bind_chain_bases(
                 rs.span
             },
         };
+        let mut is_changed = false;
         // Walk from the whole read towards its base and stop at the first sanitized part.
         while let Some(&(base, base_range)) = cfg.chain_bases.get(&node) {
+            is_changed |= cfg.changed_since_base.contains(&node);
             node = base;
             let base_span = ast_span_of(ast, Some(base), base_range);
             let matching = specs.iter().filter(|&&(spec, target_ast, target_span)| {
-                if spec.exact {
+                if is_changed && spec.role == TaintClauseKind::Sanitizer {
+                    false
+                } else if spec.exact {
                     target_ast == base || target_span == base_span
                 } else {
                     span_contains(target_span, base_span)

@@ -4,7 +4,7 @@
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
     CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
-    IlNodeId, Lval, ParamRef, Rval, RvalKind, SelfArg, SymbolId, VarBase,
+    IlNodeId, Lval, ParamRef, Rval, RvalKind, SecondNames, SelfArg, SymbolId, VarBase,
 };
 use std::collections::BTreeMap;
 
@@ -50,6 +50,8 @@ pub(crate) struct Binding<'a> {
     pub(crate) captures: &'a [CapturedVar],
     /// See [`Nesting::copied`](octo_core::Nesting::copied).
     copied: &'a BTreeMap<SymbolId, Lval>,
+    /// See [`FunctionCfg::second_names`].
+    second_names: Option<&'a SecondNames>,
     /// The keyword arguments that match no parameter. Positional arguments beyond the last
     /// parameter are in `params`.
     pub(crate) unmatched: Vec<Input>,
@@ -66,7 +68,7 @@ impl<'a> Binding<'a> {
         self_arg: SelfArg,
         param_names: &[String],
         captures: &'a [CapturedVar],
-        copied: &'a BTreeMap<SymbolId, Lval>,
+        (cfg, instr): (&'a FunctionCfg, IlNodeId),
     ) -> Self {
         let mut params = Vec::with_capacity(call.args.len() + 1);
         let mut constructs = false;
@@ -94,7 +96,8 @@ impl<'a> Binding<'a> {
         Self {
             params,
             captures,
-            copied,
+            copied: &cfg.nesting.copied,
+            second_names: cfg.second_names.get(&instr),
             unmatched,
             constructs,
             returns: !matches!(site.resolution, CallResolution::FireAndForget(_)),
@@ -108,7 +111,7 @@ impl<'a> Binding<'a> {
         call: &CallInstr,
         param: ParamRef,
         place: fn(&Rval) -> Option<Lval>,
-    ) -> impl Iterator<Item = Lval> + use<> {
+    ) -> impl Iterator<Item = Lval> + use<'a> {
         let (written, original) = match param {
             ParamRef::Declared(idx) => {
                 let mut inputs = self.params.get(idx as usize).into_iter().flatten().rev();
@@ -122,9 +125,25 @@ impl<'a> Binding<'a> {
                 None => (None, None),
             },
         };
+        let second_names = self.second_names;
         let places = written.into_iter().chain(original);
+        let places = places.flat_map(move |place| with_second_names(place, second_names));
         places.filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
     }
+}
+
+/// `place`, and the other names it has.
+fn with_second_names(place: Lval, names: Option<&SecondNames>) -> impl Iterator<Item = Lval> {
+    let others = names.and_then(|names| names.get(&place.base));
+    let others: Vec<Lval> = others
+        .into_iter()
+        .flatten()
+        .map(|&base| Lval {
+            base,
+            ..place.clone()
+        })
+        .collect();
+    std::iter::once(place).chain(others)
 }
 
 /// The calls of one function that may go to a library function. A project may have functions with
@@ -156,6 +175,41 @@ impl LibraryCalls<'_> {
         Some(model)
     }
 
+    /// The places that `call`, the instruction `instr`, may fill because it passes their address to
+    /// code that is not followed, each with the number of the argument. A part of a parameter is
+    /// left out: it mostly belongs to the caller, and the summary of each function on the way would
+    /// grow.
+    pub(crate) fn exposed_places(&self, instr: IlNodeId, call: &CallInstr) -> Vec<(usize, Lval)> {
+        let cfg = self.cfg;
+        let site = self
+            .call_graph
+            .site(&CallSiteKey::new(cfg.file, cfg.callable, instr));
+        let is_followed = site.is_some_and(|site| {
+            let unresolved = matches!(site.resolution, CallResolution::Unresolved(_));
+            !unresolved && !site.resolution.may_be_external()
+        });
+        if is_followed || is_modeled(self.model(instr, call), call) {
+            return Vec::new();
+        }
+        let is_address = |arg: &Rval| {
+            let node = arg.origin_ast;
+            node.is_some_and(|node| cfg.address_args.contains(&node))
+        };
+        let is_own = |place: &Lval| match place.base {
+            VarBase::Temp(_) => false,
+            VarBase::Local(var) => place.offsets.is_empty() || !cfg.params.contains(&var),
+            _ => true,
+        };
+        let args = call.args.iter().enumerate();
+        let args = args.filter(|(_, arg)| is_address(arg));
+        let places = args.filter_map(|(number, arg)| Some((number, passed_lval(arg)?)));
+        let names = cfg.second_names.get(&instr);
+        let places = places.flat_map(|(number, place)| {
+            with_second_names(place, names).map(move |place| (number, place))
+        });
+        places.filter(|(_, place)| is_own(place)).collect()
+    }
+
     fn written_buffer(&self, model: LibraryCallModel, arg: &Rval) -> Option<WrittenBuffer> {
         let lval =
             extract_buffer_lval(arg).filter(|lval| !matches!(lval.base, VarBase::Temp(_)))?;
@@ -164,14 +218,21 @@ impl LibraryCalls<'_> {
         Some(WrittenBuffer { lval, replaced })
     }
 
-    /// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`).
+    /// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`), under
+    /// each name that it has.
     pub(crate) fn filled_first_argument(
         &self,
+        instr: IlNodeId,
         model: LibraryCallModel,
         call: &CallInstr,
-    ) -> Option<WrittenBuffer> {
-        (model.mutates_arg0_from_rest && call.args.len() >= 2)
-            .then(|| self.written_buffer(model, &call.args[0]))?
+    ) -> Vec<WrittenBuffer> {
+        let is_filled = model.mutates_arg0_from_rest && call.args.len() >= 2;
+        let buffer = is_filled.then(|| self.written_buffer(model, &call.args[0]));
+        let Some(WrittenBuffer { lval, replaced }) = buffer.flatten() else {
+            return Vec::new();
+        };
+        let names = with_second_names(lval, self.cfg.second_names.get(&instr));
+        names.map(|lval| WrittenBuffer { lval, replaced }).collect()
     }
 
     /// The buffers that `call`, a taint source, fills (`fgets(buf, n, f)`). A rule that names a
@@ -190,6 +251,12 @@ impl LibraryCalls<'_> {
             filled.filter_map(move |arg| self.written_buffer(model, arg))
         })
     }
+}
+
+/// Whether `model` says what `call` does. A method that is called without a receiver is another
+/// function.
+pub(crate) fn is_modeled(model: Option<LibraryCallModel>, call: &CallInstr) -> bool {
+    model.is_some_and(|model| !model.mutates_receiver || filled_receiver(model, call).is_some())
 }
 
 /// The variable a passed value names, directly or behind `&`.

@@ -674,7 +674,7 @@ impl Function<'_> {
             RvalKind::Literal => 0,
             RvalKind::Unary(inner) => self.eval(inner, env),
             RvalKind::Binary(left, right) => self.eval(left, env) | self.eval(right, env),
-            RvalKind::Container(items) | RvalKind::Format(items) => {
+            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
                 items.iter().fold(0, |acc, item| acc | self.eval(item, env))
             }
         };
@@ -814,6 +814,15 @@ impl Function<'_> {
                     .map(|(_, value)| self.eval(value, env))
                     .collect();
                 let model = self.library.model(instr.id, call);
+                for (number, place) in self.library.exposed_places(instr.id, call) {
+                    let others = args.iter().enumerate();
+                    let others = others.filter(|(idx, _)| *idx != number);
+                    let given = others.fold(receiver.unwrap_or(0), |acc, (_, o)| acc | o);
+                    if given != 0 {
+                        let held = env.value(place.base);
+                        self.assign(instr, &place, held | given, env);
+                    }
+                }
                 let result = if sanitized {
                     0
                 } else if source != 0 {
@@ -854,7 +863,7 @@ impl Function<'_> {
                                 self_arg,
                                 &meta.param_names,
                                 captures,
-                                &self.cfg.nesting.copied,
+                                (self.cfg, instr.id),
                             );
                             let declared: Vec<Origins> = binding
                                 .params
@@ -977,9 +986,9 @@ impl Function<'_> {
                         if let Some(lval) = model.and_then(|m| filled_receiver(m, call)) {
                             self.store(instr, lval.base, args_in, env);
                         }
-                        if let Some(buffer) =
-                            model.and_then(|m| self.library.filled_first_argument(m, call))
-                        {
+                        let filled =
+                            model.map(|m| self.library.filled_first_argument(instr.id, m, call));
+                        for buffer in filled.into_iter().flatten() {
                             let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
                             self.fill(instr, &buffer, rest, env);
                         }
