@@ -37,6 +37,8 @@ pub(crate) enum CompiledFormulaPlan {
         slot_count: u16,
         patterns: Vec<PatternRef>,
         surrounds: bool,
+        /// Whether the order of its matches can count, see [`crate::matcher::is_joined_late`].
+        ordered: bool,
     },
     Either {
         slot_count: u16,
@@ -862,7 +864,12 @@ impl PlanBuilder {
         }
     }
 
-    fn compile_formula(&mut self, formula: &CompiledFormula) -> (CompiledFormulaPlan, Vec<String>) {
+    /// `ordered` says whether it is part of a term whose first match counts.
+    fn compile_formula(
+        &mut self,
+        formula: &CompiledFormula,
+        ordered: bool,
+    ) -> (CompiledFormulaPlan, Vec<String>) {
         match formula {
             CompiledFormula::Pattern {
                 patterns,
@@ -876,6 +883,7 @@ impl PlanBuilder {
                         slot_count: slot_names.len() as u16,
                         patterns: refs,
                         surrounds: *surrounds,
+                        ordered,
                     },
                     slot_names,
                 )
@@ -885,7 +893,7 @@ impl PlanBuilder {
                 let mut slot_lookup: FxHashMap<String, u16> = FxHashMap::default();
                 let mut compiled_alts = Vec::with_capacity(alternatives.len());
                 for alt in alternatives {
-                    let (alt_plan, alt_slots) = self.compile_formula(alt);
+                    let (alt_plan, alt_slots) = self.compile_formula(alt, ordered);
                     let remap = map_slots(&alt_slots, &mut slot_names, &mut slot_lookup);
                     compiled_alts.push((alt_plan, remap));
                 }
@@ -910,7 +918,8 @@ impl PlanBuilder {
 
                 let mut pos_plans = Vec::with_capacity(positives.len());
                 for pos in positives {
-                    let (p_plan, p_slots) = self.compile_formula(pos);
+                    let (p_plan, p_slots) =
+                        self.compile_formula(pos, ordered || pos.may_surround());
                     let remap = map_slots(&p_slots, &mut slot_names, &mut slot_lookup);
                     pos_plans.push((p_plan, remap));
                 }
@@ -1106,7 +1115,7 @@ impl CompiledPlan {
             names.add(meta.id, rule);
             match rule {
                 CompiledRule::Search { formula } => {
-                    let (fplan, _) = builder.compile_formula(formula);
+                    let (fplan, _) = builder.compile_formula(formula, false);
                     rule_plans.push(CompiledRulePlan::Search { formula: fplan });
                 }
                 CompiledRule::Taint {
@@ -1118,7 +1127,7 @@ impl CompiledPlan {
                         clauses
                             .iter()
                             .map(|c| {
-                                let (fplan, _) = b.compile_formula(&c.formula);
+                                let (fplan, _) = b.compile_formula(&c.formula, false);
                                 CompiledTaintClausePlan {
                                     kind: c.kind,
                                     exact: c.exact,
