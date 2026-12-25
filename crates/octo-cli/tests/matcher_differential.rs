@@ -2784,6 +2784,20 @@ fn a_c_expression_that_reads_as_a_declaration_is_an_expression_without_a_semicol
 }
 
 #[test]
+fn a_cpp_argument_that_reads_as_a_parameter_is_an_expression() {
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  T x(g(a * b));\n  T y(g(a &&b), c[0]);\n  T z(int);\n}\n",
+        &[
+            ("$A * $B", &[2]),
+            ("$A && $B", &[3]),
+            ("$A & $B", &[]),
+            ("g(...)", &[2, 3]),
+        ],
+    );
+}
+
+#[test]
 fn ellipses_stand_for_a_callee_or_receiver() {
     assert_each(
         LanguageId::Python,

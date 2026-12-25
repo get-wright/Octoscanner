@@ -3462,7 +3462,10 @@ fn an_object_with_an_unknown_argument_is_reported() {
         ("a(LIMIT, n)", true, false),
         ("a(n)", true, false),
         ("a(Row)", false, false),
-        ("a(int)", false, false),
+        ("a(g((n)))", true, true),
+        ("a(void)", false, false),
+        ("a(size_t)", false, false),
+        ("a(Row (*)(int))", false, false),
         ("a(Other &b)", false, false),
     ];
     for (declared, is_object, is_guess) in cases {

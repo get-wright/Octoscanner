@@ -595,16 +595,16 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
     fn is_call_as_parameter(&self, param: Node<'_>, depth: u32) -> bool {
         let declaration = || param.parent()?.parent()?.parent();
         matches!(value_as_parameter(param), Some((AstNodeKind::Call, _)))
-            && self.is_value(param, depth)
+            && self.may_be_value(param, depth)
             && declaration().is_some_and(|node| self.is_ambiguous_decl_or_ctor(node))
     }
 
-    fn is_value(&self, node: Node<'_>, depth: u32) -> bool {
+    fn may_be_value(&self, node: Node<'_>, depth: u32) -> bool {
         match value_as_parameter(node) {
             Some((AstNodeKind::Call, parts)) => {
                 let mut args = parts[1..].iter();
                 depth < self.limits.max_syntax_depth
-                    && args.all(|&arg| self.is_value(arg, depth + 1))
+                    && args.all(|&arg| self.may_be_value(arg, depth + 1))
             }
             Some(_) => true,
             // The `...` of a rule.
@@ -634,9 +634,10 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             return;
         }
         let id = self.push_node(kind, span, Some(parent), AstNodeDetail::None);
-        if kind == AstNodeKind::BinaryOp {
-            let end = node_span(parts[1]).start;
-            self.nodes[id.0 as usize].op_span = ByteSpan::new(end - 1, end);
+        if kind == AstNodeKind::BinaryOp
+            && let Some(op) = parts[1].prev_sibling()
+        {
+            self.nodes[id.0 as usize].op_span = node_span(op);
         }
         let mut kids = Vec::new();
         for part in parts {
@@ -1512,12 +1513,15 @@ fn collect_array_bounds(ast: &NormalizedAst, id: AstNodeId, out: &mut Vec<AstNod
 /// The expression `x`, `f(x)`, `x[i]` or `x * y` that `node` can also be if the grammar reads it as
 /// a parameter: its kind and what it is made of. Each argument of a call is a parameter again.
 fn value_as_parameter<'t>(node: Node<'t>) -> Option<(AstNodeKind, Vec<Node<'t>>)> {
+    if node.kind() != "parameter_declaration" {
+        return None;
+    }
     let name = node.child_by_field_name("type")?;
     let is_name = matches!(
         name.kind(),
         "type_identifier" | "qualified_identifier" | "template_type"
     );
-    if node.kind() != "parameter_declaration" || !is_name {
+    if !is_name {
         return None;
     }
     let Some(declarator) = node.child_by_field_name("declarator") else {

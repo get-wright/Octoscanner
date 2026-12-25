@@ -5,7 +5,7 @@
 //! - Namespaces (`namespace a::b { ... }`, anonymous `namespace { ... }`, `using namespace ...`, `using ns::f;`)
 //! - Classes & structs (inheritance bases, member fields, implicit `this` param 0 on methods/ctors/dtors,
 //!   out-of-line definitions `void Widget::run(...)`, member initializer lists `: cmd(s)`)
-//! - `AmbiguousDeclOrCtor` nodes (`Widget w(src);`) disambiguated against known project type names
+//! - `AmbiguousDeclOrCtor` nodes (`Widget w(src);`) disambiguated by what the arguments can be
 //! - RAII scope-exit destructors (`~T(&var)`) emitted in reverse LIFO order on block exit, `return`,
 //!   `break`, `continue`, and `throw`
 //! - `try` / `catch` control flow with catch parameter binding
@@ -20,7 +20,7 @@ use crate::c_lower::type_property_inputs;
 use crate::chain::{
     declared_name, names_in, not_followed, subtree, unfollowed_index, written_through,
 };
-use crate::cpp_index::is_builtin_type_word;
+use crate::cpp_index::{is_builtin_type_word, is_number_type_word};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
@@ -2510,7 +2510,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             .is_known_class_in_scope(name, self.ns_stack, &using)
     }
 
-    /// Whether `arg` is surely no type.
+    /// Whether `arg` is surely no type. `U(y)` counts as a value, even if `U` is a type.
     fn is_value(&self, arg: AstNodeId) -> bool {
         let name = self.ast.node_text(arg);
         let is_name = matches!(
@@ -2525,8 +2525,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
     fn is_type_name(&self, name: AstNodeId) -> bool {
         let text = self.ast.node_text(name);
-        !self.is_value(name)
-            && (text.split_whitespace().all(is_builtin_type_word) || self.is_project_class(text))
+        let is_builtin = text == "void" || text.split_whitespace().all(is_number_type_word);
+        !self.is_value(name) && (is_builtin || self.is_project_class(text))
     }
 
     /// Whether `param` in `T x(param)` makes this the declaration of a function `x`.
@@ -2545,12 +2545,13 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 }
                 (kind, _) => kind != AstNodeKind::Call,
             },
-            // `U y`, `U *y` and `U[]`, but not `y[0]`.
+            // `U y`, `U *y`, `U[]` and `U (*)(int)`, but not `y[0]` or `g((y))`.
             [name, declarator] => {
-                let is_element = ast.node(declarator).detail
-                    == AstNodeDetail::Container(ContainerKind::DeclArray)
-                    && !ast.child_ids(declarator).is_empty();
-                self.is_type_name(name) || !self.is_value(name) && !is_element
+                let text = ast.node_text(declarator);
+                let starts_with = |start: &&str| text.starts_with(start);
+                let is_expression = ["[", "("].iter().any(starts_with)
+                    && !["[]", "(*", "(&"].iter().any(starts_with);
+                self.is_type_name(name) || !self.is_value(name) && !is_expression
             }
             _ => true,
         };
@@ -2570,9 +2571,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 let params = ast.child_ids(params);
                 // `U(y)` next to a value is one as well.
                 let is_type = |&param: &AstNodeId| self.is_only_a_type(param);
-                let is_argument = |&param: &AstNodeId| match ast.child_ids(param) {
-                    &[arg] => !is_type(&param) && self.is_value(arg),
-                    _ => false,
+                let is_argument = |&param: &AstNodeId| {
+                    let arg = ast.child_ids(param).first();
+                    !is_type(&param) && arg.is_some_and(|&arg| self.is_value(arg))
                 };
                 has(item, ContainerKind::DeclFn)
                     && !params.is_empty()

@@ -1725,14 +1725,18 @@ const char *same(const char *a) { return a; }
 int size(int n) { return n; }
 int main() {
     int n = 2, sizes[] = {1};
+    const char *text = src(), *names[] = {"x"};
     Row a("x"), b(src());
     Row c(same(same(src())));
-    Row d(size(n * n), "x"), e(size(sizes[0]), src());
+    Row d(size(n * n), "x"), e(size(n * sizes[0]), text), g(size(sizes[0]), same(text));
+    Row h(names[0]);
     sink(a.v);
     sink(b.v); //~ report
     sink(c.v); //~ report
     sink(d.v);
     sink(e.v); //~ report
+    sink(g.v); //~ report
+    sink(h.v);
 }
 
 === objects-of-other-classes-constructed-from-a-call
@@ -1743,9 +1747,9 @@ int main() {
     const char *text = src();
     std::string_view a(src()), b("x"), c(same(text));
     std::stringbuf d(src()), e(std::string("x"));
-    sink(a); //~ report
-    sink(b);
-    sink(c); //~ report
+    sink(a.data()); //~ report
+    sink(b.data());
+    sink(c.data()); //~ report
     sink(d.str()); //~ report
     sink(e.str());
 }
