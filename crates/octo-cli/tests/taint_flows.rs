@@ -4874,6 +4874,30 @@ fn a_focus_on_something_that_is_not_analyzed_is_reported() {
     }
 }
 
+/// An element is not tainted by its index, so a source that is only an index is noted as not
+/// followed. A sink that is a value or has a focus sees it all the same, and reports it.
+#[test]
+fn a_source_that_is_only_an_index_is_noted() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [python]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - patterns: [{pattern-inside: \"def f($P):\\n  ...\\n\"}, {pattern: $P}]
+    pattern-sinks:
+      - pattern: run(...)
+      - patterns: [{pattern: 'put($A, $X)'}, {focus-metavariable: $X}]
+";
+    let code = "def f(key):\n    run(TABLE[key])\n    y = TABLE[key]\n    put(1, TABLE[key])\n";
+    let files = [("a.py", code)];
+    let out = scan(rules, &files, &[]);
+    assert_eq!(out.findings(), lines("a.py", &[4]));
+    assert_eq!(unanalyzed(&out, &files), lines("a.py", &[2, 3, 4]));
+}
+
 /// The sink is only what the focus names, not the rest of the function that the match reaches around.
 #[test]
 fn a_focus_in_an_inner_function_does_not_hide_what_is_lost_there() {
