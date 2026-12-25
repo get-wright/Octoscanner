@@ -1742,7 +1742,6 @@ impl<'c> Preprocessor<'c> {
 
         let header_id = FileId(self.next_header_file_id);
         self.next_header_file_id = self.next_header_file_id.saturating_add(1);
-        let content_arc: Arc<str> = Arc::from(content);
         self.included_headers.push(IncludedHeader {
             file_id: header_id,
             path: path.to_path_buf(),
@@ -1753,7 +1752,7 @@ impl<'c> Preprocessor<'c> {
         self.directive = 0;
         self.include_stack.push(canon);
         let header_dir = path.parent();
-        self.process_source(header_id, header_dir, &content_arc, include_depth + 1);
+        self.process_source(header_id, header_dir, &content, include_depth + 1);
         self.include_stack.pop();
         (self.visit, self.directive) = outer;
     }
