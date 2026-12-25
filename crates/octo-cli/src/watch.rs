@@ -241,21 +241,16 @@ impl FsWorkspaceSource {
         }
     }
 
-    /// Whether other roots are missing than at the last discovery.
-    fn missing_roots_changed(&self) -> bool {
+    fn find_missing_roots(&self) -> Vec<PathBuf> {
         let missing = self.roots.iter().filter(|root| path_is_missing(root));
-        self.missing_roots
-            .lock()
-            .is_ok_and(|old| !missing.eq(old.iter()))
+        missing.cloned().collect()
     }
 
     /// Lists all files. A root that is missing by now has none, and the user is told.
     fn discover_all(&self) -> Result<Vec<String>, String> {
-        let (missing, present): (Vec<PathBuf>, Vec<PathBuf>) = self
-            .roots
-            .iter()
-            .cloned()
-            .partition(|root| path_is_missing(root));
+        let missing = self.find_missing_roots();
+        let present = self.roots.iter().filter(|root| !missing.contains(root));
+        let present: Vec<PathBuf> = present.cloned().collect();
         if let Ok(mut old) = self.missing_roots.lock() {
             for root in missing.iter().filter(|root| !old.contains(root)) {
                 eprintln!("warning: target path `{}` is missing", root.display());
@@ -401,7 +396,9 @@ impl WorkspaceSource for FsWorkspaceSource {
     }
 
     fn is_target(&self, rel_path: &str) -> bool {
-        !self.is_ignored_by_ignore_files(&self.abs_for_rel(rel_path))
+        let abs = self.abs_for_rel(rel_path);
+        let has = |root| fs::canonicalize(root).is_ok_and(|root| abs.starts_with(root));
+        self.roots.iter().any(has) && !self.is_ignored_by_ignore_files(&abs)
     }
 }
 
@@ -1121,6 +1118,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
     let backend = raw_watcher.backend_name();
     let mut os_adapter =
         OsWatchAdapter::new(raw_watcher, watch_roots, poll_interval, Arc::clone(&cancel));
+    let mut opened_without = Vec::new();
     let classifier = WatchClassifier::new(&config, &probe_root);
 
     // Emit initial cycle (cycle 0).
@@ -1167,9 +1165,12 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             eprintln!("cancelled: watch interrupted by signal");
             return ExitCode::from(130);
         }
-        if fs_source.missing_roots_changed() {
-            // The watch on a missing path has ended, and no event may say that the path is back.
+        // The watch on a missing path has ended, and no event may say that the path is back.
+        let missing = fs_source.find_missing_roots();
+        let listed = fs_source.missing_roots.lock().is_ok_and(|m| *m == missing);
+        if !listed || missing != opened_without {
             os_adapter.reopen(force_polling);
+            opened_without = missing;
             initial_events.push(RawWatchEvent::Overflow);
         }
         if initial_events.is_empty() {

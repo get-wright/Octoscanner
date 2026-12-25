@@ -1117,6 +1117,8 @@ fn assert_a_missing_path_does_not_stop_the_others(
     if !remove(dir.path(), &watch) {
         return;
     }
+    // Not in a scanned path.
+    dir.write("parent/beside.py", "eval(x)\n");
     dir.write("two/b.py", "eval(x)\neval(y)\n");
     recv_json_matching(&watch.stdout, Duration::from_secs(8), "edit", |v| {
         let findings = v["findings"].as_array().unwrap();
@@ -1171,13 +1173,52 @@ fn watch_ignores_the_files_beside_a_missing_file() {
     let extra = [first.to_str().unwrap()];
     let (watch, _) = Watch::spawn(&rules, &second, &extra, &[]);
 
+    let wait_for_findings_in_b = |label: &str, count: usize| {
+        recv_json_matching(&watch.stdout, Duration::from_secs(8), label, |v| {
+            assert!(!v.to_string().contains("other.py"), "{v}");
+            let findings = v["findings"].as_array().unwrap();
+            findings.len() == count && findings.iter().all(|f| f["file"] == "b.py")
+        });
+    };
     fs::remove_file(&first).unwrap();
-    wait_for_stderr_contains(&watch.stderr, "a.py` is missing", Duration::from_secs(8));
-    watch.drain(Duration::from_millis(600));
+    wait_for_findings_in_b("a.py is missing", 1);
     dir.write("src/other.py", "eval(x)\n");
     fs::write(&second, "eval(x)\neval(y)\n").unwrap();
-    let report = recv_line_timeout(&watch.stdout, Duration::from_secs(8), "edit");
-    assert!(!report.contains("other.py"), "{report}");
+    wait_for_findings_in_b("edit", 2);
+}
+
+#[test]
+fn watch_sees_edits_in_two_paths_that_are_back_one_after_the_other() {
+    let dir = TempDir::new("two_paths_are_back");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    dir.write("first/one/a.py", "eval(x)\n");
+    dir.write("second/two/b.py", "eval(x)\n");
+    let path = |rel: &str| dir.path().join(rel);
+    let extra = [path("first/one")];
+    let extra = extra.each_ref().map(|p| p.to_str().unwrap());
+    let (watch, _) = Watch::spawn(&rules, &path("second/two"), &extra, &[]);
+
+    fs::create_dir(path("away")).unwrap();
+    for (parent, scanned) in [("first", "one"), ("second", "two")] {
+        // Only the scanned path is watched, so it has to go first.
+        fs::rename(path(parent).join(scanned), path("away").join(scanned)).unwrap();
+        fs::remove_dir(path(parent)).unwrap();
+    }
+    let wait = |label: &str, count: usize| {
+        recv_json_matching(&watch.stdout, Duration::from_secs(8), label, |v| {
+            finding_count(v) == count
+        });
+    };
+    wait("both are away", 0);
+    for (parent, scanned) in [("first", "one"), ("second", "two")] {
+        fs::create_dir(path(parent)).unwrap();
+        fs::rename(path("away").join(scanned), path(parent).join(scanned)).unwrap();
+        // The second one comes back between the check and the listing for the first one.
+        thread::sleep(Duration::from_millis(220));
+    }
+    wait("both are back", 2);
+    dir.write("second/two/b.py", "eval(x)\neval(y)\n");
+    wait("edit", 3);
 }
 
 fn remove_first_path(dir: &Path, watch: &Watch) -> bool {
