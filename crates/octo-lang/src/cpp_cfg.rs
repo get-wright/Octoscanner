@@ -3257,9 +3257,15 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     }
 
     /// The type of the argument `id`. The type of `0` is `0`, as it may also stand for a pointer.
+    /// Not known for the `x` of `T a(x[0]);`, which is a parameter in the tree.
     fn argument_type(&self, id: AstNodeId) -> Option<String> {
+        let around = self.ast.node(id).parent;
+        let is_cut = around.is_some_and(|it| {
+            self.ast.node(it).kind == AstNodeKind::Parameter && self.ast.child_ids(it).len() > 1
+        });
         match self.ast.node_text(id).trim() {
             "0" => Some("0".to_string()),
+            _ if is_cut => None,
             _ => self.infer_expr_type(id),
         }
     }

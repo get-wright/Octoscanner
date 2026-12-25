@@ -1,5 +1,20 @@
 Constructors, fields, inheritance, and which method a call leads to.
 
+=== object-constructed-from-an-element-in-parentheses
+struct Text { Text(const char *one) { sink(one); } }; //~ report
+struct Whole { Whole(const char **all) { } Whole(const char *one) { sink(one); } }; //~ report
+struct Clean { Clean(const char *one) { sink(one); } };
+void fill(const char **parts) {
+    Clean clean(parts[0]);
+    parts[0] = src();
+    Text text(parts[0]);
+    Whole whole(parts[0]);
+}
+int main() {
+    const char *parts[1] = {"x"};
+    fill(parts);
+}
+
 === setter-and-getter
 class A {
     std::string v;
