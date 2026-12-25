@@ -244,9 +244,8 @@ fn meant_names(ast: &NormalizedAst, id: AstNodeId) -> Meant {
 fn name_parts(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
     match qualified(ast, id) {
         Some((base, last)) => {
-            // `a::b::c` holds `b::c`, `a.b.c` holds `a.b`.
             let mut parts = name_parts(ast, base);
-            parts.extend(name_parts(ast, last));
+            parts.push(last);
             parts
         }
         None => vec![id],
