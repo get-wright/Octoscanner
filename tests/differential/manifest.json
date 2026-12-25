@@ -22,6 +22,7 @@
       "external_test_input_only": true,
       "files": {
         "tests/differential/rules/track1_community/LICENSE": "1a6466ae5f1c68631bbd13e3f1aa8f380d84219853c08f0456b853fccfacee1d",
+        "tests/differential/rules/track1_community/avoid-mark-safe.yaml": "a24af26efb6274b33a07f4dce36200a1c8373971f04588ceac2e6536551a774a",
         "tests/differential/rules/track1_community/dangerous-system-call-audit.yaml": "279e17c553ccfae54e058f02b5ed59e7c50665b49d4eb57f767b4aa1e6d818e6",
         "tests/differential/rules/track1_community/info-leak-on-non-formatted-string.yaml": "38036b643746fb1218c0f393f8189d45ab94fadd717260e49218285c7c783020",
         "tests/differential/rules/track1_community/insecure-use-gets-fn.yaml": "4d58e0318b5783d4e4d8935dbbc8457bf63b7e34a8df19086f8e8b33f6df1979",
@@ -40,7 +41,6 @@
       "external_test_input_only": true,
       "files": {
         "tests/differential/rules/track1_out_of_subset/LICENSE": "1a6466ae5f1c68631bbd13e3f1aa8f380d84219853c08f0456b853fccfacee1d",
-        "tests/differential/rules/track1_out_of_subset/avoid-mark-safe.yaml": "a24af26efb6274b33a07f4dce36200a1c8373971f04588ceac2e6536551a774a",
         "tests/differential/rules/track1_out_of_subset/insecure-use-printf-fn.yaml": "38a42785d6249dd84f1e8f774e8dbb5bc1dc96dff370c6f9e739d7ba96b20c72",
         "tests/differential/rules/track1_out_of_subset/tainted-sql-string.yaml": "6c28ef216e3aba3b69849cb2862af72553f6e5c6335706354d475d1f4debb56b"
       }

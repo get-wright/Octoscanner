@@ -393,11 +393,12 @@ rules:
 rules:
   - id: not-inside
     languages: [python]
-    message: Unsupported pattern-not-inside
+    message: Unsupported form of pattern-not-inside
     severity: INFO
     patterns:
       - pattern: foo($A)
-      - pattern-not-inside: "def safe(): ..."
+      - pattern-not-inside:
+          pattern: "def safe(): ..."
 "#;
     let errs = compile_rules(
         &[RuleSource {
@@ -465,7 +466,7 @@ fn reports_accurate_locations_for_block_and_quoted_scalars() {
 fn misplaced_supported_keys_emit_rule_shape_not_unsupported_operator() {
     for key_yaml in [
         "pattern-not: foo()",
-        "pattern-inside: foo()",
+        "pattern-not-inside: foo()",
         "focus-metavariable: $X",
         "fix: foo()",
     ] {
