@@ -217,9 +217,15 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 
 `E_UNSUPPORTED_OPERATOR`:
 
-- `pattern-not` and `pattern-not-inside` with formulas in them instead of a pattern, comparison operators and those on regular expressions other than `metavariable-regex`, a list-valued focus, and regex strings (`"=~/.../"`).
+- `pattern-not` and `pattern-not-inside` with formulas in them instead of a pattern, `metavariable-comparison`, `pattern-regex`, `pattern-not-regex`, a list-valued focus, and regex strings (`"=~/.../"`).
 - One metavariable used both as string content and as code where the two bind together.
-- In `metavariable-regex`: other look-around, back references, named groups, possessive and atomic groups, the flags other than `i` and `s`, `[` and set operators inside `[...]`, `{` that is not a quantifier, a quantifier after another, `$` before anything else, and escapes other than `\d \w \s` with their opposites, `\b \n \r \t \f \x` and punctuation. The error names the part. `constant-propagation` is `E_RULE_SHAPE`.
+- In `metavariable-regex`; the error names the part, its place and, where the part is possible elsewhere, the reason:
+  - look-around other than one `(?!...)` at the start, for which `(?i)^(?!a)b` is too late, and `|` after it outside a group;
+  - back references, named groups, possessive and atomic groups, and flags other than `i` and `s`, which can be written as `(?i)`, `(?is)` or `(?s:...)` but not switched off;
+  - inside `[...]`: `[`, set operators, a set such as `\d` as the end of a range, and `\w` or `\W` together with `(?i)`;
+  - `{` that is not a quantifier, a quantifier after another, and `$` before anything else;
+  - escapes other than `\d \w \s` with their opposites, `\b \n \r \t \f \x41 \x{e4}` and punctuation;
+  - an expression over the limits: `.{200}` is accepted, `.{500}` is not.
 - `...` alone, a braced block alone, and an empty statement.
 - A C++ template argument list with `...`, or with a metavariable among several arguments, or with a metavariable that the pattern also uses elsewhere.
 
@@ -228,7 +234,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - Text the language parser rejects, including these forms, some of which Semgrep accepts: `<... ...>`; Go type declarations, `switch $X { ... }`, `select { ... }` and function literals with an unparenthesized result; `...` inside a `case` of a C or C++ `switch`, `{...}` initializers, compound literals and `enum` bodies.
 - `...` as lambda parameters, a case pattern, the members of an aggregate type, or a Go function name.
 
-`E_FOCUS_UNBOUND` covers a focus on a metavariable that a positive term does not bind, C++ template arguments included. A formula instead of a pattern in `pattern-inside` is `E_RULE_SHAPE`. `E_RULE_SHAPE`, `E_DUPLICATE_RULE_ID` and `E_UNSUPPORTED_OPTION` are as described above.
+`E_FOCUS_UNBOUND` covers a focus on a metavariable that a positive term does not bind, C++ template arguments included. A formula instead of a pattern in `pattern-inside` is `E_RULE_SHAPE`. So is `constant-propagation` in a `metavariable-regex`. `E_RULE_SHAPE`, `E_DUPLICATE_RULE_ID` and `E_UNSUPPORTED_OPTION` are as described above.
 
 ### Known limits
 
@@ -237,9 +243,15 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - `from a import c` does not match `from a.b import c`, and `a.x = $V` does not match `x = v` after `from a import x`; Semgrep reports both.
 - Constants are not propagated.
 - A `with` rule with two items does not match two nested `with` statements.
-- `metavariable-regex`: for a name imported from a dotted module, `$M` in `$M.run(...)` has the name of the module (`a.b`), where both tools compare the word at the use (`run`). Python's `\a`, `\b`, `\f` and `\v` in a string are not resolved. A rule can load whose expression both tools refuse, such as `[\w-.]` or `\b{2}`.
+- `metavariable-regex`, the text of a metavariable:
+  - For an imported name, `$M` in `$M.run(...)` only has the name of the module (`a.b`). Both tools also compare the word at the use (`run`), and for a dotted module only that.
+  - C and C++: `$T` in `$T $V = $X` or in a parameter has the type without `*`, `&` and `const` (`char` for `const char *p`), so a condition such as `char \*` never matches there. A focus on `$T` reports the same part.
+  - Python: a generator as the only argument has its parentheses (`(x for x in y)` in `any(x for x in y)`). `\a`, `\b`, `\f`, `\v` and escapes by number (`\x41`) in a string are not resolved; Semgrep does not resolve `\x41` either.
+  - C++: `"$X"` also has the content of `R"(raw)"`, which neither tool matches.
+- `metavariable-regex`: a rule can load whose expression both tools refuse, such as `[\w-.]` or `\b{2}`. A match against one long text is not interrupted by `--file-timeout`: `[ab]*a[ab]{2400}z` takes 37 seconds on a string of 1.9 MB.
+- C and C++: a value inside a cast is not looked at without the cast, so `free($X)` with a condition on the name of `$X` misses `free((void *)password)`.
 - C and C++: a sink with `metavariable-regex` or `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
-- Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. A declaration's type and its `var` or `const` keyword are not compared.
+- Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. Whether a declaration has `var` or `const` is not compared, and as a type `*$T` also matches `[]int`. `var $V $T = $X` reports `var i, j int = 1, 2` only if the rule names two variables; both tools report it.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
 - The engine matches where Semgrep reports nothing for named casts to a primitive type (`static_cast<int>($X)`; Semgrep does match a template call such as `foo<int>($X)`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
