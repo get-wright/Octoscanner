@@ -1477,6 +1477,13 @@ impl Value for SymShape {
     fn is_clean(&self) -> bool {
         self.is_empty()
     }
+
+    fn depth(&self) -> usize {
+        self.parts()
+            .map(|(_, part)| 1 + part.depth())
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 impl State for SymEnv {
@@ -3673,7 +3680,7 @@ fn analyze_function_summary(
                         in_envs[si] = Some(env.clone());
                         Change::Taint
                     }
-                    Some(existing) => existing.join(&env, |known, added| {
+                    Some(existing) => existing.join(&env, ctx.max_shape_depth, |known, added| {
                         let mut value = known.clone();
                         let widened = order.loop_header[si].then(|| {
                             let mut widened = added.clone();

@@ -129,6 +129,10 @@ impl Value for Origins {
     fn is_clean(&self) -> bool {
         *self == 0
     }
+
+    fn depth(&self) -> usize {
+        0
+    }
 }
 
 impl State for OriginEnv {
@@ -644,7 +648,7 @@ impl Function<'_> {
                         true
                     }
                     Some(existing) => {
-                        let change = existing.join(&env, |known, added| {
+                        let change = existing.join(&env, 0, |known, added| {
                             let gains = Change::taint_if(added & !known != 0);
                             (known | added, gains)
                         });

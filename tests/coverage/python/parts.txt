@@ -302,3 +302,16 @@ def main():
     sink(n.next.label) #~ report
     walk(n, src())
     sink(n.label) #~ report
+=== part-cleaned-in-a-clean-value
+class O: pass
+def fill(o, g):
+    o = lambda: src()
+def main():
+    x = O()
+    x.ok = lambda: "k"
+    x.bad = lambda: src()
+    fill(x, 1)
+    y = x.ok
+    sink(y())
+    z = x.bad
+    sink(z()) #~ report
