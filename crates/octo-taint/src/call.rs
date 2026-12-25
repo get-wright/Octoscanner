@@ -174,6 +174,41 @@ impl LibraryCalls<'_> {
         Some(model)
     }
 
+    /// The places that `call`, the instruction `instr`, may fill because it passes their address to
+    /// code that is not followed, each with the number of the argument. A part of a parameter is
+    /// left out: it mostly belongs to the caller, and the summary of each function on the way would
+    /// grow.
+    pub(crate) fn exposed_places(&self, instr: IlNodeId, call: &CallInstr) -> Vec<(usize, Lval)> {
+        let cfg = self.cfg;
+        let site = self
+            .call_graph
+            .site(&CallSiteKey::new(cfg.file, cfg.callable, instr));
+        let is_followed = site.is_some_and(|site| {
+            let unresolved = matches!(site.resolution, CallResolution::Unresolved(_));
+            !unresolved && !site.resolution.may_be_external()
+        });
+        if is_followed || is_modeled(self.model(instr, call), call) {
+            return Vec::new();
+        }
+        let is_address = |arg: &Rval| {
+            let node = arg.origin_ast;
+            node.is_some_and(|node| cfg.address_args.contains(&node))
+        };
+        let is_own = |place: &Lval| match place.base {
+            VarBase::Temp(_) => false,
+            VarBase::Local(var) => place.offsets.is_empty() || !cfg.params.contains(&var),
+            _ => true,
+        };
+        let args = call.args.iter().enumerate();
+        let args = args.filter(|(_, arg)| is_address(arg));
+        let places = args.filter_map(|(number, arg)| Some((number, passed_lval(arg)?)));
+        let names = cfg.second_names.get(&instr);
+        let places = places.flat_map(|(number, place)| {
+            with_second_names(place, names).map(move |place| (number, place))
+        });
+        places.filter(|(_, place)| is_own(place)).collect()
+    }
+
     fn written_buffer(&self, model: LibraryCallModel, arg: &Rval) -> Option<WrittenBuffer> {
         let lval =
             extract_buffer_lval(arg).filter(|lval| !matches!(lval.base, VarBase::Temp(_)))?;
@@ -215,6 +250,12 @@ impl LibraryCalls<'_> {
             filled.filter_map(move |arg| self.written_buffer(model, arg))
         })
     }
+}
+
+/// Whether `model` says what `call` does. A method that is called without a receiver is another
+/// function.
+pub(crate) fn is_modeled(model: Option<LibraryCallModel>, call: &CallInstr) -> bool {
+    model.is_some_and(|model| !model.mutates_receiver || filled_receiver(model, call).is_some())
 }
 
 /// The variable a passed value names, directly or behind `&`.
