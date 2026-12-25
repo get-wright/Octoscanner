@@ -1887,10 +1887,11 @@ impl Objects<'_> {
         let mut leads = Vec::new();
         for lead in resolver.leads(file, name) {
             let of_class = self.assigned_in_class(&lead, resolver);
-            match of_class.is_empty() {
-                true => leads.push(lead),
-                false => leads.extend(of_class),
+            // An object of another class may have a method by that name.
+            if of_class.is_empty() || !self.held_methods(&lead).is_empty() {
+                leads.push(lead);
             }
+            leads.extend(of_class);
         }
         leads
     }

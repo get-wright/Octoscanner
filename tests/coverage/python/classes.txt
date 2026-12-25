@@ -967,3 +967,30 @@ class A:
 def main():
     show("ok", "ok")
     A().run()
+
+=== method-or-class-attribute-of-two-classes
+def loud(owner, x):
+    sink(x) #~ report
+class A:
+    def show(self, x):
+        sink(x) #~ report
+class B:
+    show = loud
+def run(flag):
+    if flag:
+        thing = A()
+    else:
+        thing = B()
+    thing.show(src())
+def held(flag):
+    if flag:
+        thing = A()
+    else:
+        thing = B()
+    show = thing.show
+    sink(show(src()))
+def main():
+    run(True)
+    run(False)
+    held(True)
+    held(False)
