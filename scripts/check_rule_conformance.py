@@ -136,6 +136,23 @@ def check_octoscanner(executable, suite, manifest, expected, relative_inputs):
     }
 
 
+def reference_env(executable, home):
+    """The environment for Semgrep or OpenGrep: no settings of the user, `home` as its home."""
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith(("SEMGREP_", "OPENGREP_"))
+    }
+    env.update({
+        "HOME": home,
+        "PATH": str(Path(executable).parent) + os.pathsep + env.get("PATH", ""),
+        "XDG_CONFIG_HOME": home,
+        "SEMGREP_SETTINGS_FILE": str(Path(home) / "settings.yml"),
+        "SEMGREP_SEND_METRICS": "off",
+        "SEMGREP_ENABLE_VERSION_CHECK": "0",
+    })
+    return env
+
+
 def check(tool, executable, suite=None):
     suite = SUITE if suite is None else Path(suite).resolve()
     if not suite.is_relative_to(ROOT):
@@ -152,18 +169,7 @@ def check(tool, executable, suite=None):
         raise ValueError(f"Reference executable not found for {tool}")
     executable = str(Path(executable).resolve())
     with tempfile.TemporaryDirectory(prefix="sast-reference-") as temporary:
-        env = {
-            key: value for key, value in os.environ.items()
-            if not key.startswith(("SEMGREP_", "OPENGREP_"))
-        }
-        env.update({
-            "HOME": temporary,
-            "PATH": str(Path(executable).parent) + os.pathsep + env.get("PATH", ""),
-            "XDG_CONFIG_HOME": temporary,
-            "SEMGREP_SETTINGS_FILE": str(Path(temporary) / "settings.yml"),
-            "SEMGREP_SEND_METRICS": "off",
-            "SEMGREP_ENABLE_VERSION_CHECK": "0",
-        })
+        env = reference_env(executable, temporary)
         version = subprocess.run(
             [executable, "--version"], cwd=ROOT, env=env,
             capture_output=True, text=True, timeout=30, check=False,

@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -110,28 +109,9 @@ def resolve_anchor_span(target_dir: Path, spec: dict) -> Finding:
     return Finding(spec["rule"], spec["file"], start, start + len(focus))
 
 
-def _ref_env(exe: str, tmp: str) -> dict[str, str]:
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("SEMGREP_", "OPENGREP_"))
-    }
-    env.update(
-        {
-            "HOME": tmp,
-            "PATH": str(Path(exe).parent) + os.pathsep + env.get("PATH", ""),
-            "XDG_CONFIG_HOME": tmp,
-            "SEMGREP_SETTINGS_FILE": str(Path(tmp) / "settings.yml"),
-            "SEMGREP_SEND_METRICS": "off",
-            "SEMGREP_ENABLE_VERSION_CHECK": "0",
-        }
-    )
-    return env
-
-
 def check_ref_version(tool: str, exe: str, expected_version: str) -> None:
     with tempfile.TemporaryDirectory(prefix=f"octo-ver-{tool}-") as tmp:
-        env = _ref_env(exe, tmp)
+        env = conformance.reference_env(exe, tmp)
         proc = subprocess.run(
             [exe, "--version"],
             cwd=ROOT,
@@ -197,7 +177,7 @@ def run_ref_engine(
     with tempfile.TemporaryDirectory(prefix=f"octo-diff-{tool}-") as tmp:
         tgt_copy = Path(tmp) / "target"
         shutil.copytree(ROOT / target_rel, tgt_copy)
-        env = _ref_env(exe, tmp)
+        env = conformance.reference_env(exe, tmp)
         cmd = [
             exe,
             "scan",
