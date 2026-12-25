@@ -1158,7 +1158,8 @@ impl WorkspaceEngine {
 
         // Apply additions.
         for rel in &added_paths {
-            if self.should_skip_or_ignore(rel) || !source.is_target(rel) {
+            // What a full listing finds is a target.
+            if self.should_skip_or_ignore(rel) || (!overflow && !source.is_target(rel)) {
                 continue;
             }
             let Some(lang) = language_for_path(Path::new(rel)) else {

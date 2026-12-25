@@ -191,11 +191,12 @@ struct FsWorkspaceSource {
     rel_to_abs: Mutex<FxHashMap<String, PathBuf>>,
     abs_to_rel: Mutex<FxHashMap<PathBuf, String>>,
     ignore_matcher: Mutex<Option<CachedIgnoreMatcher>>,
+    /// The roots, if all of them are files.
     single_file_roots: BTreeSet<PathBuf>,
     /// Default exclusions found by the last successful discovery.
     skipped: Mutex<Vec<String>>,
-    /// The missing `roots` that the user was last told about.
-    told_missing: Mutex<Vec<PathBuf>>,
+    /// The roots that were missing at the last discovery.
+    missing_roots: Mutex<Vec<PathBuf>>,
     /// The ignore files that the user was last told about.
     unused_ignore_files: Mutex<BTreeSet<String>>,
     cancel: Arc<AtomicBool>,
@@ -212,13 +213,9 @@ impl FsWorkspaceSource {
         cancel: Arc<AtomicBool>,
     ) -> Self {
         let mut single_file_roots = BTreeSet::new();
-        for r in &roots {
-            if let Ok(meta) = fs::metadata(r)
-                && meta.is_file()
-            {
-                let canon = fs::canonicalize(r).unwrap_or_else(|_| r.clone());
-                single_file_roots.insert(canon);
-            }
+        if roots.iter().all(|r| r.is_file()) {
+            let canon = |r: &PathBuf| fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+            single_file_roots.extend(roots.iter().map(canon));
         }
         Self {
             roots,
@@ -232,25 +229,28 @@ impl FsWorkspaceSource {
             ignore_matcher: Mutex::new(None),
             single_file_roots,
             skipped: Mutex::new(Vec::new()),
-            told_missing: Mutex::new(Vec::new()),
+            missing_roots: Mutex::new(Vec::new()),
             unused_ignore_files: Mutex::new(BTreeSet::new()),
             cancel,
         }
     }
 
-    /// Whether a root is missing, or was at the last discovery. No event may say that it is back.
-    fn has_missing_roots(&self) -> bool {
-        self.roots.iter().any(|root| path_is_missing(root))
-            || self.told_missing.lock().is_ok_and(|told| !told.is_empty())
+    fn find_missing_roots(&self) -> Vec<PathBuf> {
+        let missing = self.roots.iter().filter(|root| path_is_missing(root));
+        missing.cloned().collect()
     }
 
     /// Lists all files. A root that is missing by now has none, and the user is told.
     fn discover_all(&self) -> Result<Vec<String>, String> {
-        let (missing, present): (Vec<PathBuf>, Vec<PathBuf>) = self
-            .roots
-            .iter()
-            .cloned()
-            .partition(|root| path_is_missing(root));
+        let missing = self.find_missing_roots();
+        let present = self.roots.iter().filter(|root| !missing.contains(root));
+        let present: Vec<PathBuf> = present.cloned().collect();
+        if let Ok(mut old) = self.missing_roots.lock() {
+            for root in missing.iter().filter(|root| !old.contains(root)) {
+                eprintln!("warning: target path `{}` is missing", root.display());
+            }
+            *old = missing;
+        }
         // The relative paths stay the same without the missing roots.
         let common_root = (self.roots.len() > 1).then(|| self.probe_root.clone());
         let opts = DiscoveryOptions {
@@ -284,14 +284,6 @@ impl FsWorkspaceSource {
         if let Ok(mut guard) = self.abs_to_rel.lock() {
             *guard = new_a2r;
         }
-        if let Ok(mut told) = self.told_missing.lock()
-            && *told != missing
-        {
-            for root in &missing {
-                eprintln!("warning: target path `{}` is missing", root.display());
-            }
-            *told = missing;
-        }
         if let Ok(mut guard) = self.skipped.lock() {
             *guard = discovery.skipped_paths;
         }
@@ -306,13 +298,7 @@ impl FsWorkspaceSource {
 
     fn rel_for_abs(&self, abs: &Path) -> Option<String> {
         let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
-        if !self.single_file_roots.is_empty()
-            && !self.single_file_roots.contains(&canon)
-            && self
-                .roots
-                .iter()
-                .all(|r| fs::metadata(r).is_ok_and(|m| m.is_file()))
-        {
+        if !self.single_file_roots.is_empty() && !self.single_file_roots.contains(&canon) {
             return None;
         }
         if let Ok(guard) = self.abs_to_rel.lock()
@@ -404,7 +390,9 @@ impl WorkspaceSource for FsWorkspaceSource {
     }
 
     fn is_target(&self, rel_path: &str) -> bool {
-        !self.is_ignored_by_ignore_files(&self.abs_for_rel(rel_path))
+        let abs = self.abs_for_rel(rel_path);
+        let has = |root| fs::canonicalize(root).is_ok_and(|root| abs.starts_with(root));
+        self.roots.iter().any(has) && !self.is_ignored_by_ignore_files(&abs)
     }
 }
 
@@ -1135,6 +1123,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
     let backend = raw_watcher.backend_name();
     let mut os_adapter =
         OsWatchAdapter::new(raw_watcher, watch_roots, poll_interval, Arc::clone(&cancel));
+    let mut opened_without = Vec::new();
     let classifier = WatchClassifier::new(&config, &probe_root);
 
     // Emit initial cycle (cycle 0).
@@ -1171,6 +1160,14 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         if cancel.load(Ordering::Relaxed) {
             eprintln!("cancelled: watch interrupted by signal");
             return ExitCode::from(130);
+        }
+        // The watch on a missing path has ended, and no event may say that the path is back.
+        let missing = fs_source.find_missing_roots();
+        let listed = fs_source.missing_roots.lock().is_ok_and(|m| *m == missing);
+        if !listed || missing != opened_without {
+            os_adapter.reopen(force_polling);
+            opened_without = missing;
+            initial_events.push(RawWatchEvent::Overflow);
         }
         if initial_events.is_empty() {
             // A move out of the watched tree reports only `from`; nothing else wakes us.
@@ -1225,11 +1222,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             fs_source.invalidate_ignore_cache();
         }
         let mut events_to_apply = batch.source_events;
-        if batch.overflow
-            || batch.ignore_dirty
-            || engine.reconcile_pending()
-            || fs_source.has_missing_roots()
-        {
+        if batch.overflow || batch.ignore_dirty || engine.reconcile_pending() {
             events_to_apply.push(WatchEvent::Overflow);
         }
         // An abandoned reconciliation leaves the report stale: keep applying rule and
