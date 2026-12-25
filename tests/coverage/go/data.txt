@@ -2273,6 +2273,51 @@ func moves(isOther bool) {
 	sink(*p) //~ report
 }
 
+=== pointer-that-a-call-may-move
+package m
+
+func fill(p *string)               { *p = src() }
+func both(q **string, p *string)   { *p = src() }
+func three(q ***string, p *string) { *p = src() }
+
+func inLiteral(isOther bool) {
+	x, y, z := "ok", "ok", "ok"
+	p, q, r := &x, &y, &z
+	pp := &q
+	show := func() { println(*pp) }
+	if isOther {
+		pp = &p
+	}
+	fill(&x)
+	sink(*p) //~ report
+	sink(*r)
+	show()
+}
+
+func asArgument(isOther bool) {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	pp := &q
+	if isOther {
+		pp = &p
+	}
+	both(pp, &x)
+	sink(*p) //~ report
+	sink(y)
+}
+
+func deeper(isOther bool) {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	pp := &q
+	if isOther {
+		pp = &p
+	}
+	three(&pp, &x)
+	sink(*p) //~ report
+	sink(y)
+}
+
 === pointer-in-a-field-written-in-a-call
 package m
 
@@ -2285,6 +2330,8 @@ func copied(q **string) {
 	r := *q
 	*r = src()
 }
+func fill(p *string)    { *p = src() }
+func passed(q **string) { fill(*q) }
 
 func f() {
 	x, y, z, v := "ok", "ok", "ok", "ok"
@@ -2298,6 +2345,10 @@ func f() {
 	p := &v
 	copied(&p)
 	sink(v) //~ report, gap no-issue: a called function that copies what a pointer to a pointer has
+	w := "ok"
+	q := &w
+	passed(&q)
+	sink(w) //~ report, gap no-issue: a called function that passes on what a pointer to a pointer has
 }
 
 === struct-replaced-with-field

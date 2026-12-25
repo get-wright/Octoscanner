@@ -1044,18 +1044,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 return self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
             }
         };
-        let names = self.second_names_in(call);
-        let pointees = self.pointees_in(call);
-        for (&first, others) in names.iter().chain(&pointees) {
-            if let VarBase::Local(pointer) = first {
-                self.update_pointer(pointer);
-            }
-            for &moved in others {
-                if let VarBase::Local(moved) = moved {
-                    self.doubt(moved);
-                }
-            }
-        }
+        let [names, pointees] = self.follow_call(call);
         let id = self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
         for (names, all) in [
             (names, &mut self.second_names),
@@ -1068,6 +1057,37 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
         }
         id
+    }
+
+    /// Follows that `call` may move pointers, and gives the [second names](FunctionCfg::second_names)
+    /// and the [pointees](FunctionCfg::pointees) of what it gets.
+    fn follow_call(&mut self, call: &CallInstr) -> [SecondNames; 2] {
+        let mut found = [SecondNames::new(), SecondNames::new()];
+        loop {
+            let now = [self.second_names_in(call), self.pointees_in(call)];
+            for (found, now) in found.iter_mut().zip(now) {
+                for (first, others) in now {
+                    if let VarBase::Local(pointer) = first {
+                        self.update_pointer(pointer);
+                    }
+                    found.entry(first).or_default().extend(others);
+                }
+            }
+            let others = found.iter().flat_map(SecondNames::values).flatten();
+            let moved = others.filter_map(|&var| match var {
+                VarBase::Local(pointer) => Some(pointer),
+                _ => None,
+            });
+            let moved: BTreeSet<SymbolId> = moved.collect();
+            let was_known = moved.iter().any(|&var| self.pointers.get(var).is_some());
+            for var in moved {
+                self.doubt(var);
+            }
+            // A pointer that was known until now has a value of its own, which the call may write to.
+            if !was_known {
+                return found;
+            }
+        }
     }
 
     /// The [second names](FunctionCfg::second_names) of what the code that `call` runs may write to.
