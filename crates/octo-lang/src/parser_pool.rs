@@ -62,6 +62,45 @@ pub(crate) fn with_parser<R>(
             *slot = Some(parser);
         }
         let parser = slot.as_mut().expect("parser initialized");
+        // A parse that was stopped, as by the time limit, would go on in the next file.
+        parser.reset();
         f(parser)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::ControlFlow;
+    use tree_sitter::{ParseOptions, ParseState};
+
+    #[test]
+    fn a_parse_that_was_stopped_leaves_nothing_for_the_next_file() {
+        let long = "f(1)\n".repeat(10_000);
+        let short = "x = 1\n";
+        for language in [
+            LanguageId::Python,
+            LanguageId::Go,
+            LanguageId::C,
+            LanguageId::Cpp,
+        ] {
+            let tree_of_short = || {
+                with_parser(language, |parser| {
+                    let tree = parser.parse(short, None).ok_or("no tree")?;
+                    Ok(tree.root_node().to_sexp())
+                })
+            };
+            let expected = tree_of_short();
+            let stopped = with_parser(language, |parser| {
+                let mut read = |at: usize, _| long.as_bytes().get(at..).unwrap_or(&[]);
+                let mut stop = |_: &ParseState| ControlFlow::Break(());
+                let options = ParseOptions::new().progress_callback(&mut stop);
+                Ok(parser
+                    .parse_with_options(&mut read, None, Some(options))
+                    .is_none())
+            });
+            assert_eq!(stopped, Ok(true), "{language}");
+            assert_eq!(tree_of_short(), expected, "{language}");
+        }
+    }
 }
