@@ -1102,6 +1102,8 @@ fn polling_watch_keeps_the_findings_of_a_project_in_an_unreadable_folder() {
 fn assert_a_missing_path_does_not_stop_the_others(remove: impl FnOnce(&Path, &Watch) -> bool) {
     let dir = TempDir::new("missing_path");
     let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    // A path that is named is scanned although it is ignored, also when it is back.
+    dir.write(".gitignore", "one/\n");
     dir.write("parent/one/a.py", "eval(x)\n");
     dir.write("two/b.py", "eval(x)\n");
     let one = dir.path().join("parent/one");
