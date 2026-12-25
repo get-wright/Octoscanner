@@ -804,15 +804,16 @@ fn is_synthetic_file_label(path: &str) -> bool {
     path.is_empty() || (path.starts_with("<file:") && path.ends_with('>'))
 }
 
-/// The place of a finding, a trace step or a diagnostic. `start` and `end` are (line, column); a
-/// diagnostic knows only its bytes.
+/// The place of a finding, a trace step or a diagnostic. `lines` is the start and the end, each as
+/// (line, column); a diagnostic knows only its bytes.
 fn sarif_location<'a>(
     file: &str,
     start_byte: u32,
     end_byte: u32,
-    start: Option<(u32, u32)>,
-    end: Option<(u32, u32)>,
+    lines: Option<[(u32, u32); 2]>,
 ) -> SarifLocation<'a> {
+    let start = lines.map(|[start, _]| start);
+    let end = lines.map(|[_, end]| end);
     SarifLocation {
         physical_location: SarifPhysicalLocation {
             artifact_location: SarifArtifactLocation {
@@ -846,7 +847,6 @@ fn sarif_diagnostic_notification<'a>(
             &diag.file,
             diag.start_byte,
             diag.end_byte,
-            None,
             None,
         )]
     };
@@ -972,8 +972,10 @@ fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> Sari
                                 &step.file,
                                 step.start_byte,
                                 step.end_byte,
-                                Some((step.start_line, step.start_col)),
-                                Some((step.end_line, step.end_col)),
+                                Some([
+                                    (step.start_line, step.start_col),
+                                    (step.end_line, step.end_col),
+                                ]),
                             )
                         },
                         kinds: vec![step.kind.as_str()],
@@ -992,8 +994,7 @@ fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> Sari
                     &f.file,
                     f.start_byte,
                     f.end_byte,
-                    Some((f.start_line, f.start_col)),
-                    Some((f.end_line, f.end_col)),
+                    Some([(f.start_line, f.start_col), (f.end_line, f.end_col)]),
                 )],
                 code_flows,
             }
