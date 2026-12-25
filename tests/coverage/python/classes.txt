@@ -947,7 +947,7 @@ class Child(Base):
 class Other:
     kind = Quiet
     def go(self):
-        sink(self.kind(src()).text)
+        sink(self.kind(src()).text) #~ clean, gap no-issue: what an object has by a name may be something else as well
 def main():
     Base().go()
     Child().go()
@@ -988,7 +988,7 @@ def held(flag):
     else:
         thing = B()
     show = thing.show
-    sink(show(src()))
+    sink(show(src())) #~ clean, gap no-issue: what an object has by a name may be something else as well
 def main():
     run(True)
     run(False)
@@ -1148,11 +1148,22 @@ def only_none(flag):
     if flag:
         a = A()
     clean = a.clean
-    sink(clean(src()))
+    sink(clean(src())) #~ clean, gap no-issue: what an object has by a name may be something else as well
+def called(flag):
+    a = A()
+    if flag:
+        a = make()
+    sink(a.clean(src())) #~ report
+def called_in_loop():
+    a = A()
+    for a in [B()]:
+        sink(a.clean(src())) #~ report, gap no-issue: a variable whose object a loop replaces
 def main():
     by_call(True)
     by_loop()
     only_none(True)
+    called(True)
+    called_in_loop()
 
 === method-that-the-class-body-replaces
 def raw(self, x):
