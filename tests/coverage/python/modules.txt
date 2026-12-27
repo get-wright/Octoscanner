@@ -1554,20 +1554,6 @@ def make(x):
 def save(x):
     sink(x) #~ report
 
-=== call-while-the-module-still-loads
---- a.py
-from m import show
-def run():
-    show(src())
-run()
-from n import *
---- m.py
-def show(x):
-    sink(x) #~ report, gap no-issue: a function called before a later import binds the name again
---- n.py
-def show(x):
-    pass
-
 === star-import-of-a-name-that-was-deleted
 --- a.py
 from lib import show, save
@@ -1901,3 +1887,421 @@ main()
 --- b.py
 def show(x):
     pass
+
+=== function-replaced-before-the-function-that-uses-it-is-there
+def f(x):
+    sink(x)
+def quiet(x):
+    pass
+f("k")
+f = quiet
+def go():
+    f(src())
+go()
+
+=== function-replaced-twice-after-module-calls
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def loud(x):
+    sink(x) #~ report
+def go():
+    f(src())
+go()
+f = loud
+go()
+f = quiet
+
+=== function-replaced-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def main_():
+    f(src())
+main_()
+f = quiet
+
+=== star-import-after-module-call
+--- a.py
+def emit(x):
+    sink(x) #~ report
+def go():
+    emit(src())
+go()
+from b import *
+--- b.py
+def emit(x):
+    pass
+
+=== function-replaced-before-module-call-is-not-followed
+def f(x):
+    sink(x)
+def quiet(x):
+    pass
+def go():
+    f(src())
+other = f
+f = quiet
+go()
+other("k")
+
+=== star-import-before-module-call
+--- a.py
+def emit(x):
+    pass
+def go():
+    emit(src())
+from b import *
+go()
+--- b.py
+def emit(x):
+    sink(x) #~ report
+
+=== call-through-a-variable-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+h = go
+h()
+f = quiet
+
+=== decorator-runs-the-function-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def run(g):
+    g()
+    return g
+@run
+def go():
+    f(src())
+f = quiet
+
+=== constructor-runs-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+class A:
+    def __init__(self):
+        f(src())
+A()
+f = quiet
+
+=== lambda-runs-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+sorted([1], key=lambda v: f(src()))
+f = quiet
+
+=== function-run-through-another-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+def main_():
+    go()
+main_()
+f = quiet
+
+=== function-run-by-a-class-body
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+class A:
+    go()
+f = quiet
+
+=== name-deleted-and-bound-again-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+del f
+f = quiet
+
+=== name-bound-by-for-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+for f in [quiet]:
+    pass
+
+=== name-bound-by-walrus-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+if (f := quiet):
+    pass
+
+=== imported-name-replaced-by-def-after-module-call
+--- a.py
+from b import emit
+def go():
+    emit(src())
+go()
+def emit(x):
+    pass
+--- b.py
+def emit(x):
+    sink(x) #~ report
+
+=== imported-module-replaced-after-module-call
+--- a.py
+import b as m
+def go():
+    m.emit(src())
+go()
+import c as m
+--- b.py
+def emit(x):
+    sink(x) #~ report
+--- c.py
+def emit(x):
+    pass
+
+=== function-replaced-by-a-def-after-module-call
+def f(x):
+    sink(x) #~ report, gap #68
+def go():
+    f(src())
+go()
+def f(x):
+    pass
+
+=== function-run-by-an-operator-while-loading
+def f(x):
+    sink(x) #~ report, gap no-issue: a method that an operator runs, with no call in the file before
+def quiet(x):
+    pass
+class M(type):
+    def __neg__(c):
+        f(src())
+class A(metaclass=M):
+    pass
+-A
+f = quiet
+
+=== name-that-nothing-can-call-at-the-end-after-a-module-call
+--- a.py
+import b
+b.f = b.same
+b.go()
+--- b.py
+def quiet(x):
+    return None
+def same(x):
+    return x
+f = quiet
+def go():
+    sink(f(src())) #~ report
+print("loaded")
+f = None
+
+=== function-deleted-after-a-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+class Base:
+    def __init_subclass__(cls):
+        go()
+class B(Base):
+    pass
+f = quiet
+print("ready")
+del f
+
+=== star-import-replaced-by-a-star-import-after-module-call
+--- a.py
+from loud import *
+def go():
+    emit(src())
+go()
+from quiet import *
+--- loud.py
+def emit(x):
+    sink(x) #~ report
+--- quiet.py
+def emit(x):
+    pass
+
+=== name-replaced-in-a-branch-that-raises
+def loud(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+g = quiet
+def go():
+    g(src())
+if len("ok") == 2:
+    g = loud
+    raise SystemExit(go())
+
+=== function-that-a-def-in-a-branch-replaces-after-module-call
+def f(x):
+    sink(x) #~ report, gap #68
+def go():
+    f(src())
+go()
+if len("ok") == 2:
+    def f(x):
+        pass
+
+=== replaced-name-held-in-a-variable-inside-the-function
+def f(x):
+    sink(x) #~ report, gap no-issue: what a name was before is not passed on through a variable
+def quiet(x):
+    pass
+def go():
+    g = f
+    g(src())
+go()
+f = quiet
+
+=== value-that-a-call-made-replaced-after-a-module-call
+def same(x):
+    return x
+def make():
+    return same
+def quiet(x):
+    return None
+f = make()
+def go():
+    sink(f(src())) #~ report, gap no-issue: a value that a call made is not kept as what a name was before
+go()
+f = quiet
+
+=== same-function-called-before-and-constructed-after
+def setup(first, value=None):
+    sink(first) #~ report
+class Made:
+    __init__ = setup
+run = setup
+def go():
+    run(src())
+go()
+run = Made
+
+=== same-method-called-unbound-before-and-bound-after
+class Box:
+    def put(self, value=None):
+        sink(self) #~ report
+run = Box.put
+def go():
+    run(src())
+go()
+run = Box().put
+
+=== import-replaced-by-a-decorated-function
+from loud import emit
+def go():
+    emit(src())
+def run(fn):
+    go()
+    return fn
+@run
+def emit(x):
+    pass
+--- loud.py
+def emit(x):
+    sink(x) #~ report
+
+=== value-replaced-by-a-decorated-class
+def loud(x):
+    sink(x) #~ report
+f = loud
+def go():
+    f(src())
+def run(cls):
+    go()
+    return cls
+@run
+class f:
+    pass
+
+=== decorated-function-that-its-decorator-runs
+def loud(x):
+    sink(x) #~ report
+f = loud
+def run(fn):
+    fn()
+    return fn
+@run
+def go():
+    f(src())
+f = print
+
+=== object-made-while-the-module-loads-by-a-replaced-class
+class Loud:
+    def emit(self, x):
+        sink(x) #~ report
+class Quiet:
+    def emit(self, x):
+        pass
+Factory = Loud
+def go():
+    obj = Factory()
+    obj.emit(src())
+go()
+Factory = Quiet
+
+=== object-of-a-class-that-a-later-import-replaces
+from loud import Thing
+def go():
+    obj = Thing()
+    obj.emit(src())
+go()
+from quiet import Thing
+--- loud.py
+class Thing:
+    def emit(self, x):
+        sink(x) #~ report
+--- quiet.py
+class Thing:
+    def emit(self, x):
+        pass
+
+=== object-of-a-replaced-class-in-an-attribute
+class Loud:
+    def emit(self, x):
+        sink(x) #~ report, gap no-issue: an attribute gets the classes of a name as it is in the end
+class Quiet:
+    def emit(self, x):
+        pass
+Factory = Loud
+class Holder:
+    def __init__(self):
+        self.obj = Factory()
+    def use(self):
+        self.obj.emit(src())
+def go():
+    Holder().use()
+go()
+Factory = Quiet
