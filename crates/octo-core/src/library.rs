@@ -95,6 +95,23 @@ fn look_up<'a>(
     rows.map(|&(_, least, most)| least..=most)
 }
 
+/// Those that change no variable of the program that calls them: the C standard and POSIX declare
+/// every pointer that they take `const`, and `free` only takes memory back. `printf` is not one of
+/// them, as `%n` writes through an argument, and neither is one that writes to a stream it gets.
+const ONLY_READ: &[&str] = &[
+    "system", "popen", "puts", "strlen", "strcmp", "strncmp", "memcmp", "strchr", "strrchr",
+    "strstr", "strdup", "strndup", "fopen", "open", "close", "write", "getenv", "malloc", "calloc",
+    "free", "exit", "_exit", "abort", "atoi", "atol", "execl", "execle", "execlp", "execv",
+    "execve", "execvp",
+];
+
+/// Whether a call of `name` with `written` arguments can mean one of the C functions that change no
+/// variable of the program.
+pub fn only_reads(name: &str, written: usize) -> bool {
+    let mut takes = c_function_arguments(name);
+    ONLY_READ.contains(&name) && takes.any(|takes| may_take(&takes, written, 0))
+}
+
 /// How many arguments a call of the C or POSIX function `name` can have. Nothing if no function of
 /// that name is known. `name` may be written with `std::` or `::`.
 pub fn c_function_arguments(name: &str) -> impl Iterator<Item = RangeInclusive<usize>> + '_ {

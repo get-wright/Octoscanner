@@ -311,7 +311,7 @@ int main(int argc, char **argv) {
     char **p = &x;
     if (argc > 5) p = &y;
     *p = "ok";
-    sink(*p); //~ clean, gap no-issue: what was just written through a pointer with several targets
+    sink(*p); //~ clean, gap #221
 }
 
 === value-of-an-uncertain-write
@@ -354,4 +354,311 @@ int main() {
     struct In in = { src(), "b" }, far = { "a", "b" };
     struct Out o = { { "a", "b" }, &far };
     f(&o, &in);
+}
+
+=== exact-source-on-an-uncertain-write
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: '*$P = "ok"'
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(int c) {
+    char *x, *y, *z;
+    char **p = &y;
+    if (c) p = &x;
+    z = (*p = "ok");
+    sink(z); //~ report
+    sink(*p = "ok"); //~ report
+    sink(x); //~ report
+    char *a[2], **q = &y;
+    if (c) q = &a[0];
+    sink(*q = "ok"); //~ report, gap #221
+}
+
+=== exact-sanitizer-on-an-uncertain-write
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: '*$P = $V'
+    exact: true
+--- a.c
+void f(int c) {
+    char *x, *y, *z;
+    char **p = &y;
+    if (c) p = &x;
+    z = (*p = src());
+    sink(z);
+    sink(*p = src());
+    x = src();
+    *p = src();
+    sink(x); //~ report
+}
+
+=== sanitizer-on-a-write-through-an-uncertain-or-sure-pointer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: '*$P = $V'
+--- a.c
+void uncertain(int c) {
+    char *x = src(), *y = "k";
+    char **p = &y;
+    if (c) p = &x;
+    *p = "ok";
+    sink(x); //~ report
+}
+void sure(void) {
+    char *x = src();
+    char **p = &x;
+    *p = "ok";
+    sink(x);
+}
+
+=== sink-of-an-uncertain-assignment
+static void f(int c, char *v) {
+    char *x = src(), *y = "k";
+    char **p = &y;
+    if (c) p = &x;
+    sink(*p = v);
+    sink(x); //~ report
+}
+int main() {
+    f(0, "a");
+    f(1, "a");
+}
+
+=== old-value-beside-an-uncertain-write
+static void show(char *written, char *old) {
+    sink(written);
+    sink(old); //~ report
+}
+static void behind(char *old, char *written) {
+    sink(old); //~ report
+    sink(written);
+}
+static void f(int c) {
+    char *x = src(), *y = "k", *a[2], *z;
+    struct { char *f; } s;
+    a[0] = src();
+    s.f = src();
+    char **p = &y, **q = &y, **r = &y;
+    if (c) p = &x;
+    if (c) q = &a[0];
+    if (c) r = &s.f;
+    show(*p = "ok", x);
+    x = src();
+    behind(x, *p = "ok");
+    show(*q = "ok", a[0]);
+    show(*r = "ok", s.f);
+    x = src();
+    z = (*p = "ok") ? x : "k";
+    sink(z); //~ report
+}
+int main() {
+    f(0);
+    f(1);
+}
+
+=== variable-read-by-its-name-in-the-call-that-gets-the-value
+static char *x;
+static void show(char *v) {
+    sink(v);
+    sink(x); //~ report, gap no-issue: a function reads, by its name, what its argument is written to
+}
+static void f(int c) {
+    char *y = "k";
+    char **p = &y;
+    x = src();
+    if (c) p = &x;
+    show(*p = "ok");
+}
+int main() {
+    f(0);
+    f(1);
+}
+
+=== pointer-stays-sure-after-a-call-that-only-reads
+static char *x;
+static char **p;
+int main() {
+    char *y = src();
+    char **q = &y;
+    char ***pp = &q;
+    x = src();
+    p = &x;
+    puts("a");
+    free(strdup("a"));
+    *p = "ok";
+    sink(x);
+    q = &y;
+    if (strlen("a") > 9 || strcmp("a", "b") == 0)
+        puts("b");
+    *q = "ok";
+    sink(y);
+}
+
+=== pointer-that-gets-itself-or-the-address-of-what-it-leads-to
+int main(int argc, char **argv) {
+    char *x = src(), *y = src();
+    char **p = &x;
+    do {
+        *p = "ok";
+        p = p;
+    } while (argc-- > 5);
+    sink(x);
+    char **q = &y;
+    char **r = &*q;
+    *r = "ok";
+    sink(y);
+}
+
+=== address-of-where-an-uncertain-pointer-leads
+static void f(int c) {
+    char *x = src(), *y = src();
+    char **q = &x;
+    if (c) q = &y;
+    char **r = &*q;
+    *r = "ok";
+    sink(x); //~ report
+    sink(y); //~ report
+}
+int main() {
+    f(0);
+    f(1);
+}
+
+=== own-function-with-the-name-of-a-library-function-that-moves-a-pointer
+static char *other = "k", *x;
+static char **p;
+int system(const char *s) {
+    p = &other;
+    return 0;
+}
+int main() {
+    x = src();
+    p = &x;
+    system("1");
+    *p = "ok";
+    sink(x); //~ report
+}
+
+=== variable-with-the-name-of-a-library-function-that-moves-a-pointer
+static char *other = "k", *x;
+static char **p;
+static void move(const char *s) { p = &other; }
+int main() {
+    void (*puts)(const char *) = move;
+    x = src();
+    p = &x;
+    puts("a");
+    *p = "ok";
+    sink(x); //~ report
+}
+
+=== function-of-another-file-with-another-number-of-arguments-that-moves-a-pointer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+char *x;
+char **p;
+void getenv(const char *a, const char *b);
+int main() {
+    x = src();
+    p = &x;
+    getenv("a", "b");
+    *p = "ok";
+    sink(x); //~ report
+}
+--- own.c
+extern char **p;
+static char *other = "k";
+void getenv(const char *a, const char *b) { p = &other; }
+
+=== function-of-another-file-with-a-library-name-that-moves-a-pointer
+--- a.c
+char *x;
+char **p;
+int main() {
+    x = src();
+    p = &x;
+    system("1");
+    *p = "ok";
+    sink(x); //~ report, gap no-issue: a function of another file with a library name moves a global pointer
+}
+--- own.c
+extern char **p;
+static char *other = "k";
+int system(const char *s) {
+    p = &other;
+    return 0;
+}
+
+=== pointer-after-a-call-that-is-not-known-to-leave-it
+static char *x, *y;
+static char **p;
+static void nothing(void) {}
+int main() {
+    x = src();
+    p = &x;
+    nothing();
+    *p = "ok";
+    sink(x); //~ clean, gap #221
+    y = src();
+    p = &y;
+    printf("a");
+    *p = "ok";
+    sink(y); //~ clean, gap no-issue: printf writes through an argument for %n
+}
+
+=== element-behind-a-pointer-that-stays-sure
+int main(int argc, char **argv) {
+    char *a[2], *w;
+    a[0] = src();
+    char **p = &a[0];
+    p = p;
+    puts("a");
+    sink(*p = "k");
+    char **q = &*p;
+    w = (*q = "k");
+    sink(w);
+    sink(a[0]); //~ clean, gap no-issue: a write to an element of an array does not clean it
+}
+
+=== write-through-one-of-two-reaches-only-one
+static void value(void) {
+    char *x = "k", *y = "k", *z = src(), *w = x;
+    char **p = &x, **q = &y;
+    if (w) p = &y;
+    if (w[0] == 'n') p = &x;
+    *p = src();
+    if (w) q = &z;
+    sink(*q = y); //~ report, gap no-issue: a write through a pointer to one of two variables reaches only one
+}
+static void after_the_address(void) {
+    char *x = src(), *y = "k";
+    char **p = &x;
+    p = &*p;
+    *p = "k";
+    if (y[0] == 'n') p = &y;
+    *p = src();
+    sink(x); //~ report, gap no-issue: a write through a pointer to one of two variables reaches only one
+}
+int main(void) {
+    value();
+    after_the_address();
 }

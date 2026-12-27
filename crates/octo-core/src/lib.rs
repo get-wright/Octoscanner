@@ -32,7 +32,9 @@ pub use ir::{
     RvalKind, ScopeInfo, SecondNames, SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase,
     is_result_number, without_std_prefix,
 };
-pub use library::{c_function_arguments, cpp_function_arguments, may_take, passes_more};
+pub use library::{
+    c_function_arguments, cpp_function_arguments, may_take, only_reads, passes_more,
+};
 pub use names::{FullName, ImportedNames, ImportedNamesBuilder, NameId, NameUse};
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,

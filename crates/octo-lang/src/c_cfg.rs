@@ -11,14 +11,14 @@ use crate::c_family::{
     is_cast_to_characters, is_declaration, is_unary, joined, partly_written, without_casts,
 };
 use crate::c_lower::type_property_inputs;
-use crate::c_pointers::{FollowedWrites, keep_if_uncertain};
+use crate::c_pointers::{Seen, keep_if_uncertain};
 use crate::chain::{not_followed, written_through};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
     FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
     LoopKind, Lval, LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
-    SymbolId, SymbolInfo, TempId, Terminator, VarBase,
+    SymbolId, SymbolInfo, TempId, Terminator, VarBase, only_reads,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -29,6 +29,13 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     let mut resolver = CSymbolResolver::new(ast);
     let mod_scope = resolver.push_scope(None, true, None);
     let root_children = ast.child_ids(ast.root).to_vec();
+    let definitions = root_children
+        .iter()
+        .filter(|&&id| ast.node(id).kind == AstNodeKind::FunctionDef);
+    let name_of = |&kid| find_fn_declarator(ast, kid).and_then(|(name, _)| name);
+    resolver.functions = definitions
+        .filter_map(|&id| ast.child_ids(id).iter().find_map(name_of))
+        .collect();
 
     // Collect top-level global variable declarations (and file-scope function-pointer initializers).
     let mut global_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>> = FxHashMap::default();
@@ -350,6 +357,8 @@ struct CSymbolResolver<'a> {
     frames: Vec<CScopeFrame>,
     module_scope: ScopeId,
     pointees: Pointees<'a>,
+    /// The functions that the file defines.
+    functions: FxHashSet<String>,
 }
 
 impl<'a> CSymbolResolver<'a> {
@@ -360,6 +369,7 @@ impl<'a> CSymbolResolver<'a> {
             frames: Vec::new(),
             module_scope: ScopeId(0),
             pointees: Pointees::new(ast),
+            functions: FxHashSet::default(),
         }
     }
 
@@ -501,7 +511,8 @@ struct CCfgBuilder<'a, 'r> {
     /// The aliases that were followed for the target of the current assignment, each with what it
     /// stands for.
     followed: Vec<(VarBase, Lval)>,
-    followed_writes: FollowedWrites,
+    /// What the pass over the finished graph needs.
+    seen: Seen,
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
     written_through: std::collections::BTreeSet<SymbolId>,
     unreached: Vec<ByteSpan>,
@@ -557,7 +568,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             global_vars,
             addr_of: FxHashMap::default(),
             followed: Vec::new(),
-            followed_writes: FollowedWrites::default(),
+            seen: Seen::default(),
             indirect_call_targets: BTreeMap::new(),
             written_through: Default::default(),
             unreached: Vec::new(),
@@ -701,7 +712,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             nesting: Default::default(),
             unreached: self.unreached,
         };
-        keep_if_uncertain(self.ast, &mut cfg, &self.followed_writes);
+        let (id, temp) = (&mut self.next_instr_id, &mut self.next_temp_id);
+        keep_if_uncertain(self.ast, &mut cfg, &self.seen, id, temp);
         cfg
     }
 
@@ -889,14 +901,17 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     let dst = Lval::local(sym, Some(ident), self.node_origin(ident));
                     let rhs_node = ak[1];
                     self.track_assignment_side_effects(&dst, rhs_node);
+                    let followed_before = self.followed.len();
                     let src = self.lower_expr(rhs_node);
-                    self.push_instr(
+                    let followed_in_value = self.followed[followed_before..].to_vec();
+                    let write = self.push_instr(
                         Some(item),
                         self.node_origin(item),
                         true,
                         false,
                         IlInstrKind::Assign { dst, src },
                     );
+                    self.see_address(write, rhs_node, followed_in_value);
                 }
             } else if item_node.kind == AstNodeKind::Container
                 && item_node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
@@ -915,7 +930,9 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         }
         let origin = self.node_origin(id);
         let rhs_node = kids[1];
+        let followed_before = self.followed.len();
         let rhs_val = self.lower_expr(rhs_node);
+        let followed_in_value = self.followed[followed_before..].to_vec();
         // `*p++ = v` also moves `p`.
         if let Some(&pointer) = self.ast.child_ids(kids[0]).first()
             && let pointer = without_casts(self.ast, pointer)
@@ -951,9 +968,20 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let write = IlInstrKind::Assign { dst, src };
         let write = self.push_instr(Some(id), origin, true, false, write);
         if is_plain && !is_part && !followed.is_empty() {
-            self.followed_writes.insert(write, followed);
+            self.seen.writes.insert(write, followed);
+        }
+        if is_plain {
+            self.see_address(write, rhs_node, followed_in_value);
         }
         val
+    }
+
+    /// Notes that the instruction `write` assigns `&*q`: it was lowered as `&x`, which it is for as
+    /// long as each of `followed`, what was followed to get there, still holds.
+    fn see_address(&mut self, write: IlNodeId, value: AstNodeId, followed: Vec<(VarBase, Lval)>) {
+        if is_address_of_pointee(self.ast, value) && !followed.is_empty() {
+            self.seen.addresses.insert(write, followed);
+        }
     }
 
     /// The place that an assignment of `value` to `target` writes to, and whether what was there
@@ -1677,6 +1705,17 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if let Some(targets) = bound_targets {
             self.indirect_call_targets.insert(instr_id, targets);
         }
+        // Neither a variable nor a function of this file, so the library's function if the name
+        // and the number of arguments are of one.
+        let name = self.ast.node_text(callee_id);
+        if self.ast.node(callee_id).kind == AstNodeKind::Identifier
+            && !self.resolver.is_non_module_local(self.scope, name)
+            && !self.global_vars.contains(name)
+            && !self.resolver.functions.contains(name)
+            && only_reads(name, kids.len() - 1)
+        {
+            self.seen.reading_calls.insert(instr_id);
+        }
 
         Rval::new(Some(id), origin, RvalKind::Var(dst))
     }
@@ -1689,6 +1728,17 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         };
         self.fn_ptrs.get(&key).cloned()
     }
+}
+
+/// Whether `id` is `&*q`, which is `q`.
+fn is_address_of_pointee(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let operand = |id: AstNodeId, op| {
+        let id = without_casts(ast, id);
+        let &inner = ast.child_ids(id).first()?;
+        is_unary(ast, id, op).then_some(without_casts(ast, inner))
+    };
+    let pointer = operand(id, "&").and_then(|it| operand(it, "*"));
+    pointer.is_some_and(|it| ast.node(it).kind == AstNodeKind::Identifier)
 }
 
 fn unwrap_deref(ast: &NormalizedAst, id: AstNodeId) -> AstNodeId {

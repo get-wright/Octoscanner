@@ -1,11 +1,11 @@
 //! Which variable a pointer of a C function points to, at each place of its finished control-flow
 //! graph.
 
-use crate::c_family::{is_declaration, is_unary, joined, without_casts};
+use crate::c_family::{is_declaration, is_unary, without_casts};
 use crate::chain::subtree;
 use octo_core::{
-    AstNodeId, AstNodeKind, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, Lval, LvalOffset,
-    NormalizedAst, Rval, RvalKind, VarBase,
+    AstNodeId, AstNodeKind, BasicBlock, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, Lval,
+    LvalOffset, NormalizedAst, Rval, RvalKind, TempId, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,51 +14,162 @@ use std::collections::{BTreeMap, BTreeSet};
 /// pointers that it goes through and the place that each was taken to point to.
 pub(crate) type FollowedWrites = FxHashMap<IlNodeId, Vec<(VarBase, Lval)>>;
 
-/// Keeps what was in the target of each of `writes` whose pointer may point elsewhere.
+/// What the lowering of a function saw that its finished graph does not show.
+#[derive(Default)]
+pub(crate) struct Seen {
+    pub(crate) writes: FollowedWrites,
+    /// The assignments `p = &*q` that were lowered as `p = &x`, each with `q` and its `x`.
+    pub(crate) addresses: FollowedWrites,
+    /// The calls of library functions that change no variable.
+    pub(crate) reading_calls: FxHashSet<IlNodeId>,
+}
+
+/// Keeps what was in the target of each write whose pointer may point elsewhere.
 pub(crate) fn keep_if_uncertain(
     ast: &NormalizedAst,
     cfg: &mut FunctionCfg,
-    writes: &FollowedWrites,
+    seen: &Seen,
+    next_id: &mut u32,
+    next_temp: &mut u32,
 ) {
-    if writes.is_empty() {
+    if seen.writes.is_empty() {
         return;
     }
     let mut uncertain = FxHashSet::default();
-    let function = Function::new(ast, writes);
+    let function = Function::new(ast, seen);
     for (block, pointers) in cfg.blocks.iter().zip(function.pointers_at_start(cfg)) {
         let Some(mut pointers) = pointers else {
             continue;
         };
         for instr in &block.instrs {
-            if writes.contains_key(&instr.id) && !function.is_sure(instr, &pointers) {
+            let through = seen.writes.get(&instr.id);
+            if through.is_some_and(|through| !is_sure(through, &pointers)) {
                 uncertain.insert(instr.id);
             }
             function.follow(instr, &mut pointers);
         }
     }
     for block in &mut cfg.blocks {
-        let mut assigned: FxHashMap<AstNodeId, Rval> = FxHashMap::default();
-        for instr in &mut block.instrs {
-            let (values, is_call) = match &mut instr.kind {
-                IlInstrKind::Assign { src, .. } => (std::slice::from_mut(src), false),
-                IlInstrKind::Call(call) => (&mut call.args[..], true),
-                IlInstrKind::Opaque { inputs, .. } => (&mut inputs[..], false),
-            };
-            for value in values {
-                // The value of `*p = v` is `v`. A call may write to what it gets, but not to `"v"`.
-                if let Some(new) = value.origin_ast.and_then(|id| assigned.get(&id))
-                    && (!is_call || matches!(new.kind, RvalKind::Literal))
-                {
-                    *value = new.clone();
-                }
+        keep_old_values(block, &uncertain, next_id, next_temp);
+    }
+}
+
+/// Lets the target `x` of each write in `uncertain` keep what it held. The write stays `x = v` for
+/// as long as its value is used, so that the value is `v`, as is what a rule says of the
+/// assignment. After that `x` gets back what it held as well.
+fn keep_old_values(
+    block: &mut BasicBlock,
+    uncertain: &FxHashSet<IlNodeId>,
+    next_id: &mut u32,
+    next_temp: &mut u32,
+) {
+    let mut before: FxHashMap<usize, IlInstr> = FxHashMap::default();
+    let mut after: FxHashMap<usize, Vec<IlInstr>> = FxHashMap::default();
+    for at in 0..block.instrs.len() {
+        let instr = &block.instrs[at];
+        if !uncertain.contains(&instr.id) {
+            continue;
+        }
+        let (IlInstrKind::Assign { dst, src }, Some(write)) = (&instr.kind, instr.origin_ast)
+        else {
+            continue;
+        };
+        let (place, value, origin) = (dst.clone(), src.clone(), instr.origin);
+        let reads_value = |instr: &IlInstr| {
+            let mut reads = false;
+            instr
+                .kind
+                .for_each_read(&mut |value, _| reads |= value.origin_ast == Some(write));
+            reads
+        };
+        let last = block.instrs.iter().rposition(reads_value);
+        let last = last.map_or(at, |last| last.max(at));
+        // A write to an element replaces nothing, so `x` keeps what it held, and does not hold
+        // `v` alone: `v` goes where the value is read. A call may write to what it gets, but not
+        // to `"v"`.
+        if place.offsets.contains(&LvalOffset::DynamicIndex) {
+            for instr in &mut block.instrs[at + 1..=last] {
+                let is_call = matches!(instr.kind, IlInstrKind::Call(_));
+                let is_given = !is_call || matches!(value.kind, RvalKind::Literal);
+                for_each_value(&mut instr.kind, &mut |read| {
+                    if is_given && read.origin_ast == Some(write) {
+                        *read = value.clone();
+                    }
+                });
             }
-            if uncertain.contains(&instr.id)
-                && let (IlInstrKind::Assign { dst, src }, Some(id)) =
-                    (&mut instr.kind, instr.origin_ast)
-            {
-                assigned.insert(id, src.clone());
-                *src = joined(ast, id, dst, src.clone());
+            continue;
+        }
+        let old = Lval::temp(TempId(*next_temp), None, origin);
+        *next_temp += 1;
+        // Until then `x` holds `v` alone, so what reads it by name reads the old value too.
+        for instr in &mut block.instrs[at + 1..=last] {
+            for_each_value(&mut instr.kind, &mut |value| {
+                read_old_as_well(value, write, &place, &old);
+            });
+        }
+        let mut helper = |dst: Lval, src: Rval| {
+            *next_id += 1;
+            IlInstr {
+                id: IlNodeId(*next_id - 1),
+                origin_ast: None,
+                origin,
+                is_statement_step: false,
+                is_synthetic: true,
+                kind: IlInstrKind::Assign { dst, src },
             }
+        };
+        let read = |place: &Lval| Rval::new(None, origin, RvalKind::Var(place.clone()));
+        before.insert(at, helper(old.clone(), read(&place)));
+        let both = RvalKind::Binary(Box::new(read(&old)), Box::new(read(&place)));
+        let both = Rval::new(None, origin, both);
+        after.entry(last).or_default().push(helper(place, both));
+    }
+    if before.is_empty() {
+        return;
+    }
+    for (at, instr) in std::mem::take(&mut block.instrs).into_iter().enumerate() {
+        block.instrs.extend(before.remove(&at));
+        block.instrs.push(instr);
+        block.instrs.extend(after.remove(&at).into_iter().flatten());
+    }
+}
+
+/// Calls `change` with each value that `instr` reads.
+fn for_each_value(instr: &mut IlInstrKind, change: &mut impl FnMut(&mut Rval)) {
+    match instr {
+        IlInstrKind::Assign { src, .. } => change(src),
+        IlInstrKind::Call(call) => call.args.iter_mut().for_each(change),
+        IlInstrKind::Opaque { inputs, .. } => inputs.iter_mut().for_each(change),
+    }
+}
+
+/// Makes each read of `place` in `value` read `old` as well, unless it is the value of the
+/// assignment `write` itself.
+fn read_old_as_well(value: &mut Rval, write: AstNodeId, place: &Lval, old: &Lval) {
+    if value.origin_ast == Some(write) {
+        return;
+    }
+    let in_value = |value: &mut Rval| read_old_as_well(value, write, place, old);
+    match &mut value.kind {
+        // The place, a part of it, or the whole that it is a part of.
+        RvalKind::Var(read)
+            if read.base == place.base
+                && (read.offsets.starts_with(&place.offsets)
+                    || place.offsets.starts_with(&read.offsets)) =>
+        {
+            let was = Rval::new(value.origin_ast, value.origin, RvalKind::Var(old.clone()));
+            // The place comes first: that is where a call that gets the value writes to.
+            let now = Box::new(value.clone());
+            value.kind = RvalKind::Binary(now, Box::new(was));
+        }
+        RvalKind::Var(_) | RvalKind::Literal => {}
+        RvalKind::Unary(inner) => in_value(inner),
+        RvalKind::Binary(left, right) => {
+            in_value(left);
+            in_value(right);
+        }
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
+            items.iter_mut().for_each(in_value);
         }
     }
 }
@@ -97,6 +208,12 @@ impl<'a> Target<'a> {
         })
     }
 
+    /// Whether it is an element of an array, which no write replaces. Being sure of one only
+    /// changes what the value of a write is: it reads the element, which has what it had.
+    fn is_element(&self) -> bool {
+        self.offsets.contains(&LvalOffset::DynamicIndex)
+    }
+
     /// Whether an assignment to `place` moves a pointer that leads here.
     fn is_moved_with(&self, place: &Lval) -> bool {
         self.behind.is_some_and(|len| len >= place.offsets.len())
@@ -129,17 +246,18 @@ struct Pointers<'a> {
 
 struct Function<'a> {
     ast: &'a NormalizedAst,
-    writes: &'a FollowedWrites,
-    /// The pointers that `writes` go through.
+    seen: &'a Seen,
+    /// The pointers that the writes and addresses go through.
     pointers: FxHashSet<VarBase>,
 }
 
 impl<'a> Function<'a> {
-    fn new(ast: &'a NormalizedAst, writes: &'a FollowedWrites) -> Self {
-        let pointers = writes.values().flatten().map(|&(pointer, _)| pointer);
+    fn new(ast: &'a NormalizedAst, seen: &'a Seen) -> Self {
+        let followed = seen.writes.values().chain(seen.addresses.values());
+        let pointers = followed.flatten().map(|&(pointer, _)| pointer);
         Self {
             ast,
-            writes,
+            seen,
             pointers: pointers.collect(),
         }
     }
@@ -178,17 +296,6 @@ impl<'a> Function<'a> {
         at_start
     }
 
-    /// Whether each pointer that the write `instr` goes through surely points to where it was taken to.
-    fn is_sure(&self, instr: &IlInstr, pointers: &Pointers) -> bool {
-        let through = self.writes.get(&instr.id);
-        through.is_some_and(|through| {
-            through.iter().all(|(pointer, place)| {
-                let target = pointers.targets.get(pointer);
-                target.is_some_and(|it| it.base == place.base && it.offsets == place.offsets)
-            })
-        })
-    }
-
     fn follow<'c>(&self, instr: &'c IlInstr, pointers: &mut Pointers<'c>) {
         let ast = self.ast;
         instr.kind.for_each_read(&mut |value, place| {
@@ -199,24 +306,42 @@ impl<'a> Function<'a> {
         });
         let (dst, src) = match &instr.kind {
             IlInstrKind::Assign { dst, src } => (dst, src),
-            IlInstrKind::Call(_) => return pointers.forget_unseen(),
+            IlInstrKind::Call(_) => {
+                return pointers.forget_unseen(self.seen.reading_calls.contains(&instr.id));
+            }
             IlInstrKind::Opaque { .. } => return pointers.targets.clear(),
         };
+        // `p = p` moves nothing.
+        let is_itself = |it: &Lval| it.base == dst.base && it.offsets == dst.offsets;
+        let target = pointers.targets.get(&dst.base);
+        if matches!(&src.kind, RvalKind::Var(it) if is_itself(it))
+            && !target.is_some_and(Target::is_element)
+        {
+            return;
+        }
+        // `p = &*q` goes where `q` goes, if that is known.
+        let through_q = self.seen.addresses.get(&instr.id);
+        let of_q = through_q
+            .filter(|through| is_sure(through, pointers))
+            .and_then(|through| pointers.targets.get(&through.first()?.0).cloned())
+            .filter(|target| !target.is_element());
         let assigned = instr.origin_ast.and_then(|id| ast.child_ids(id).first());
         let is_through_pointer = assigned.is_some_and(|&it| leads_through_pointer(ast, it));
-        let may_go_elsewhere = is_through_pointer && !self.is_sure(instr, pointers);
+        let through = self.seen.writes.get(&instr.id);
+        let may_go_elsewhere =
+            is_through_pointer && !through.is_some_and(|through| is_sure(through, pointers));
         pointers.targets.retain(|pointer, target| {
             let is_assigned = *pointer == dst.base && dst.offsets.is_empty();
             !is_assigned && !target.is_moved_with(dst)
         });
         if may_go_elsewhere {
-            pointers.forget_unseen();
+            pointers.forget_unseen(false);
         } else if instr.origin_ast.is_some_and(|id| is_static(ast, id)) {
             // It has this value only in the first call.
             pointers.exposed.insert(dst.base);
         } else if dst.offsets.is_empty()
             && self.pointers.contains(&dst.base)
-            && let Some(target) = Target::of(ast, src)
+            && let Some(target) = of_q.or_else(|| Target::of(ast, src))
         {
             pointers.targets.insert(dst.base, target);
         }
@@ -240,16 +365,28 @@ impl Pointers<'_> {
         both
     }
 
-    /// Forgets what other code, or a write through a pointer, may move without naming it.
-    fn forget_unseen(&mut self) {
+    /// Forgets what other code, or a write through a pointer, may move without naming it. A call
+    /// that only reads moves nothing.
+    fn forget_unseen(&mut self, is_only_read: bool) {
         let is_open =
             |var: &VarBase| matches!(var, VarBase::Global(_)) || self.exposed.contains(var);
         self.targets.retain(|pointer, target| {
+            if is_only_read && !target.is_element() {
+                return true;
+            }
             let behind = target.behind;
             let may_lead_elsewhere = behind.is_some_and(|len| len > 0 || is_open(&target.base));
             !is_open(pointer) && !may_lead_elsewhere
         });
     }
+}
+
+/// Whether each pointer of `through` surely points to where it was taken to.
+fn is_sure(through: &[(VarBase, Lval)], pointers: &Pointers) -> bool {
+    through.iter().all(|(pointer, place)| {
+        let target = pointers.targets.get(pointer);
+        target.is_some_and(|it| it.base == place.base && it.offsets == place.offsets)
+    })
 }
 
 /// The blocks that can be reached from `entry`, each before those that follow it, apart from the way
