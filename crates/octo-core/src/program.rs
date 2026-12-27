@@ -133,14 +133,21 @@ pub struct CallSiteMeta {
     pub self_args: SelfArgs,
 }
 
+impl SelfArgs {
+    /// That of the target at `at`.
+    pub fn of(&self, at: usize) -> SelfArg {
+        match self {
+            Self::All(self_arg) => *self_arg,
+            Self::Each(self_args) => self_args[at],
+        }
+    }
+}
+
 impl CallSiteMeta {
     /// The targets of the call, each with what it gets for `self`.
     pub fn bound_targets(&self) -> impl Iterator<Item = (FuncId, SelfArg)> + '_ {
         let targets = self.resolution.targets().iter().enumerate();
-        targets.map(|(at, &target)| match &self.self_args {
-            SelfArgs::All(self_arg) => (target, *self_arg),
-            SelfArgs::Each(self_args) => (target, self_args[at]),
-        })
+        targets.map(|(at, &target)| (target, self.self_args.of(at)))
     }
 }
 

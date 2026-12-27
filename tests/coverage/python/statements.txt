@@ -1189,3 +1189,46 @@ def main():
                 run(flag)
             except AssertionError:
                 pass
+
+=== assert-false-under-with-leaves-the-names-before
+import contextlib
+def loud(v):
+    sink(v) #~ report
+def main():
+    f = loud
+    with contextlib.suppress(AssertionError):
+        assert False
+    f(src())
+
+=== assert-false-under-with-in-a-module
+import contextlib
+def loud(v):
+    sink(v) #~ report
+f = loud
+with contextlib.suppress(AssertionError):
+    assert 0, "never"
+f(src())
+
+=== assert-false-under-with-in-a-class-body
+import contextlib
+def loud(v):
+    sink(v) #~ report
+class A:
+    show = staticmethod(loud)
+    with contextlib.suppress(AssertionError):
+        assert False
+def main():
+    A.show(src())
+
+=== if-true-under-with-leaves-the-names-before
+import contextlib
+def loud(v):
+    sink(v) #~ report
+def risky():
+    raise KeyError
+def main():
+    f = loud
+    with contextlib.suppress(KeyError):
+        if True:
+            return risky()
+    f(src())

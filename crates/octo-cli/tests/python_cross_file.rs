@@ -632,3 +632,39 @@ def handle(req):
     assert_eq!(findings[0]["file"], "helpers.py");
     assert_eq!(findings[0]["rule"], "cmd-injection");
 }
+
+/// What is assigned to `Class.name` elsewhere is not followed. A lambda and `classmethod(f)` of the
+/// body are, and a call through the class may still run something else: it keeps its note, and what
+/// it is given.
+#[test]
+fn a_call_through_the_class_of_a_value_may_run_something_else() {
+    let dir = TempDir::new("class_value");
+    let rules = dir.write("rules.yaml", CORE_RULES);
+    dir.write(
+        "a.py",
+        r#"
+def k(cls, v):
+    return "k"
+
+class A:
+    show = lambda v: "k"
+    step = classmethod(k)
+
+def same(v):
+    return v
+
+def main():
+    A.show = A.step = same
+    os.system(A.show(get_user_input()))
+    os.system(A.step(get_user_input()))
+    x = A.show(get_user_input())
+"#,
+    );
+
+    let (_, val) = scan_json(&rules, &dir.0, &["--report-lost-taint"]);
+    assert_eq!(val["findings"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        val["completeness"]["summary"]["precision_gap"]["DYNAMIC_DISPATCH_OR_REFLECTION"],
+        1
+    );
+}
