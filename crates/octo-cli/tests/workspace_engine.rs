@@ -2981,7 +2981,7 @@ fn an_edited_function_with_a_library_name_matches_cold_scan() {
     // Either function may be meant.
     let converting = "void strcpy(const std::string &a, const std::string &b) {}";
     let edits = [
-        // Another file defines it: either may be meant, so there is what both do.
+        // Defined in another file: the call may mean either, so both sinks report.
         (own, 2, 0),
         (hidden, 1, 0),
         (unfit, 1, 1),
@@ -3020,6 +3020,23 @@ fn an_edited_function_with_a_library_name_matches_cold_scan() {
                 &["--report-lost-taint"],
             );
         }
+        // Defined in the file of the call: that one alone, which does nothing.
+        adapter.write(&own_file, "");
+        adapter.write(&main_file, format!("{hidden}\n{main}"));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(
+            result.report.findings.len(),
+            0,
+            "{language}: in the same file"
+        );
+        assert_matches_cold(
+            hidden,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
     }
 }
 

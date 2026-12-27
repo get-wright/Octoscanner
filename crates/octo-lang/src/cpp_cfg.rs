@@ -3953,7 +3953,7 @@ fn writes_part_of(ast: &NormalizedAst, function: AstNodeId, name: &str) -> bool 
 }
 
 /// Whether a variable is declared by reference (`T& x`, `char*& x`).
-fn is_reference_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
+pub(crate) fn is_reference_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let n = ast.node(id);
     let is_declarator = n.kind == AstNodeKind::Container
         && n.detail == AstNodeDetail::Container(ContainerKind::DeclPointer);

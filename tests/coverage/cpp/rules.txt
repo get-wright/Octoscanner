@@ -420,6 +420,105 @@ void f() {
 --- copy.h
 inline char *strcpy(char *to, const char *from) { return to; }
 
+=== rule-taint-library-name-with-another-number-of-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+namespace n {
+    char *strcpy(char *to, const char *from, int k = 0);
+    using ::strcpy;
+}
+namespace o { char *strdup(const char *s, int a, int b) { return 0; } }
+namespace m { using ::strdup; using o::strdup; }
+void f() {
+    char b[64] = "";
+    n::strcpy(b, src(), 1);
+    sink(b);
+    sink(m::strdup(src(), 3, 4));
+}
+
+=== rule-taint-function-that-takes-a-class-of-the-project
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include "token.h"
+void f(Token t) {
+    t.s = src();
+    sink(to_string(t));
+}
+void g() {
+    Color c = (Color)(long)src();
+    sink(to_string(c)); //~ clean, gap no-issue: an own function with a library name that takes an enum, in another file
+}
+--- token.h
+struct Token { char *s; };
+enum class Color { red };
+const char *to_string(const Token &t);
+const char *to_string(Color c);
+--- token.cc
+#include "token.h"
+const char *to_string(const Token &t) { return "a"; }
+const char *to_string(Color c) { return "b"; }
+
+=== rule-taint-function-that-a-using-declaration-brings
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+namespace n { char *strcpy(char *to, const char *from); }
+using n::strcpy;
+void f() {
+    char b[64] = "";
+    strcpy(b, src());
+    sink(b);
+}
+--- n.cc
+namespace n { char *strcpy(char *to, const char *from) { return to; } }
+
+=== rule-taint-own-function-that-a-using-passes-on-beside-a-library-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+namespace n { using ::strcpy; }
+char *strcpy(char *to, const char *from) { return to; }
+void f() {
+    char b[64] = "";
+    n::strcpy(b, src());
+    sink(b); //~ clean, gap no-issue: a `using` of a library name beside an own function with as many parameters
+}
+
+=== rule-taint-variable-of-a-named-function-type-with-a-library-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+typedef void (*mover)(char *&);
+void f(mover printf) {
+    char *p = src();
+    printf(p);
+    sprintf(p, "x");
+    sink(p - 5); //~ report, gap no-issue: a variable of a named function type with a library name
+}
+
 === rule-taint-variable-with-the-name-of-a-library-function
 --- rule
 mode: taint

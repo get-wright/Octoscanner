@@ -43,7 +43,8 @@ pub enum CallResolution {
     /// into callee sinks and direct side effects while ignoring return values.
     FireAndForget(Vec<FuncId>),
     /// Targets found through an `#include` that was not found, by a guess of which scanned file it
-    /// means, or through a variable that may hold something else. Unless the guess is `certain`,
+    /// means, or through a variable that may hold something else; or definitions of a library
+    /// function's name outside the file and its headers. Unless the guess is `certain`,
     /// the call may also go to code outside the project, and then behaves like an unresolved one
     /// as well. Without targets, it may mean a function of the project, but none that is known fits.
     Guessed { targets: Vec<FuncId>, certain: bool },

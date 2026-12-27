@@ -556,6 +556,71 @@ void f(void) {
 --- copy.h
 char *strcpy(char *to, const char *from) { return to; }
 
+=== rule-taint-library-name-with-another-number-of-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+struct q { int n; };
+int read(struct q *, int);
+void f(struct q *x) {
+    sink(read(x, src()));
+}
+--- q.c
+struct q { int n; };
+int read(struct q *p, int v) { return 0; }
+
+=== rule-taint-library-name-of-an-own-function-that-takes-as-many
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+struct q { int n; };
+int read(struct q *, int, int);
+void f(struct q *x) {
+    sink(read(x, src(), 1)); //~ clean, gap no-issue: an own function with a library name and as many parameters, in another file
+}
+--- q.c
+struct q { int n; };
+int read(struct q *p, int v, int w) { return 0; }
+
+=== rule-taint-library-function-that-the-list-does-not-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    sink(strtok(src(), ",")); //~ report, gap no-issue: a stub of a library function that the list does not name
+}
+--- tests/stub.c
+char *strtok(char *s, const char *d) { return 0; }
+
+=== rule-taint-library-function-that-fills-a-buffer-with-a-stub
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    char b[9];
+    sprintf(b, "%s", src());
+    sprintf(b, "x");
+    sink(b); //~ clean, gap no-issue: a stub in another file may not replace the whole buffer
+}
+--- tests/stub.c
+int sprintf(char *to, const char *format, ...) { return 0; }
+
 === rule-taint-source-without-side-effect-is-clean-after
 --- rule
 mode: taint

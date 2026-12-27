@@ -20,7 +20,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
-    OriginSpan, PathExistenceProbe, ProgramModel, SelfArg, without_std_prefix,
+    OriginSpan, PathExistenceProbe, ProgramModel, SelfArg, c_function_arguments,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
@@ -1257,9 +1257,10 @@ pub fn build_c_program_model_from_summaries(
     let resolve_c_name = |tu_file: FileId,
                           guess: &dyn Fn(&str) -> Option<Guess>,
                           name: &str,
-                          call_origin: OriginSpan,
+                          call: &CCallHint,
                           incomplete: &mut BTreeSet<IncompleteSiteKey>|
      -> Option<CallResolution> {
+        let call_origin = call.origin;
         // Step 1: Strictly TU-local `static` internal linkage (never visible across `.c` files!).
         if let Some(static_fids) = tu_static.get(&(tu_file, name.to_string())) {
             let mut targets = static_fids.clone();
@@ -1307,7 +1308,9 @@ pub fn build_c_program_model_from_summaries(
             // Neither the file nor a header of it defines this library function. The definition
             // may be a stub, or belong to another program of the scan.
             let is_of_unit = ext_defs.iter().any(|&(unit, ..)| unit == tu_file);
-            return Some(if !is_of_unit && is_known_c_stdlib_fn(name) {
+            let is_library =
+                c_function_arguments(name).is_some_and(|takes| takes.contains(&call.arg_count));
+            return Some(if !is_of_unit && is_library {
                 CallResolution::Guessed {
                     targets,
                     certain: false,
@@ -1369,7 +1372,7 @@ pub fn build_c_program_model_from_summaries(
                             summary.file_id,
                             &guess,
                             target_name,
-                            call.origin,
+                            call,
                             &mut incomplete_set,
                         ) {
                             if matches!(res, CallResolution::PolymorphicMayTaint(_)) {
@@ -1465,19 +1468,10 @@ pub fn build_c_program_model_from_summaries(
 
                 // Case C: Direct named function call (`run_cmd(x)`).
                 if let Some(name) = &call.direct_name
-                    && let Some(mut resolution) = resolve_c_name(
-                        summary.file_id,
-                        &guess,
-                        name,
-                        call.origin,
-                        &mut incomplete_set,
-                    )
+                    && let Some(mut resolution) =
+                        resolve_c_name(summary.file_id, &guess, name, call, &mut incomplete_set)
                 {
-                    if let CallResolution::PolymorphicMayTaint(ref mut ts)
-                    | CallResolution::Guessed {
-                        targets: ref mut ts,
-                        ..
-                    } = resolution
+                    if let Some(ts) = resolution.targets_mut()
                         && ts.len() > max_poly
                     {
                         ts.truncate(max_poly);
@@ -1551,66 +1545,5 @@ pub(crate) fn unknown_callee_resolution(is_known_library_fn: bool) -> CallResolu
 /// Whether `callee`, if it is no function of the project, is a C library function whose effect is
 /// known: what a library model says, or only a result that depends on its arguments.
 pub(crate) fn is_known_c_stdlib_fn(callee: &str) -> bool {
-    matches!(
-        without_std_prefix(callee),
-        "system"
-            | "popen"
-            | "pclose"
-            | "puts"
-            | "fputs"
-            | "printf"
-            | "fprintf"
-            | "sprintf"
-            | "snprintf"
-            | "vprintf"
-            | "vfprintf"
-            | "vsprintf"
-            | "vsnprintf"
-            | "strcpy"
-            | "strncpy"
-            | "strcat"
-            | "strncat"
-            | "stpcpy"
-            | "stpncpy"
-            | "memcpy"
-            | "memmove"
-            | "memset"
-            | "memcmp"
-            | "strlen"
-            | "strcmp"
-            | "strncmp"
-            | "strchr"
-            | "strrchr"
-            | "strstr"
-            | "strdup"
-            | "strndup"
-            | "fopen"
-            | "freopen"
-            | "fclose"
-            | "fread"
-            | "fwrite"
-            | "fgets"
-            | "open"
-            | "close"
-            | "read"
-            | "write"
-            | "getenv"
-            | "malloc"
-            | "calloc"
-            | "realloc"
-            | "free"
-            | "exit"
-            | "_exit"
-            | "abort"
-            | "atoi"
-            | "atol"
-            | "strtol"
-            | "strtoul"
-            | "execl"
-            | "execle"
-            | "execlp"
-            | "execv"
-            | "execve"
-            | "execvp"
-    )
+    c_function_arguments(callee).is_some()
 }

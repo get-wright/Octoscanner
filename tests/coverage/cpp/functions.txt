@@ -1030,6 +1030,43 @@ int main() {
     sink(b); //~ report
 }
 
+=== own-function-named-like-a-library-function-that-moves-a-typedef
+typedef char *str;
+void strcpy(str &p) { p += 5; }
+int main() {
+    char *p = src();
+    strcpy(p);
+    sprintf(p, "x");
+    sink(p - 5); //~ report
+}
+
+=== own-function-named-like-a-library-function-that-moves-any-type
+template <class T> void free(T &p) { p += 5; }
+int main() {
+    char *p = src();
+    free(p);
+    sprintf(p, "x");
+    sink(p - 5); //~ report
+}
+
+=== own-function-named-like-a-library-function-that-only-reads
+#include <string>
+void puts(const std::string &s) { }
+int main() {
+    char *p = src();
+    puts(p);
+    std::sprintf(p, "x");
+    sink(p);
+}
+
+=== own-function-beside-a-library-name-with-a-source-of-unknown-type
+void strcpy(const char *t, int k) { }
+int main() {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report, gap no-issue: an own function with a library name and as many parameters, in the same file
+}
+
 === name-of-a-library-function-and-converted-arguments
 void strcpy(const std::string &a, int b, int c = 0) { sink(a); }
 struct Text { char *name; };
