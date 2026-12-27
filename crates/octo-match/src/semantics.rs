@@ -5,7 +5,7 @@
 
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, HoleKind, JumpKind,
-    LanguageId, LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind,
+    LanguageId, LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind, TypeForm,
     literal_matches, string_literal_parts,
 };
 use std::borrow::Cow;
@@ -679,10 +679,15 @@ pub(crate) fn is_searched(ast: &NormalizedAst, id: AstNodeId) -> bool {
     }
 }
 
+/// The length of an array in the type is an expression, and no part of it here.
 fn is_in_declared_type(ast: &NormalizedAst, id: AstNodeId) -> bool {
     use AstNodeKind::{Attribute, Container, Parameter, Parameters};
     let mut inner = id;
     while let Some(outer) = ast.node(inner).parent {
+        let is_array = detail_is(ast, outer, ContainerKind::PunctuatedType(TypeForm::Array));
+        if is_array && ast.child_ids(outer).first() == Some(&inner) {
+            return false;
+        }
         match ast.node(outer).kind {
             // What a type can consist of.
             Attribute | Container | Parameter | Parameters => inner = outer,

@@ -3223,6 +3223,22 @@ fn the_type_of_a_go_declaration_is_compared() {
 }
 
 #[test]
+fn the_length_in_a_go_array_type_is_searched_like_other_code() {
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nvar a [len(\"x\")]byte = b\nvar c [len(\"x\")]byte\nvar d map[[len(e)]f]g = h\n",
+        &[
+            ("len(...)", &[3, 4, 5]),
+            ("len(\"x\")", &[3, 4]),
+            ("\"x\"", &[3, 4]),
+            ("e", &[5]),
+            ("f", &[]),
+            ("g", &[]),
+        ],
+    );
+}
+
+#[test]
 fn a_qualified_cpp_name_is_its_last_part_in_the_others() {
     assert_each(
         LanguageId::Cpp,

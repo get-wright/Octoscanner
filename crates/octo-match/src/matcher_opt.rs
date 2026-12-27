@@ -224,11 +224,6 @@ impl FileIndex {
                 blocks.push(id);
             }
 
-            let is_matchable = is_searched(ast, id);
-            if needs_all_matchable && is_matchable {
-                all_matchable.push(id);
-            }
-
             if track_tokens && kind == AstNodeKind::Identifier {
                 let text = ast.slice(node.span);
                 if let Some(tid) = plan.token_id(text) {
@@ -240,6 +235,14 @@ impl FileIndex {
                 {
                     present_tokens.set(tid);
                 }
+            }
+
+            // What follows are the places where a pattern can match.
+            if !is_searched(ast, id) {
+                continue;
+            }
+            if needs_all_matchable {
+                all_matchable.push(id);
             }
 
             if needs_calls && is_call_node(kind) {
@@ -257,7 +260,6 @@ impl FileIndex {
                     call_buckets[b].record_call(ast, plan, &plan.call_buckets[b], id, args);
                 }
             } else if needs_kinds
-                && is_matchable
                 && kidx < AST_KIND_COUNT
                 && let Some(b) = plan.kind_buckets[kidx]
             {
@@ -276,7 +278,6 @@ impl FileIndex {
             }
             // `m.alias` may be `lib`, which rules write as an identifier.
             if needs_kinds
-                && is_matchable
                 && kind == AstNodeKind::Attribute
                 && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::Identifier)]
                 && ast
