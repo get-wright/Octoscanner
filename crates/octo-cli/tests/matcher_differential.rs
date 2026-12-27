@@ -3001,9 +3001,8 @@ fn known_differences_from_semgrep() {
     // Semgrep also reports lines 4 and 5: a `var` declaration as `=`, and the tuple return.
     let go = "package m\nfunc f() (int, int) {\n\tx = 1\n\tvar y = 1\n\treturn 1, 2\n}\n";
     assert_each(LanguageId::Go, go, &[("$X = 1", &[3]), ("return $X", &[])]);
-    // Semgrep reports nothing: the code has no `const` and no written type.
-    let typed = [("const $X = 1", &[4][..]), ("var $X int = 1", &[4])];
-    assert_each(LanguageId::Go, go, &typed);
+    // Semgrep reports nothing: the code has no `const`.
+    assert_each(LanguageId::Go, go, &[("const $X = 1", &[4])]);
     // Semgrep reports nothing.
     let types = "package m\nfunc f() {\n\tswitch x.(type) {\n\tcase *T:\n\t}\n\tswitch x.(type) {\n\tcase T:\n\t}\n}\n";
     let pointers = [
@@ -3205,6 +3204,33 @@ fn a_go_declaration_pattern_matches_each_line_of_a_grouped_declaration() {
             ("var (\n  $X = 2\n)", &[5]),
             ("$X := $V", &[15]),
             ("var $X = 6", &[]),
+        ],
+    );
+}
+
+#[test]
+fn the_type_of_a_go_declaration_is_compared() {
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nvar a int = 1\nvar b string = 1\nvar c = 1\n",
+        &[
+            ("var $X int = 1", &[3]),
+            ("var $X $T = 1", &[3, 4]),
+            ("var $X = 1", &[3, 4, 5]),
+        ],
+    );
+}
+
+#[test]
+fn a_qualified_cpp_name_is_its_last_part_in_the_others() {
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a::b::c(1);\n  a::b(1);\n  x = a::b;\n}\n",
+        &[
+            ("$O::c(...)", &[2]),
+            ("a::$F(...)", &[3]),
+            ("a::b", &[3, 4]),
+            ("b::c", &[]),
         ],
     );
 }
