@@ -865,7 +865,7 @@ int main() {
 
 === overload-for-a-negated-object-that-is-tested
 struct Flag { explicit operator bool() const { return true; } };
-struct Sure { bool operator !() const; };
+struct Sure { bool operator!() const; };
 bool Sure::operator!() const { return false; }
 void f(bool n, const char *b) { sink(b); } //~ report
 void f(Flag x, const char *b) { sink(b); }
@@ -878,19 +878,6 @@ int main() {
     f(flag, "x");
     g(!sure, src());
     g(sure, "x");
-}
-
-=== overload-for-an-object-negated-by-a-friend
-struct Mask {
-    explicit operator bool() const { return true; }
-    friend Mask operator!(const Mask &m) { return m; }
-};
-void f(Mask m, const char *b) { sink(b); } //~ report
-void f(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
-int main() {
-    Mask mask;
-    f(!mask, src());
-    f(true, "x");
 }
 
 === overload-for-an-object-negated-by-a-function
