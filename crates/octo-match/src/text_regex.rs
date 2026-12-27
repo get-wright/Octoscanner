@@ -160,13 +160,14 @@ fn split(source: &str) -> Vec<Part<'_>> {
     parts
 }
 
-/// Splits off the first character, or the escape that it starts. That is two characters, or all of
-/// `\x{...}`.
+/// Splits off the first character, or the escape that it starts. That is two characters, all of
+/// `\x{...}`, or `\x` with up to two digits.
 fn split_character(text: &str) -> (&str, &str) {
-    if text.starts_with(r"\x{")
-        && let Some(end) = text.find('}')
-    {
-        return text.split_at(end + 1);
+    if let Some(number) = text.strip_prefix(r"\x") {
+        let braces = number.find('}').filter(|_| number.starts_with('{'));
+        let is_digit = |c: &char| c.is_ascii_hexdigit();
+        let digits = || number.chars().take(2).take_while(is_digit).count();
+        return text.split_at(2 + braces.map_or_else(digits, |end| end + 1));
     }
     let length = if text.starts_with('\\') { 2 } else { 1 };
     let end = text.char_indices().nth(length);
@@ -181,7 +182,10 @@ fn rewrite((at, part): Part, ignores_case: bool) -> Result<String, Refused> {
         b'\\' => match ascii_class(part) {
             Some(class) => return Ok(format!("(?-i:{class})")),
             None if part == r"\b" => return Ok(r"(?-u:\b)".to_string()),
-            None => is_same_escape(part),
+            None => match same_escape(part) {
+                Some(escape) => return Ok(escape),
+                None => false,
+            },
         },
         // Not other look-around, back references, names, comments, or flags such as `x`.
         b'(' => {
@@ -227,20 +231,21 @@ fn rewrite_class((at, class): Part, ignores_case: bool) -> Result<String, Refuse
         }
         let (next, after) = split_character(rest);
         let set = ascii_class(next);
-        out += match set {
+        out += &match set {
             // The crate would start a range with the `[` of the set. PCRE2 refuses it.
             Some(_) if in_range => return refused(next, " as the end of a range"),
             // Without case, the crate would add two letters that are not ASCII.
             Some(_) if ignores_case && [r"\w", r"\W"].contains(&next) => {
                 return refused(next, " in a class together with `(?i)`");
             }
-            Some(set) => set,
-            None if next.starts_with('\\') && !is_same_escape(next) => {
-                return refused(next, " in a class");
-            }
+            Some(set) => set.to_string(),
+            None if next.starts_with('\\') => match same_escape(next) {
+                Some(escape) => escape,
+                None => return refused(next, " in a class"),
+            },
             // At the start it is a character. The crate starts no range like `[]-a]` with it.
-            None if next == "]" && !after.is_empty() => r"\]",
-            None => next,
+            None if next == "]" && !after.is_empty() => r"\]".to_string(),
+            None => next.to_string(),
         };
         (can_start, in_range) = match next {
             "-" if can_start => (false, true),
@@ -264,17 +269,24 @@ fn ascii_class(escape: &str) -> Option<&'static str> {
     })
 }
 
-/// Whether an escape stands for the same character in the crate.
-fn is_same_escape(escape: &str) -> bool {
-    match escape {
-        r"\n" | r"\r" | r"\t" | r"\f" | r"\x" => true,
+/// An escape for a character, as the crate reads it. `None` if it is not known to be one.
+fn same_escape(escape: &str) -> Option<String> {
+    if let Some(number) = escape.strip_prefix(r"\x")
+        && !number.starts_with('{')
+    {
+        // The crate needs two digits. PCRE2 also takes one, and none for zero.
+        return Some(format!(r"\x{{0{number}}}"));
+    }
+    let is_same = match escape {
+        r"\n" | r"\r" | r"\t" | r"\f" => true,
         // The start and the end of a word in the crate.
         r"\<" | r"\>" => false,
         _ => {
             let is_punctuation = |c: char| c.is_ascii_punctuation();
             escape.starts_with(r"\x{") || escape[1..].starts_with(is_punctuation)
         }
-    }
+    };
+    is_same.then(|| escape.to_string())
 }
 
 /// The first of `parts` that is `wanted` and in none of the groups that they open.

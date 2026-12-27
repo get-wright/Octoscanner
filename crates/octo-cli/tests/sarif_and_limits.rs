@@ -480,7 +480,12 @@ fn a_regex_that_would_mean_something_else_refuses_the_rule() {
         (r"[^^-\s]", r"`\s` at character 5"),
         (r"[\x{41}-\D]", r"`\D` at character 9"),
         (r"\x{}", "hexadecimal literal empty"),
-        (r"\x4", "hexadecimal"),
+        (
+            r"[\x30-\d]",
+            r"`\d` at character 7 is not supported as the end of a range",
+        ),
+        (r"[a-\x7]", "invalid character class range"),
+        (r"\x{4", "`{` at character 3"),
         ("a++", "`++` at character 2"),
         ("a{2}{3}", "`{2}{3}` at character 2"),
         ("a{,2}", "`{,2}` at character 2"),
@@ -532,6 +537,10 @@ fn a_regex_that_only_looks_unusual_is_accepted() {
         r"\x{61}",
         r"\x{000061}{1}$",
         r"[\x{5a}-\x{61}]$",
+        r"[_-\x61-\d]$",
+        r"\x61{1}$",
+        r"[^\x7\x62-\x7A]$",
+        r"(?!\x)a",
     ] {
         let report = scan_with_regex(&dir, regex, &["a", "c", "bb"]).unwrap();
         let findings = report["findings"].as_array().unwrap();
