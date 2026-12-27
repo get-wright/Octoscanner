@@ -42,15 +42,10 @@ impl TaintLimits<'_> {
     /// Whether the solve of a function has to end here. Asked before every instruction, because a
     /// block of a generated function can be very long.
     pub(crate) fn check(&self) -> ControlFlow<Stop> {
-        self.check_with(0)
-    }
-
-    /// The same before a step after which the function may hold this much `more`.
-    pub(crate) fn check_with(&self, more: usize) -> ControlFlow<Stop> {
         if self.should_stop() {
             return ControlFlow::Break(Stop::Scan);
         }
-        if held::total().saturating_add(more) > self.max_function_memory {
+        if held::total() > self.max_function_memory {
             return ControlFlow::Break(Stop::Memory);
         }
         ControlFlow::Continue(())
