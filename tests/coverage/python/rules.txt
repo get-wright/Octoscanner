@@ -1003,3 +1003,13 @@ class A:
     with contextlib.suppress(AssertionError):
         assert False
     sp.call("ls", shell=True) #~ report
+
+=== rule-module-replaced-after-module-call
+--- rule
+pattern: subprocess.run(...)
+--- a.py
+import subprocess as sp
+def go():
+    sp.run("ls") #~ report
+go()
+import other as sp

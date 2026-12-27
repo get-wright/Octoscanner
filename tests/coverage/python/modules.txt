@@ -1901,3 +1901,196 @@ main()
 --- b.py
 def show(x):
     pass
+
+=== function-replaced-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def main_():
+    f(src())
+main_()
+f = quiet
+
+=== star-import-after-module-call
+--- a.py
+def emit(x):
+    sink(x) #~ report
+def go():
+    emit(src())
+go()
+from b import *
+--- b.py
+def emit(x):
+    pass
+
+=== function-replaced-before-module-call-is-not-followed
+def f(x):
+    sink(x)
+def quiet(x):
+    pass
+def go():
+    f(src())
+other = f
+f = quiet
+go()
+other("k")
+
+=== star-import-before-module-call
+--- a.py
+def emit(x):
+    pass
+def go():
+    emit(src())
+from b import *
+go()
+--- b.py
+def emit(x):
+    sink(x) #~ report
+
+=== call-through-a-variable-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+h = go
+h()
+f = quiet
+
+=== decorator-runs-the-function-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def run(g):
+    g()
+    return g
+@run
+def go():
+    f(src())
+f = quiet
+
+=== constructor-runs-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+class A:
+    def __init__(self):
+        f(src())
+A()
+f = quiet
+
+=== lambda-runs-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+sorted([1], key=lambda v: f(src()))
+f = quiet
+
+=== function-run-through-another-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+def main_():
+    go()
+main_()
+f = quiet
+
+=== function-run-by-a-class-body
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+class A:
+    go()
+f = quiet
+
+=== name-deleted-and-bound-again-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+del f
+f = quiet
+
+=== name-bound-by-for-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+for f in [quiet]:
+    pass
+
+=== name-bound-by-walrus-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+if (f := quiet):
+    pass
+
+=== imported-name-replaced-by-def-after-module-call
+--- a.py
+from b import emit
+def go():
+    emit(src())
+go()
+def emit(x):
+    pass
+--- b.py
+def emit(x):
+    sink(x) #~ report
+
+=== imported-module-replaced-after-module-call
+--- a.py
+import b as m
+def go():
+    m.emit(src())
+go()
+import c as m
+--- b.py
+def emit(x):
+    sink(x) #~ report
+--- c.py
+def emit(x):
+    pass
+
+=== function-replaced-by-a-def-after-module-call
+def f(x):
+    sink(x) #~ report, gap not-planned: of two `def`s of a name only the last is followed
+def go():
+    f(src())
+go()
+def f(x):
+    pass
+
+=== function-run-by-an-operator-while-loading
+def f(x):
+    sink(x) #~ report, gap not-planned: a method that an operator runs, with no call in the file before
+def quiet(x):
+    pass
+class M(type):
+    def __neg__(c):
+        f(src())
+class A(metaclass=M):
+    pass
+-A
+f = quiet

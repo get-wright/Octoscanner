@@ -408,6 +408,9 @@ struct Resolver<'a> {
     scopes: Vec<Scope>,
     /// Functions to follow when the module's own statements are done.
     later: Vec<Later<'a>>,
+    /// Once a statement of the module has called something: what later statements have replaced of
+    /// its names, which a function that ran then may have seen.
+    replaced_after_call: Option<State>,
     names: ImportedNamesBuilder,
     uses: BTreeMap<Arc<Meaning>, BTreeSet<Box<str>>>,
     meanings: Meanings,
@@ -436,6 +439,7 @@ pub(crate) fn resolve(
         statements: FxHashMap::default(),
         scopes: Vec::new(),
         later: Vec::new(),
+        replaced_after_call: None,
         names: ImportedNamesBuilder::default(),
         uses: BTreeMap::new(),
         meanings: Meanings::default(),
@@ -461,6 +465,10 @@ pub(crate) fn resolve(
         let names = 0..resolver.tracked.len();
         let held = names.filter_map(|at| resolver.held_as(at, resolver.lookup(at)));
         resolver.meanings.of_module = held.collect();
+        // A function may run while the module loads, before a statement replaces what it uses.
+        if let Some(replaced) = resolver.replaced_after_call.take() {
+            resolver.scopes[0].now.join(&replaced);
+        }
         for function in std::mem::take(&mut resolver.later) {
             resolver.scopes.truncate(1);
             resolver.scopes.extend(function.around);
@@ -1135,8 +1143,27 @@ impl<'a> Resolver<'a> {
     fn bind_all(&mut self, bindings: &[Binding<'a>]) {
         for binding in bindings {
             if let Some(change) = self.change(binding) {
+                self.note_replaced(change);
                 self.scope().now.change(change, |_, after| after);
             }
+        }
+    }
+
+    /// Called before `change` replaces what a name may be.
+    fn note_replaced(&mut self, change: Change) {
+        let [module] = &self.scopes[..] else {
+            return;
+        };
+        let Some(replaced) = &mut self.replaced_after_call else {
+            return;
+        };
+        match change {
+            Change::Name(at, _) => {
+                let old = Change::Name(at, module.now.get(at));
+                replaced.change(old, Values::join);
+            }
+            // An `import *` may replace any name.
+            Change::Star(_) => replaced.join(&module.now),
         }
     }
 
@@ -1180,6 +1207,11 @@ impl<'a> Resolver<'a> {
         let children = ast.child_ids(id);
         match node.kind {
             AstNodeKind::Identifier => self.use_name(id),
+            // A function of the module may run here. A decorator is called without a `Call`.
+            AstNodeKind::Call | AstNodeKind::Decorated => {
+                self.walk_all(children);
+                self.replaced_after_call.get_or_insert_default();
+            }
             // Only what an attribute is read from is a name here.
             AstNodeKind::Attribute => self.walk_all(children.get(..1).unwrap_or_default()),
             AstNodeKind::KeywordArg => {
@@ -1253,7 +1285,8 @@ impl<'a> Resolver<'a> {
                     _ => Values::default(),
                 };
                 for name in names {
-                    if let Some(Change::Name(at, _)) = self.change(&name) {
+                    if let Some(change @ Change::Name(at, _)) = self.change(&name) {
+                        self.note_replaced(change);
                         self.scope().now.set(at, gone);
                     }
                 }
