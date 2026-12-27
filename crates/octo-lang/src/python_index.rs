@@ -11,16 +11,16 @@ use crate::names::{Held, ImportFacts, Meanings};
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use crate::python_cfg::{assignment_parts, is_annotation, param_defaults};
 use crate::python_modules::{PythonModules, PythonRoot, RootKind};
-use crate::python_names::{PythonExports, Wrapper, string_list, wrapped_function};
+use crate::python_names::{PythonExports, Wrapper, class_of_body, string_list, wrapped_function};
 use crate::python_resolve::{
     DottedName, Lead, ModuleNames, Origin, Other, PyResolver, ResolvedEntity,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallInstr, CallResolution, CallSiteKey,
-    CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta,
-    FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId,
-    NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SelfArg,
-    SelfArgs, SymbolId, VarBase,
+    CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FileSymbols, FuncId,
+    FuncMeta, FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
+    LanguageId, LoopKind, NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval,
+    RvalKind, ScopeId, SelfArg, SelfArgs, SymbolId, VarBase,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -143,6 +143,8 @@ pub struct FileIndexSummary {
     pub top_lambdas: BTreeMap<String, (CallableId, bool)>,
     /// All callables (module top-level, functions, methods, nested functions) in this file.
     pub funcs: Vec<PyFuncSummary>,
+    /// The names that something in this file writes on an object or a class, as in `a.name = b`.
+    pub written: BTreeSet<String>,
     /// Site-deduplicated completeness diagnostics discovered during extraction.
     pub incomplete: Vec<IncompleteSiteKey>,
 }
@@ -197,6 +199,7 @@ impl FileIndexSummary {
             || self.top_classes != other.top_classes
             || self.top_funcs != other.top_funcs
             || self.top_lambdas != other.top_lambdas
+            || self.written != other.written
             || self.funcs.len() != other.funcs.len()
         {
             return false;
@@ -236,7 +239,8 @@ pub struct PyClassSummary {
     pub name: String,
     pub bases: Vec<DottedName>,
     pub methods: BTreeMap<String, CallableId>,
-    /// The lambdas of its body, by the names that `attributes` have them under.
+    /// The lambdas written in its body, not in a method or a nested class, by what `attributes`
+    /// have them as.
     pub lambdas: BTreeMap<String, CallableId>,
     /// What its names are at the end of its body, but for those that are surely a method.
     pub attributes: Arc<PyAttributes>,
@@ -251,7 +255,7 @@ pub struct PyAttribute {
     pub values: Box<[DottedName]>,
     /// Whether it may be something else as well, such as a method.
     pub is_own: bool,
-    /// Whether a way through the body does not bind it, or an object assigns it anew.
+    /// Whether a way through the body does not bind it.
     pub may_be_missing: bool,
 }
 
@@ -364,6 +368,7 @@ pub fn extract_file_index_summary(
         top_funcs: BTreeMap::new(),
         top_lambdas: BTreeMap::new(),
         funcs: Vec::new(),
+        written: written_names(ast),
         incomplete: cfgs.incomplete.clone(),
     };
 
@@ -618,18 +623,10 @@ impl<'a> SummaryExtractor<'a> {
         for id in body.into_iter().flat_map(|body| subtree(self.ast, body)) {
             let node = self.ast.node(id);
             if node.kind == AstNodeKind::Lambda
+                && class_of_body(self.ast, id) == Some(class_id)
                 && let Some(&lambda) = self.cfg_by_span.get(&node.span)
             {
                 class.lambdas.insert(lambda_name(lambda), lambda);
-            }
-            // What the body binds is only a default if an object assigns `self.name` anew, so the
-            // name of a base class may still count.
-            if node.kind == AstNodeKind::Assign
-                && let Some(&target) = self.ast.child_ids(id).first()
-                && let Some(name) = self.ast.node_text(target).strip_prefix("self.")
-                && let Some(attribute) = attributes.get_mut(name)
-            {
-                attribute.may_be_missing = true;
             }
         }
         let methods = &class.methods;
@@ -834,6 +831,53 @@ pub(crate) fn named_defaults(
         .filter_map(|(param, value)| Some((param, value, dotted_expr_name(ast, value)?)))
 }
 
+/// Stands among the written names for a `setattr` with a name that is not a text.
+const ANY_NAME: &str = "*";
+
+/// The names that something writes on an object or a class: what an assignment, `for`, `with` or
+/// `del` writes to as `object.name`, and the name that `setattr` gets.
+fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for at in 0..ast.nodes.len() {
+        let id = AstNodeId(at as u32);
+        let (node, children) = (ast.node(id), ast.child_ids(id));
+        let targets = match (node.kind, node.detail) {
+            (AstNodeKind::Assign, _) | (AstNodeKind::Loop, AstNodeDetail::Loop(LoopKind::For)) => {
+                children.get(..1)
+            }
+            (AstNodeKind::Container, AstNodeDetail::Container(ContainerKind::AsPattern)) => {
+                children.get(1..)
+            }
+            (AstNodeKind::Delete, _) => Some(children),
+            (AstNodeKind::Call, _) => {
+                if let &[callee, _, name, ..] = children
+                    && ast.node_text(callee) == "setattr"
+                {
+                    let name = ast.node_text(name);
+                    let text = name.strip_prefix(['"', '\'']);
+                    let text = text.and_then(|rest| rest.strip_suffix(['"', '\'']));
+                    names.insert(text.unwrap_or(ANY_NAME).to_string());
+                }
+                None
+            }
+            _ => None,
+        };
+        let mut targets = targets.unwrap_or_default().to_vec();
+        while let Some(target) = targets.pop() {
+            match ast.node(target).kind {
+                AstNodeKind::Attribute => {
+                    let name = ast.child_ids(target).last();
+                    names.extend(name.map(|&name| ast.node_text(name).to_string()));
+                }
+                // `a.name[0] = b` and `a.name.other = b` do not write `name`.
+                AstNodeKind::Subscript | AstNodeKind::Call => {}
+                _ => targets.extend_from_slice(ast.child_ids(target)),
+            }
+        }
+    }
+    names
+}
+
 /// What a lambda of a class body goes by among values: no Python name can be this.
 fn lambda_name(lambda: CallableId) -> String {
     format!("<lambda {}>", lambda.0)
@@ -995,13 +1039,14 @@ impl<'a> CalleeNames<'a> {
 
     /// The same for the names that the body of `class` binds.
     fn of_class(&self, class: AstNodeId) -> BTreeMap<String, PyAttribute> {
+        // A class that the walk cannot take apart, for a syntax error, has no entry.
         let of_class = self.meanings.of_classes.get(&class).into_iter().flatten();
-        let attributes = of_class.map(|(name, (held, may_be_missing))| {
-            let (values, is_own) = self.values_elsewhere(held);
+        let attributes = of_class.map(|(name, of_class)| {
+            let (values, is_own) = self.values_elsewhere(&of_class.held);
             let attribute = PyAttribute {
                 values: values.into(),
                 is_own,
-                may_be_missing: *may_be_missing,
+                may_be_missing: of_class.may_be_missing,
             };
             (name.to_string(), attribute)
         });
@@ -1389,11 +1434,11 @@ impl GlobalClassInfo {
     }
 
     /// Whether no base class is asked for the name: every way through the body binds it, to a `def`
-    /// or to something that is known.
-    fn hides(&self, name: &str) -> bool {
+    /// or to something that is known. The latter may only be a default if the name `is_written`.
+    fn hides(&self, name: &str, is_written: bool) -> bool {
         let attribute = self.attributes.get(name);
         !attribute.is_some_and(|value| value.may_be_missing)
-            && (self.methods.contains_key(name) || self.assigns(name))
+            && (self.methods.contains_key(name) || !is_written && self.assigns(name))
     }
 }
 
@@ -1406,6 +1451,8 @@ struct MemberNames {
     class_methods: FxHashSet<FuncId>,
     /// The lambdas of class bodies.
     lambdas: FxHashSet<FuncId>,
+    /// What the files write on an object or a class, see [`written_names`].
+    written: FxHashSet<String>,
     /// Each class with all that inherit from it.
     subclasses: FxHashMap<ClassId, Vec<ClassId>>,
 }
@@ -1879,6 +1926,8 @@ fn build_program_model_with_state_inner(
                 for (lname, &cid) in &cls.lambdas {
                     if let Some(&fid) = model.local_to_func.get(&(s.file_id, cid)) {
                         classes[gid.0].lambdas.insert(lname.clone(), fid);
+                        // So that `super()` in it finds the base classes.
+                        file_func_class.insert(fid, gid);
                     }
                 }
             }
@@ -1917,6 +1966,7 @@ fn build_program_model_with_state_inner(
         member_names.lambdas.extend(cls.lambdas.values());
     }
     for s in summaries {
+        member_names.written.extend(s.written.iter().cloned());
         let functions = s.funcs.iter().filter(|function| function.is_class_method);
         let functions = functions.map(|function| (s.file_id, function.callable));
         let functions = functions.filter_map(|key| model.local_to_func.get(&key));
@@ -2043,19 +2093,20 @@ impl Objects<'_> {
         methods.into_iter().collect()
     }
 
-    /// The same, and for each whether it is a class method there. One function may be both.
+    /// The same, each with [`Wrapper::Class`] if it is a class method there. One function may be a
+    /// class method in one place and not in another.
     fn kinds_of_methods(
         &self,
         class: ClassId,
         name: &str,
         after: usize,
         resolver: &mut PyResolver<'_>,
-    ) -> BTreeSet<(FuncId, bool)> {
+    ) -> BTreeSet<(FuncId, Option<Wrapper>)> {
         let owners = self.owners(&[class], name, after);
         let members = self.members(owners, name, true, resolver);
         let methods = members.iter().filter_map(|lead| match lead.target {
-            Some(ResolvedEntity::Method(method)) => Some((method, false)),
-            Some(ResolvedEntity::ClassMethod(method)) => Some((method, true)),
+            Some(ResolvedEntity::Method(method)) => Some((method, None)),
+            Some(ResolvedEntity::ClassMethod(method)) => Some((method, Some(Wrapper::Class))),
             _ => None,
         });
         methods.collect()
@@ -2161,8 +2212,7 @@ impl Objects<'_> {
                             // What is read from a class is bound to it if it is a class method.
                             methods
                                 .into_iter()
-                                .map(|(function, is_class_method)| {
-                                    let wrapper = is_class_method.then_some(Wrapper::Class);
+                                .map(|(function, wrapper)| {
                                     self.found(function, wrapper.or(value.wrapper), is_object)
                                 })
                                 .collect()
@@ -2190,10 +2240,14 @@ impl Objects<'_> {
         leads
     }
 
-    /// Whether `class` or one of its bases has a `def` of that name.
+    /// Whether the nearest class that has the name, `class` or a base, has a `def` of it.
     fn has_def(&self, class: ClassId, name: &str) -> bool {
-        let mut classes = self.method_orders[&class].orders.iter().flatten();
-        classes.any(|class| self.classes[class.0].methods.contains_key(name))
+        let orders = self.method_orders[&class].orders.iter();
+        let mut nearest = orders.filter_map(|order| {
+            let mut classes = order.iter().map(|class| &self.classes[class.0]);
+            classes.find(|class| class.has(name))
+        });
+        nearest.any(|class| class.methods.contains_key(name))
     }
 
     /// Whether what an object of `class` has by that name is a method. A value of which nothing is
@@ -2219,7 +2273,7 @@ impl Objects<'_> {
                 if class.has(name) {
                     owners.insert(id);
                 }
-                if class.hides(name) {
+                if class.hides(name, members.written.contains(name)) {
                     break;
                 }
             }
@@ -2601,17 +2655,22 @@ fn entity_to_call_resolution(
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
-            // What `Name.method = function` assigns elsewhere is not followed. Where a lambda or
-            // `classmethod(f)` is all that the classes have, the call may run something else.
-            let is_value = |&(method, is_class_method): &(FuncId, bool)| {
+            // What is written as `Name.method = function` is not followed. Where something writes
+            // the name, and a lambda or `classmethod(f)` may be what runs, the call may run
+            // something else. Where the class that has the name has a `def` of it, that is taken at
+            // its word.
+            let is_value = |&(method, wrapper): &(FuncId, Option<Wrapper>)| {
                 let names = ctx.objects.member_names;
                 let is_decorated = names.class_methods.contains(&method);
-                names.lambdas.contains(&method) || is_class_method && !is_decorated
+                names.lambdas.contains(&method) || wrapper.is_some() && !is_decorated
             };
-            let may_be_other = methods.iter().any(is_value) && !ctx.objects.has_def(*class, name);
-            let with_self_arg = |(method, is_class_method)| match is_class_method {
-                true => (method, SelfArg::Held),
-                false => (method, SelfArg::None),
+            let written = &ctx.objects.member_names.written;
+            let is_written = written.contains(name.as_str()) || written.contains(ANY_NAME);
+            let may_be_other =
+                is_written && methods.iter().any(is_value) && !ctx.objects.has_def(*class, name);
+            let with_self_arg = |(method, wrapper)| match wrapper {
+                Some(Wrapper::Class) => (method, SelfArg::Held),
+                _ => (method, SelfArg::None),
             };
             let (methods, self_args): (Vec<FuncId>, Vec<SelfArg>) =
                 methods.into_iter().map(with_self_arg).unzip();

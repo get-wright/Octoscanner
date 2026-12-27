@@ -1626,6 +1626,35 @@ fn watch_follows_what_a_class_body_binds_like_a_cold_scan() {
     }
 }
 
+/// Whether a class body hides the name of a base class depends on what any file writes on an object
+/// or a class.
+#[test]
+fn watch_follows_a_name_that_another_file_writes_like_a_cold_scan() {
+    let dir = TempDir::new("written_name");
+    let rules = dir.write("rules.yaml", SRC_TO_SINK);
+    dir.write("src/a.py", "from b import A\nA().show(src())\n");
+    dir.write(
+        "src/b.py",
+        "class Base:\n    def show(self, v):\n        sink(v)\nclass A(Base):\n    show = None\n",
+    );
+    let function = |body: &str| format!("def fill(thing, value):\n    {body}\n");
+    dir.write("src/c.py", &function("pass"));
+    let src = dir.path().join("src");
+    let (watch, first) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&first), 0);
+    for (body, findings) in [
+        ("thing.show = value", 1),
+        ("thing.show[0] = value", 0),
+        ("setattr(thing, \"show\", value)", 1),
+        ("thing.hide = value", 0),
+    ] {
+        dir.write("src/c.py", &function(body));
+        let (_, cold) = cold_scan_json(&rules, &src, &[]);
+        assert_eq!(finding_count(&cold), findings, "{body}");
+        watch.expect(body, &cold);
+    }
+}
+
 /// What a name in `pattern-not-inside` stands for can change with another file.
 #[test]
 fn watch_follows_pattern_not_inside_like_a_cold_scan() {
