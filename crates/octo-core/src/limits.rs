@@ -18,7 +18,7 @@ pub const MAX_MATCH_STATES: u64 = 200_000;
 pub const MAX_CFG_ITERS: u32 = 100;
 /// About the bytes that the taint analysis of one function may use for one rule. It is an estimate
 /// from the number of entries, which is the same in every scan. For the functions that need the
-/// most in large projects, it is 0.6 to 0.8 of the real bytes, and for generated ones 0.2 to 1.9.
+/// most in large projects, it is 0.6 to 0.8 of the real bytes, and for generated ones 0.4 to 1.8.
 /// With ordinary rules, none in large projects needs a tenth of this limit. With a rule that has
 /// very many sources, it loses none of 10,332 findings in Prometheus, and 256 MiB would lose 102.
 pub const MAX_FUNCTION_MEMORY: usize = 320 * 1024 * 1024;
