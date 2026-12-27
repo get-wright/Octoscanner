@@ -1563,7 +1563,7 @@ run()
 from n import *
 --- m.py
 def show(x):
-    sink(x) #~ report, gap no-issue: a function called before a later import binds the name again
+    sink(x) #~ report
 --- n.py
 def show(x):
     pass
@@ -1901,6 +1901,31 @@ main()
 --- b.py
 def show(x):
     pass
+
+=== function-replaced-before-the-function-that-uses-it-is-there
+def f(x):
+    sink(x)
+def quiet(x):
+    pass
+f("k")
+f = quiet
+def go():
+    f(src())
+go()
+
+=== function-replaced-twice-after-module-calls
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def loud(x):
+    sink(x) #~ report
+def go():
+    f(src())
+go()
+f = loud
+go()
+f = quiet
 
 === function-replaced-after-module-call
 def f(x):

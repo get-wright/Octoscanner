@@ -408,9 +408,13 @@ struct Resolver<'a> {
     scopes: Vec<Scope>,
     /// Functions to follow when the module's own statements are done.
     later: Vec<Later<'a>>,
-    /// Once a statement of the module has called something: what later statements have replaced of
-    /// its names, which a function that ran then may have seen.
-    replaced_after_call: Option<State>,
+    /// How many functions of `later` the module had at its last call. It can have run no other.
+    run_by_calls: usize,
+    /// For each name of the module that a statement replaced after such a call: what it was, each
+    /// with the `run_by_calls` of that time, in that order.
+    replaced: FxHashMap<usize, Vec<(usize, Values)>>,
+    /// The function of `later` that is being followed.
+    following: Option<usize>,
     names: ImportedNamesBuilder,
     uses: BTreeMap<Arc<Meaning>, BTreeSet<Box<str>>>,
     meanings: Meanings,
@@ -439,7 +443,9 @@ pub(crate) fn resolve(
         statements: FxHashMap::default(),
         scopes: Vec::new(),
         later: Vec::new(),
-        replaced_after_call: None,
+        run_by_calls: 0,
+        replaced: FxHashMap::default(),
+        following: None,
         names: ImportedNamesBuilder::default(),
         uses: BTreeMap::new(),
         meanings: Meanings::default(),
@@ -465,12 +471,15 @@ pub(crate) fn resolve(
         let names = 0..resolver.tracked.len();
         let held = names.filter_map(|at| resolver.held_as(at, resolver.lookup(at)));
         resolver.meanings.of_module = held.collect();
-        // A function may run while the module loads, before a statement replaces what it uses.
-        if let Some(replaced) = resolver.replaced_after_call.take() {
-            resolver.scopes[0].now.join(&replaced);
+        // Each now holds what the name was before any later replacement as well.
+        for seen in resolver.replaced.values_mut() {
+            for next in (1..seen.len()).rev() {
+                seen[next - 1].1 = seen[next - 1].1.join(seen[next].1);
+            }
         }
-        for function in std::mem::take(&mut resolver.later) {
+        for (number, function) in std::mem::take(&mut resolver.later).into_iter().enumerate() {
             resolver.scopes.truncate(1);
+            resolver.following = Some(number);
             resolver.scopes.extend(function.around);
             resolver.walk_body(&function.body, &function.parameters);
             resolver.free_numbers(0);
@@ -1097,7 +1106,11 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             is_global |= scope.globals.contains(&at);
-            let (now, ever) = (scope.now.get(at).bound(), scope.ever.get(at));
+            let mut now = scope.now.get(at);
+            if scope.kind == ScopeKind::Module {
+                now = self.with_replaced(at, now);
+            }
+            let (now, ever) = (now.bound(), scope.ever.get(at));
             if current && scope.controls.contains(&at) {
                 return Some((scope, now));
             }
@@ -1122,6 +1135,17 @@ impl<'a> Resolver<'a> {
             is_global |= ever.is_bound();
         }
         None
+    }
+
+    /// A function of the module may run while it loads, before a statement replaces what it uses:
+    /// adds to `now`, what a name of the module is at its end, what it was then.
+    fn with_replaced(&self, at: usize, now: Values) -> Values {
+        let was = self.following.zip(self.replaced.get(&at));
+        let was = was.and_then(|(number, was)| {
+            // The function must have been there at the call.
+            was.get(was.partition_point(|&(run_by_calls, _)| run_by_calls <= number))
+        });
+        was.map_or(now, |&(_, values)| now.join(values))
     }
 
     /// Whether the name that `binding` binds may be that import already, perhaps in another
@@ -1154,16 +1178,21 @@ impl<'a> Resolver<'a> {
         let [module] = &self.scopes[..] else {
             return;
         };
-        let Some(replaced) = &mut self.replaced_after_call else {
+        if self.run_by_calls == 0 {
             return;
-        };
-        match change {
-            Change::Name(at, _) => {
-                let old = Change::Name(at, module.now.get(at));
-                replaced.change(old, Values::join);
-            }
+        }
+        let names = match change {
+            Change::Name(at, _) => vec![at],
             // An `import *` may replace any name.
-            Change::Star(_) => replaced.join(&module.now),
+            Change::Star(_) => module.now.named.keys().copied().collect(),
+        };
+        for at in names {
+            let was = module.now.get(at);
+            let seen = self.replaced.entry(at).or_default();
+            match seen.last_mut() {
+                Some((by, values)) if *by == self.run_by_calls => *values = values.join(was),
+                _ => seen.push((self.run_by_calls, was)),
+            }
         }
     }
 
@@ -1210,7 +1239,7 @@ impl<'a> Resolver<'a> {
             // A function of the module may run here. A decorator is called without a `Call`.
             AstNodeKind::Call | AstNodeKind::Decorated => {
                 self.walk_all(children);
-                self.replaced_after_call.get_or_insert_default();
+                self.run_by_calls = self.later.len();
             }
             // Only what an attribute is read from is a name here.
             AstNodeKind::Attribute => self.walk_all(children.get(..1).unwrap_or_default()),
