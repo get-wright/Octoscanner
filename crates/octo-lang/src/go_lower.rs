@@ -863,6 +863,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             AstNodeDetail::VarDecl,
         );
         let mut name_ids = Vec::new();
+        let mut type_ids = Vec::new();
         let mut value_ids = Vec::new();
         let mut eq_span = ByteSpan::new(span.start, span.start);
 
@@ -879,6 +880,8 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                     }
                 } else if field == Some("name") {
                     self.lower_current(cursor, assign_id, depth + 1, &mut name_ids);
+                } else if field == Some("type") {
+                    self.lower_current(cursor, assign_id, depth + 1, &mut type_ids);
                 } else if field == Some("value") {
                     self.lower_current(cursor, assign_id, depth + 1, &mut value_ids);
                 }
@@ -890,7 +893,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         }
 
         self.nodes[assign_id.0 as usize].op_span = eq_span;
-        let mut kids = Vec::with_capacity(2);
+        let mut kids = Vec::with_capacity(3);
         if name_ids.len() == 1 {
             kids.push(name_ids[0]);
         } else if name_ids.len() > 1 {
@@ -898,6 +901,10 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                 Some(list) => kids.push(list),
                 None => kids.extend(name_ids),
             }
+        }
+        // What reads an assignment takes its last child for the value.
+        if !value_ids.is_empty() {
+            kids.extend(type_ids);
         }
         kids.extend(value_ids);
         self.set_children(assign_id, &kids);

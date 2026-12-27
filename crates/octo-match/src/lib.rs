@@ -8,6 +8,7 @@ mod matcher_naive;
 mod matcher_opt;
 mod names;
 mod semantics;
+mod text_regex;
 mod yaml_util;
 
 pub use compiler::{
