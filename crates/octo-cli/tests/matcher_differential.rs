@@ -3217,6 +3217,7 @@ fn the_type_of_a_go_declaration_is_compared() {
             ("var $X int = 1", &[3]),
             ("var $X $T = 1", &[3, 4]),
             ("var $X = 1", &[3, 4, 5]),
+            ("string", &[]),
         ],
     );
 }

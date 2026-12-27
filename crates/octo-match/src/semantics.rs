@@ -665,17 +665,34 @@ fn align_class<'a>(
     ])
 }
 
-/// Whether a pattern can match the node on its own: no scope, no operator, and not the `a::b` in
-/// `a::b::c`, which names something else.
+/// Whether a pattern can match the node on its own: no scope, no operator, not the `a::b` in
+/// `a::b::c`, which names something else, and no part of the type in Go's `var x T = v`.
 pub(crate) fn is_searched(ast: &NormalizedAst, id: AstNodeId) -> bool {
-    let is_name = |id| {
-        let kind = ast.node(id).kind;
-        ast.language == LanguageId::Cpp && kind == AstNodeKind::Attribute && ast.op_text(id) == "::"
-    };
-    match ast.node(id).kind {
-        AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator => false,
-        _ => !(is_name(id) && ast.node(id).parent.is_some_and(is_name)),
+    let kind = |id| ast.node(id).kind;
+    let is_name = |id| kind(id) == AstNodeKind::Attribute && ast.op_text(id) == "::";
+    let parent = ast.node(id).parent;
+    match (kind(id), ast.language) {
+        (AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator, _) => false,
+        (_, LanguageId::Cpp) => !(is_name(id) && parent.is_some_and(is_name)),
+        (_, LanguageId::Go) => !is_in_declared_type(ast, id),
+        _ => true,
     }
+}
+
+fn is_in_declared_type(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    use AstNodeKind::{Attribute, Container, Parameter, Parameters};
+    let mut inner = id;
+    while let Some(outer) = ast.node(inner).parent {
+        match ast.node(outer).kind {
+            // What a type can consist of.
+            Attribute | Container | Parameter | Parameters => inner = outer,
+            AstNodeKind::Assign => {
+                return matches!(*ast.child_ids(outer), [_, written, _] if written == inner);
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The node a plain `$X` binds when matched against `src_id`, or `None` where it binds nothing.
