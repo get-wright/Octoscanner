@@ -1540,3 +1540,44 @@ def g(y, z):
 
 def h(y, z):
     q(one(src()) + y) #~ report
+
+=== rule-chain-in-a-condition-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A and $B
+  - pattern: $A or $B
+--- a.py
+def f(ready):
+    t = src()
+    if t and ready and (flag := 1): #~ report
+        pass
+    while ready and t and (flag := 1): #~ report
+        pass
+    if t or ready or (flag := 1): #~ report
+        pass
+    x = t and ready and (flag := 1) #~ report
+    if t and (flag := 1): #~ report, gap no-issue: a condition that assigns is tested part by part
+        pass
+    if ready and t:  #~ report
+        pass
+
+=== rule-index-in-the-test-of-an-or-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(t, w):
+    i = src()
+    sink(1, (t[i] or (v := 1)) + 2) #~ report
+    sink(1, ((t[i] or (v := 1)) and w) + 2) #~ report
+    sink(1, t[i] or (v := 1)) #~ report
+    sink(1, 1 if (t[i] or (v := 1)) else 2)
+    sink(1, 1 if t[i] > 0 else 2)

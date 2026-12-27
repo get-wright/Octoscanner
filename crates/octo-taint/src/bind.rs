@@ -248,6 +248,9 @@ struct RvalSite {
     /// The callee of the call that this is the receiver of, or a part of it: `x.run`, in C++ only
     /// `run`.
     callee: Option<ByteSpan>,
+    /// Of an index, the smallest test around it that gives no value, as the `b[i]` of
+    /// `1 if b[i] else 2`.
+    test: Option<ByteSpan>,
 }
 
 #[inline]
@@ -275,6 +278,7 @@ fn collect_rval_sites(
             is_index: false,
             in_index: false,
             callee: None,
+            test: None,
         });
     }
     for part in rv.parts() {
@@ -422,7 +426,29 @@ fn collect_sites(
             _ => {}
         }
     }
+    mark_tests(cfg, ast, &mut rval_sites);
     (sites, rval_sites)
+}
+
+/// Sets [`RvalSite::test`]. The test of a branch that an instruction also reads is a value, as the
+/// left operand of an `or` that assigns, or of `a ?: b`.
+fn mark_tests(cfg: &FunctionCfg, ast: Option<&NormalizedAst>, rval_sites: &mut [RvalSite]) {
+    let read: FxHashSet<ByteSpan> = rval_sites
+        .iter()
+        .filter(|value| value.is_var && matches!(value.owner, RvalOwner::Instr(_)))
+        .map(|value| value.span)
+        .collect();
+    let tests = cfg.blocks.iter().filter_map(|bb| match &bb.terminator {
+        Terminator::Branch { cond, .. } => {
+            Some(ast_span_of(ast, cond.origin_ast, cond.origin.range))
+        }
+        _ => None,
+    });
+    let tests: Vec<ByteSpan> = tests.filter(|span| !read.contains(span)).collect();
+    for index in rval_sites.iter_mut().filter(|value| value.is_index) {
+        let around = tests.iter().filter(|&&t| span_contains(t, index.span));
+        index.test = around.min_by_key(|t| t.end - t.start).copied();
+    }
 }
 
 fn bind_taint_specs_inner(
@@ -747,7 +773,7 @@ fn sink_places(
         checked.extend(matched.iter().filter(is_checked).map(whole));
     }
     SinkPlaces {
-        indexes: checked_indexes(cfg, ast, rval_sites, specs, spec.rule_id, focus),
+        indexes: checked_indexes(rval_sites, specs, spec.rule_id, focus),
         matched,
         checked,
     }
@@ -764,8 +790,6 @@ fn value_check(value: &RvalSite, focus: FocusTarget) -> (RvalOwner, Option<Focus
 
 /// An element is not tainted by its index, but a sink that is a value sees the indexes in it.
 fn checked_indexes(
-    cfg: &FunctionCfg,
-    ast: Option<&NormalizedAst>,
     rval_sites: &[RvalSite],
     specs: &[RawSpecMatch],
     rule_id: RuleId,
@@ -783,22 +807,14 @@ fn checked_indexes(
                 && (!s.exact || cleaned == span || span_contains(focus.span, cleaned))
         })
     };
-    // A condition within the focus, as in `1 if b[i] else 2`, gives the value nothing.
-    let conditions: Vec<ByteSpan> = cfg
-        .blocks
-        .iter()
-        .filter_map(|block| match &block.terminator {
-            Terminator::Branch { cond, .. } => {
-                Some(ast_span_of(ast, cond.origin_ast, cond.origin.range))
-            }
-            _ => None,
-        })
-        .filter(|&cond| cond != focus.span && span_contains(focus.span, cond))
-        .collect();
+    // A test within the focus gives the value nothing.
+    let is_in_test = |test: Option<ByteSpan>| {
+        test.is_some_and(|test| test != focus.span && span_contains(focus.span, test))
+    };
     let indexes = rval_sites.iter().filter(|value| {
         value.is_index
             && span_contains(focus.span, value.span)
-            && !conditions.iter().any(|&c| span_contains(c, value.span))
+            && !is_in_test(value.test)
             && !is_clean(value.span)
     });
     indexes.map(|v| value_check(v, focus)).collect()

@@ -965,3 +965,38 @@ void f(int a, int b, int c, int d) {
     pair(b, a + b + c);
     pair(a + b + c + d, a + b + c);
 }
+
+=== rule-chain-in-a-condition-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A && $B
+  - pattern: $A || $B
+--- a.cpp
+void f(int ready, int flag) {
+    int t = src();
+    if (t && ready && (flag = 1)) {} //~ report
+    while (ready && t && (flag = 1)) {} //~ report
+    if (t || ready || (flag = 1)) {} //~ report
+    int x = t && ready && (flag = 1); //~ report
+    if (t && (flag = 1)) {} //~ report, gap no-issue: a condition that assigns is tested part by part
+}
+
+=== rule-index-in-the-test-of-an-or-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cpp
+void f(int *t, int w) {
+    int i = src();
+    sink(1, (t[i] || (w = 1)) + 2); //~ report
+    sink(1, t[i] ? 1 : 2);
+    sink(1, ({ t[i] || (w = 1); })); //~ report, gap no-issue: a statement expression is not followed to its value
+}
