@@ -289,7 +289,7 @@ pub fn build_scan_report(
         FxHashMap::default();
     let mut findings: Vec<Finding> = Vec::with_capacity(raw_findings.len());
     // The findings that got steps of others, whose traces are sorted when all are there.
-    let mut merged: BTreeSet<usize> = BTreeSet::new();
+    let mut to_sort: BTreeSet<usize> = BTreeSet::new();
 
     let resolve_span = |file: FileId,
                         span: ByteSpan,
@@ -365,7 +365,7 @@ pub fn build_scan_report(
                             existing.trace.push(step);
                         }
                     }
-                    merged.insert(existing_idx);
+                    to_sort.insert(existing_idx);
                 }
                 continue;
             }
@@ -388,7 +388,7 @@ pub fn build_scan_report(
             trace,
         });
     }
-    for idx in merged {
+    for idx in to_sort {
         sort_trace_steps(&mut findings[idx].trace);
     }
 
