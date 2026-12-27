@@ -4550,6 +4550,12 @@ impl<'a> InterprocTransferCtx<'a> {
                     for inp in inputs {
                         let val = self.eval_rval(inp, env);
                         all.union_from(&val.flatten_all(self.depth_exceeded), self.depth_exceeded);
+                        // What the focus is on can be an index, which is no part of the value.
+                        let focused = sink.focus;
+                        let hit = focused.and_then(|f| self.eval_focused_in_rval(inp, f, env));
+                        if let Some(hit) = hit {
+                            all.union_from(&hit, self.depth_exceeded);
+                        }
                     }
                     all
                 }

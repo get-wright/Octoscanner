@@ -4920,6 +4920,32 @@ rules:
     assert_eq!(unanalyzed(&out, &files), lines("a.py", &[2]));
 }
 
+/// What is assigned to a name that cannot be placed, as an undeclared member, is not followed any
+/// further. A sink that is a value still sees the index of an element read there.
+#[test]
+fn a_value_sink_sees_an_index_in_what_is_not_followed() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [c, cpp]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: $T[$I]
+";
+    let code =
+        "void f(void) {\n  int k = src();\n  name = table[k];\n  name = table[k].handle;\n}\n";
+    // C keeps no value for `table[k]` under `.handle`, and notes it instead.
+    for (file, found) in [("a.c", &[3][..]), ("a.cpp", &[3, 4])] {
+        let files = [(file, code)];
+        let out = scan(rules, &files, &[]);
+        assert_eq!(out.findings(), lines(file, found), "{file}");
+    }
+}
+
 /// The sink is only what the focus names, not the rest of the function that the match reaches around.
 #[test]
 fn a_focus_in_an_inner_function_does_not_hide_what_is_lost_there() {
