@@ -2455,3 +2455,42 @@ class Child(Base):
         return v
 def main():
     Base().show(src())
+
+=== override-of-a-sibling-whose-result-reaches-another-sibling
+class Middleware:
+    def __call__(self, request):
+        response = self.process_request(request)
+        self.process_response(response)
+    def process_request(self, request):
+        return None
+    def process_response(self, response):
+        pass
+class Session(Middleware):
+    def process_request(self, request):
+        return src()
+class Pages(Middleware):
+    def process_response(self, response):
+        sink(response) #~ clean, gap no-issue: a method of a base class is solved once for all classes
+def main():
+    Session()("r")
+    Pages()("r")
+
+=== override-of-a-sibling-reached-through-a-method-of-a-mixin
+class Redirects:
+    def url(self):
+        return self.default()
+    def default(self):
+        return "home"
+class Form:
+    def valid(self):
+        sink(self.url()) #~ clean, gap no-issue: a method of a base class is solved once for all classes
+    def url(self):
+        return "here"
+class Login(Redirects, Form):
+    pass
+class Logout(Redirects):
+    def default(self):
+        return src()
+def main():
+    Logout().url()
+    Login().valid()

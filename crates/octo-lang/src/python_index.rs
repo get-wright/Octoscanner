@@ -1595,7 +1595,7 @@ fn resolve_file_calls_with_resolver(
         let nested_map = file_func_nested.get(&caller_fid);
 
         // Compute flow-insensitive local receiver class sets (bounded fixed-point for copies).
-        // Those a variable may also be of by older values of names: for [`add_older`] only.
+        // Those a variable may also be of by older values of names: for [`add_targets`] only.
         let mut older_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
         let captured = f.captures.iter();
         let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = captured
@@ -1707,7 +1707,11 @@ fn resolve_file_calls_with_resolver(
             let of_older = call.receiver_var.is_some_and(of_older);
             if let Some(older) = older_call(call).or_else(|| of_older.then(|| call.clone())) {
                 let older = resolve_call(&older_ctx, &older, None, resolver);
-                resolved = add_older(&call_ctx, call, resolved, older, resolver);
+                resolved = add_targets(&call_ctx, call, resolved, older, resolver);
+            }
+            // After those, so that the limit on targets keeps what runs without subclasses.
+            if let Some(theirs) = overrides(&call_ctx, call, resolver) {
+                resolved = add_targets(&call_ctx, call, resolved, theirs, resolver);
             }
             let (resolution, self_args) = resolved;
             out_sites.push((
@@ -2524,23 +2528,23 @@ fn older_call(call: &PyCallHint) -> Option<PyCallHint> {
     })
 }
 
-/// A function of a module may run while the module loads, before a statement replaces what it
-/// uses: `older` is what a call may then run. It only adds to `now`, what the call runs by the
-/// names at the end. The targets of `now` stay and come first, which the limit on targets so keeps,
-/// those of `older` follow, and a call that may run something unknown still may.
-fn add_older(
+/// What a call may run besides `now`, what it runs by the names at the end: by an older value of
+/// a name, as a function of a module may run while the module loads, or by a method of a subclass.
+/// `more` only adds. The targets of `now` stay and come first, which the limit on targets so keeps,
+/// those of `more` follow, and a call that may run something unknown still may.
+fn add_targets(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
     (now, now_args): (CallResolution, SelfArgs),
-    (older, older_args): (CallResolution, SelfArgs),
+    (more, more_args): (CallResolution, SelfArgs),
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, SelfArgs) {
     let kept = now.targets().iter().enumerate();
     let kept = kept.map(|(at, &target)| (target, now_args.of(at)));
     let mut targets: Vec<(FuncId, SelfArg)> = kept.collect();
     let kept = targets.len();
-    let new = older.targets().iter().enumerate();
-    let new = new.map(|(at, &target)| (target, older_args.of(at)));
+    let new = more.targets().iter().enumerate();
+    let new = new.map(|(at, &target)| (target, more_args.of(at)));
     // A function may be there twice, with something else as `self`.
     let new: Vec<_> = new.filter(|target| !targets.contains(target)).collect();
     if new.is_empty() {
@@ -2553,7 +2557,7 @@ fn add_older(
         report(call, code, resolver);
     }
     // It is surely project code only if both are.
-    let (mut resolution, _) = join_resolutions(false, &[(now, now_args), (older, older_args)]);
+    let (mut resolution, _) = join_resolutions(false, &[(now, now_args), (more, more_args)]);
     let (targets, self_args): (Vec<FuncId>, Vec<SelfArg>) = targets.into_iter().unzip();
     if let Some(all) = resolution.targets_mut() {
         *all = targets;
@@ -2692,12 +2696,6 @@ fn resolve_call_site(
         let methods = classes.flat_map(|&class| ctx.objects.methods(class, method, 0, resolver));
         let methods: BTreeSet<FuncId> = methods.collect();
         let targets: Vec<FuncId> = methods.into_iter().collect();
-        if ctx.self_var == Some(variable)
-            && let Some(class) = ctx.current_class
-            && let Some(found) = resolve_overridden(ctx, call, (class, method), &targets, resolver)
-        {
-            return found;
-        }
         if targets.len() == 1 {
             return (CallResolution::Resolved(targets), SelfArg::Bound.into());
         }
@@ -2723,52 +2721,41 @@ fn resolve_call_site(
     (CallResolution::Unresolved(dynamic), SelfArg::None.into())
 }
 
-/// What `self.method(...)` in `class` may run if `self` is an object of a subclass, whose method
-/// then runs: the `own` ones of the class first, which the limit on targets so keeps. `None` if the
-/// subclasses add none.
-fn resolve_overridden(
+/// What `self.method(...)` may also run, as `self` may be an object of a subclass: the methods of
+/// the subclasses, for [`add_targets`].
+fn overrides(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
-    (class, method): (ClassId, &str),
-    own: &[FuncId],
     resolver: &mut PyResolver<'_>,
 ) -> Option<(CallResolution, SelfArgs)> {
-    let dynamic = IncompleteCode::DynamicDispatchOrReflection;
-    let subclasses = &ctx.objects.member_names.subclasses[&class];
+    let (variable, method) = (call.receiver_var?, call.method_name.as_deref()?);
+    if ctx.self_var != Some(variable) || call.receiver_is_self_attr.is_some() {
+        return None;
+    }
+    let class = ctx.current_class?;
+    let subclasses = ctx.objects.member_names.subclasses.get(&class)?;
     let owners = ctx.objects.owners(subclasses, method, 0);
     let classes = ctx.objects.classes;
     if owners
         .iter()
         .any(|owner| classes[owner.0].is_unknown(method))
     {
+        let dynamic = IncompleteCode::DynamicDispatchOrReflection;
         report(call, dynamic, resolver);
     }
-    let theirs: BTreeSet<FuncId> = if own.is_empty() {
-        // What subclasses assign is followed already, as what the name leads to.
+    let theirs: BTreeSet<FuncId> = if ctx.objects.is_method(class, method) {
+        let theirs = ctx.objects.kinds_of_methods(owners, method, resolver);
+        theirs.into_iter().map(|(method, _)| method).collect()
+    } else {
+        // The class may be an abstract one. What subclasses assign is followed already, as what
+        // the name leads to.
         let defs = owners
             .iter()
             .filter_map(|owner| classes[owner.0].method(method));
         defs.collect()
-    } else {
-        let theirs = ctx.objects.kinds_of_methods(owners, method, resolver);
-        theirs.into_iter().map(|(method, _)| method).collect()
     };
-    let mut targets = own.to_vec();
-    targets.extend(theirs.into_iter().filter(|method| !own.contains(method)));
-    if targets.len() == own.len() {
-        return None;
-    }
-    // A class without the method may be an abstract one: what else runs is not known.
-    let resolution = if own.is_empty() {
-        report(call, dynamic, resolver);
-        CallResolution::Guessed {
-            targets,
-            certain: false,
-        }
-    } else {
-        CallResolution::PolymorphicMayTaint(targets)
-    };
-    Some((resolution, SelfArg::Bound.into()))
+    let theirs = CallResolution::Resolved(theirs.into_iter().collect());
+    Some((theirs, SelfArg::Bound.into()))
 }
 
 fn entity_to_call_resolution(
