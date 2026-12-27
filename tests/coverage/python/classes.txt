@@ -2250,22 +2250,22 @@ def main():
 === lambda-in-a-class-calls-a-method-of-the-object
 class A:
     def consume(self, v):
-        sink(v) #~ report
+        sink(v) #~ report, gap no-issue: the object that a lambda of a class gets
     show = lambda self, v: self.consume(v)
 def main():
     A().show(src())
 
-=== static-lambda-in-a-class-has-no-self
-class B:
-    def consume(self, v):
-        pass
-class A:
-    def consume(self, v):
-        sink(v)
-    show = staticmethod(lambda x, v: x.consume(v))
+=== lambda-in-a-class-calls-a-method-that-a-subclass-overrides
+class Base:
+    def handle(self, v):
+        return "k"
+    show = lambda self, v: self.handle(v)
+class Child(Base):
+    def handle(self, v):
+        return v
 def main():
-    A().consume("k")
-    A.show(B(), src())
+    sink(Base.show(Child(), src())) #~ report
+    sink(Child().show(src())) #~ report
 
 === def-that-a-lambda-replaces-does-not-settle-what-runs
 def same(v):

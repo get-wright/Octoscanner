@@ -410,19 +410,15 @@ pub fn extract_file_index_summary(
         cfg_by_id: &cfg_by_id,
         seen_funcs: &mut seen_funcs,
         assigned: FxHashSet::default(),
-        method_lambdas: FxHashSet::default(),
         summary: &mut summary,
     };
     extractor.walk_block(&root_children, true, None, None, false);
-    let method_lambdas = extractor.method_lambdas;
 
     // Ensure any CFG not matched by AST walk still appears in `funcs`.
     for cfg in &cfgs.cfgs {
         if !seen_funcs.contains(&cfg.callable) {
             seen_funcs.insert(cfg.callable);
-            let is_method = method_lambdas.contains(&cfg.callable);
-            let self_param = is_method.then_some(cfg.params.first().copied()).flatten();
-            let (local_bindings, calls) = extract_cfg_facts(cfg, &names, self_param, &[]);
+            let (local_bindings, calls) = extract_cfg_facts(cfg, &names, None, &[]);
             summary.funcs.push(PyFuncSummary {
                 callable: cfg.callable,
                 name: cfg.name.clone(),
@@ -466,8 +462,6 @@ struct SummaryExtractor<'a> {
     seen_funcs: &'a mut FxHashSet<CallableId>,
     /// The module variables assigned so far.
     assigned: FxHashSet<&'a str>,
-    /// The lambdas that a class body binds as they are, whose first parameter is the object.
-    method_lambdas: FxHashSet<CallableId>,
     summary: &'a mut FileIndexSummary,
 }
 
@@ -633,11 +627,6 @@ impl<'a> SummaryExtractor<'a> {
                 && let Some(&lambda) = self.cfg_by_span.get(&node.span)
             {
                 class.lambdas.insert(lambda_name(lambda), lambda);
-                // As it is, and not as `staticmethod(...)` or the like, it is a method.
-                let around = node.parent.map(|parent| self.ast.node(parent).kind);
-                if around == Some(AstNodeKind::Assign) {
-                    self.method_lambdas.insert(lambda);
-                }
             }
         }
         let methods = &class.methods;
