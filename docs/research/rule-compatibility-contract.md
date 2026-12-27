@@ -249,7 +249,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
   - Python: a generator as the only argument has its parentheses (`(x for x in y)` in `any(x for x in y)`). `\a`, `\b`, `\f`, `\v` and escapes by number (`\x41`) in a string are not resolved; Semgrep does not resolve `\x41` either.
   - C++: `"$X"` also has the content of `R"(raw)"`, which neither tool matches.
 - `metavariable-regex`: a rule can load whose expression both tools refuse, such as `[\w-.]` or `\b{2}`. A match against one long text is not interrupted by `--file-timeout`: `[ab]*a[ab]{2400}z` takes 37 seconds on a string of 1.9 MB.
-- C and C++: a value inside a cast is not looked at without the cast, so `free($X)` with a condition on the name of `$X` misses `free((void *)password)`.
+- C, C++ and Go: a value inside a cast is not looked at without the cast, so `free($X)` with a condition on the name of `$X` misses `free((void *)password)`, and `f($X)` misses `f([]byte(password))`.
 - C and C++: a sink with `metavariable-regex` or `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
 - Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. Whether a declaration has `var` or `const` is not compared, and as a type `*$T` also matches `[]int`. `var $V $T = $X` reports `var i, j int = 1, 2` only if the rule names two variables; both tools report it.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
