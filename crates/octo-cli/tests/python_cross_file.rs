@@ -632,3 +632,31 @@ def handle(req):
     assert_eq!(findings[0]["file"], "helpers.py");
     assert_eq!(findings[0]["rule"], "cmd-injection");
 }
+
+/// What is assigned to `Class.name` elsewhere is not followed. A lambda in the body is, and the call
+/// keeps its note.
+#[test]
+fn a_call_through_the_class_of_a_lambda_is_noted() {
+    let dir = TempDir::new("class_lambda");
+    let rules = dir.write("rules.yaml", CORE_RULES);
+    dir.write(
+        "a.py",
+        r#"
+class A:
+    show = lambda v: None
+
+def loud(v):
+    os.system(v)
+
+def main():
+    A.show = loud
+    A.show(get_user_input())
+"#,
+    );
+
+    let (_, val) = scan_json(&rules, &dir.0, &["--report-lost-taint"]);
+    assert_eq!(
+        val["completeness"]["summary"]["precision_gap"]["DYNAMIC_DISPATCH_OR_REFLECTION"],
+        1
+    );
+}

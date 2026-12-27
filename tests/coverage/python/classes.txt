@@ -1876,3 +1876,25 @@ class Child(Base):
 def main():
     Child().go()
     Base().go()
+
+=== none-or-a-lambda-that-the-object-replaces-leaves-the-base-method
+class Base:
+    def get(self, v):
+        sink(v) #~ report
+    def step(self, v):
+        sink(v) #~ report
+class A(Base):
+    get = None
+    def __init__(self):
+        self.get = super().get
+class B(Base):
+    step = lambda self, v: None
+    def __init__(self):
+        self.step = super().step
+def main():
+    A().get(src())
+    B().step(src())
+    a = A()
+    b = B()
+    a.get(src())
+    b.step(src())

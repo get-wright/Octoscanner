@@ -251,7 +251,7 @@ pub struct PyAttribute {
     pub values: Box<[DottedName]>,
     /// Whether it may be something else as well, such as a method.
     pub is_own: bool,
-    /// Whether a way through the body does not bind it.
+    /// Whether a way through the body does not bind it, or an object assigns it anew.
     pub may_be_missing: bool,
 }
 
@@ -614,16 +614,25 @@ impl<'a> SummaryExtractor<'a> {
             self.walk_block(&bkids, false, Some(class_idx), None, false);
         }
         let class = &mut self.summary.classes[class_idx];
-        for node in body.into_iter().flat_map(|body| subtree(self.ast, body)) {
-            let node = self.ast.node(node);
+        let mut attributes = self.names.of_class(class_id);
+        for id in body.into_iter().flat_map(|body| subtree(self.ast, body)) {
+            let node = self.ast.node(id);
             if node.kind == AstNodeKind::Lambda
                 && let Some(&lambda) = self.cfg_by_span.get(&node.span)
             {
                 class.lambdas.insert(lambda_name(lambda), lambda);
             }
+            // What the body binds is only a default if an object assigns `self.name` anew, so the
+            // name of a base class may still count.
+            if node.kind == AstNodeKind::Assign
+                && let Some(&target) = self.ast.child_ids(id).first()
+                && let Some(name) = self.ast.node_text(target).strip_prefix("self.")
+                && let Some(attribute) = attributes.get_mut(name)
+            {
+                attribute.may_be_missing = true;
+            }
         }
         let methods = &class.methods;
-        let mut attributes = self.names.of_class(class_id);
         attributes.retain(|name, attribute| {
             attribute.may_be_missing || !attribute.is_unknown() || !methods.contains_key(name)
         });
@@ -1395,6 +1404,8 @@ struct MemberNames {
     /// Those that the body of a class assigns.
     assigned: FxHashSet<String>,
     class_methods: FxHashSet<FuncId>,
+    /// Those that are lambdas in the body of a class.
+    lambdas: FxHashSet<FuncId>,
     /// Each class with all that inherit from it.
     subclasses: FxHashMap<ClassId, Vec<ClassId>>,
 }
@@ -1903,6 +1914,7 @@ fn build_program_model_with_state_inner(
         member_names.methods.extend(cls.methods.keys().cloned());
         let assigned = cls.attributes.keys().cloned();
         member_names.assigned.extend(assigned);
+        member_names.lambdas.extend(cls.lambdas.values());
     }
     for s in summaries {
         let functions = s.funcs.iter().filter(|function| function.is_class_method);
@@ -2582,6 +2594,12 @@ fn entity_to_call_resolution(
             let methods = ctx.objects.kinds_of_methods(*class, name, 0, resolver);
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
+            }
+            // `Name.method = function` elsewhere is not followed, which is said for a lambda.
+            let is_lambda =
+                |(method, _): &(FuncId, bool)| ctx.objects.member_names.lambdas.contains(method);
+            if methods.iter().any(is_lambda) {
+                report(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
             let with_self_arg = |(method, is_class_method)| match is_class_method {
                 true => (method, SelfArg::Held),
