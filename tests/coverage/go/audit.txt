@@ -257,11 +257,11 @@ import (
 )
 
 func main() {
-	listener, err := net.Listen("tcp", ":7000") //~ report, gap #42
+	listener, err := net.Listen("tcp", ":7000") //~ report
 	if err != nil {
 		return
 	}
 	defer listener.Close()
 	go http.ListenAndServe("127.0.0.1:8080", nil)
-	http.ListenAndServe("0.0.0.0:8081", nil) //~ report, gap #42
+	http.ListenAndServe("0.0.0.0:8081", nil) //~ report
 }

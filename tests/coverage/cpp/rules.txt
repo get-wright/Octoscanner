@@ -202,8 +202,8 @@ patterns:
       regex: "^exec"
 --- a.cc
 void f(DB d, char *a) {
-    d.exec(a); //~ report, gap #42
-    d.execute(a); //~ report, gap #42
+    d.exec(a); //~ report
+    d.execute(a); //~ report
     d.open(a);
 }
 
@@ -587,6 +587,66 @@ struct T { T(char *p); };
 void m() {
     char *Row = src();
     T a(get(Row)); //~ report
+}
+
+=== regex-qualified-name
+--- rule
+patterns:
+  - pattern: $X(...)
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'std::'
+--- a.cc
+void h() {
+	std::f(1); //~ report
+	g(1);
+}
+
+=== qualified-name-of-several-parts
+--- rule
+patterns:
+  - pattern: $O::$F(...)
+  - metavariable-regex:
+      metavariable: $F
+      regex: '^remove$'
+  - metavariable-regex:
+      metavariable: $O
+      regex: '^std::filesystem$'
+--- a.cc
+void h() {
+    std::filesystem::remove(a); //~ report
+    std::remove(a);
+    std::filesystem::copy(a);
+}
+
+=== qualified-name-with-its-last-part
+--- rule
+pattern: $O::remove(...)
+--- a.cc
+void h() {
+    std::filesystem::remove(a); //~ report
+    std::remove(a); //~ report
+    remove(a);
+    std::remove::all(a);
+}
+
+=== qualified-name-with-its-first-part
+--- rule
+pattern: std::$F(...)
+--- a.cc
+void h() {
+    std::remove(a); //~ report
+    std::filesystem::remove(a);
+}
+
+=== qualified-name-inside-a-longer-one
+--- rule
+pattern: a::b
+--- a.cc
+void h() {
+    x = a::b; //~ report
+    x = a::b::c;
+    x = c::a::b;
 }
 
 === value-sink-second-argument

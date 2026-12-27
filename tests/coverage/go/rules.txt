@@ -361,8 +361,8 @@ patterns:
 package m
 
 func f(db *DB, q string) {
-	db.Query(q) //~ report, gap #42
-	db.Exec(q) //~ report, gap #42
+	db.Query(q) //~ report
+	db.Exec(q) //~ report
 	db.QueryRow(q)
 }
 
@@ -1274,6 +1274,129 @@ func f() {
 	var n <-chan chan<- chan int
 	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
 }
+
+=== regex-go-contents-are-not-decoded
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'a.n'
+--- a.go
+package p
+func h() {
+	f("a\\n")
+	f(`a\n`) //~ report
+}
+
+=== regex-method-or-package
+--- rule
+patterns:
+  - pattern: $O.$X(...)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '(Get|Post)'
+--- a.go
+package p
+func h() {
+	http.Get(u) //~ report
+	c.Client.Post(u) //~ report
+	http.Put(u)
+}
+
+=== regex-taint-go
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $R.$F(...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: '^(Get|Query)$'
+pattern-sinks:
+  - patterns:
+      - pattern: $D.$M($Q, ...)
+      - focus-metavariable: $Q
+      - metavariable-regex:
+          metavariable: $M
+          regex: '^Exec'
+--- a.go
+package p
+func f(db *DB, r *R) {
+	a := r.Get("x")
+	db.Exec(a) //~ report
+	db.ExecContext("x", a)
+	db.Run(a)
+	b := r.Set("x")
+	db.Exec(b)
+}
+
+=== rule-type-of-a-declaration
+--- rule
+pattern: var $V string = $X
+--- a.go
+package p
+
+var a string = "x" //~ report
+var b *T = nil
+var c = "x"
+
+func h() {
+	var (
+		d string = "y" //~ report
+		e = "y"
+	)
+	var f []string = g()
+}
+
+=== rule-any-type-of-a-declaration
+--- rule
+pattern: var $V *$T = $X
+--- a.go
+package p
+
+var a string = "x"
+var b *T = nil //~ report
+var c = &T{}
+var d []T = nil
+var e chan T = nil
+var f *int = nil //~ report
+
+=== rule-pointer-type-of-a-declaration
+--- rule
+pattern: var $X *T = $V
+--- a.go
+package p
+
+var a *T = nil //~ report
+var b []T = nil
+var c *int = nil
+var d T = x
+
+=== rule-declaration-without-a-type
+--- rule
+pattern: var $V = $X
+--- a.go
+package p
+
+var a string = "x" //~ report
+var b = "x" //~ report
+var c string
+
+=== regex-type-of-a-declaration
+--- rule
+patterns:
+  - pattern: var $V $T = $X
+  - metavariable-regex:
+      metavariable: $T
+      regex: '\*http\.|\[\]'
+--- a.go
+package p
+
+var a *http.Client = nil //~ report
+var b []int = nil //~ report
+var c http.Client = x
+var d = x
 
 === value-sink-second-argument
 --- rule
