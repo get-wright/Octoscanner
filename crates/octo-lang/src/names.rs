@@ -189,8 +189,16 @@ pub struct Meanings {
     pub(crate) values: FxHashMap<AstNodeId, Held>,
     /// The same for the names of the module at its end.
     pub(crate) of_module: BTreeMap<Box<str>, Held>,
-    /// And for those of each class.
-    pub(crate) of_classes: FxHashMap<AstNodeId, BTreeMap<Box<str>, Held>>,
+    /// And for those that each class body binds.
+    pub(crate) of_classes: FxHashMap<AstNodeId, BTreeMap<Box<str>, OfClass>>,
+}
+
+/// What a name is at the end of a class body.
+#[derive(Clone, Debug)]
+pub(crate) struct OfClass {
+    pub(crate) held: Held,
+    /// Whether a way through the body does not bind it.
+    pub(crate) may_be_missing: bool,
 }
 
 /// The values a name may hold, as names written in assignments and the like.

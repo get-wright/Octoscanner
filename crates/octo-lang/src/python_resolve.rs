@@ -3,7 +3,7 @@
 use crate::names::{Exported, Import, Meaning, stars_that_count};
 use crate::python_index::ClassId;
 use crate::python_modules::{PythonModule, PythonModules};
-use crate::python_names::PythonExports;
+use crate::python_names::{PythonExports, Wrapper};
 use octo_core::{FileId, FuncId, IncompleteSiteKey, SymbolId};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -24,8 +24,8 @@ pub struct DottedName {
     pub(crate) values: Vec<DottedName>,
     /// `a`, if it is a variable of the file.
     pub(crate) object: Option<SymbolId>,
-    /// Whether it is written as `staticmethod(a.b.f)`.
-    pub(crate) is_static: bool,
+    /// Whether it is written as `staticmethod(a.b.f)` or `classmethod(a.b.f)`.
+    pub(crate) wrapper: Option<Wrapper>,
 }
 
 /// What a name may be that is not an import.
@@ -62,6 +62,8 @@ pub(crate) enum ResolvedEntity {
     Lambda(FuncId, bool),
     /// A function that belongs to the class of the object it is read from.
     Method(FuncId),
+    /// A class method, which also gets the class if it is read from the class.
+    ClassMethod(FuncId),
     Class(ClassId),
     /// What is read from a class.
     ClassAttribute(ClassId, String),
