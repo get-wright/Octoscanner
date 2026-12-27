@@ -1646,6 +1646,10 @@ fn resolve_file_calls_with_resolver(
         let call_ctx = CallResolveCtx {
             file: s.file_id,
             current_class,
+            self_var: f.local_bindings.iter().find_map(|binding| match binding {
+                LocalBindingFact::IsSelf { var } => Some(*var),
+                _ => None,
+            }),
             nested_map,
             objects: Objects {
                 classes,
@@ -2095,21 +2099,20 @@ impl Objects<'_> {
         after: usize,
         resolver: &mut PyResolver<'_>,
     ) -> Vec<FuncId> {
-        let methods = self.kinds_of_methods(class, name, after, resolver);
+        let owners = self.owners(&[class], name, after);
+        let methods = self.kinds_of_methods(owners, name, resolver);
         let methods: BTreeSet<FuncId> = methods.into_iter().map(|(method, _)| method).collect();
         methods.into_iter().collect()
     }
 
-    /// The same, each with [`Wrapper::Class`] if it is a class method there. One function may be a
-    /// class method in one place and not in another.
+    /// Those of the `owners` of `name`, each with [`Wrapper::Class`] if it is a class method there.
+    /// One function may be a class method in one place and not in another.
     fn kinds_of_methods(
         &self,
-        class: ClassId,
+        owners: BTreeSet<ClassId>,
         name: &str,
-        after: usize,
         resolver: &mut PyResolver<'_>,
     ) -> BTreeSet<(FuncId, Option<Wrapper>)> {
-        let owners = self.owners(&[class], name, after);
         let members = self.members(owners, name, true, resolver);
         let methods = members.iter().filter_map(|lead| match lead.target {
             Some(ResolvedEntity::Method(method)) => Some((method, None)),
@@ -2215,7 +2218,8 @@ impl Objects<'_> {
                         Some(ResolvedEntity::ClassAttribute(class, name)) if self.steps > 0 => {
                             let steps = self.steps - 1;
                             let of_other = Objects { steps, ..*self };
-                            let methods = of_other.kinds_of_methods(*class, name, 0, resolver);
+                            let owners = of_other.owners(&[*class], name, 0);
+                            let methods = of_other.kinds_of_methods(owners, name, resolver);
                             // What is read from a class is bound to it if it is a class method.
                             methods
                                 .into_iter()
@@ -2293,6 +2297,8 @@ impl Objects<'_> {
 struct CallResolveCtx<'a> {
     file: FileId,
     current_class: Option<ClassId>,
+    /// The first parameter of a method: the object, which may be one of a subclass.
+    self_var: Option<SymbolId>,
     nested_map: Option<&'a BTreeMap<String, FuncId>>,
     objects: Objects<'a>,
     guessed_vars: &'a FxHashSet<SymbolId>,
@@ -2596,6 +2602,12 @@ fn resolve_call_site(
         let methods = classes.flat_map(|&class| ctx.objects.methods(class, method, 0, resolver));
         let methods: BTreeSet<FuncId> = methods.collect();
         let targets: Vec<FuncId> = methods.into_iter().collect();
+        if ctx.self_var == Some(variable)
+            && let Some(class) = ctx.current_class
+            && let Some(found) = resolve_overridden(ctx, call, (class, method), &targets, resolver)
+        {
+            return found;
+        }
         if targets.len() == 1 {
             return (CallResolution::Resolved(targets), SelfArg::Bound.into());
         }
@@ -2619,6 +2631,54 @@ fn resolve_call_site(
         report(call, dynamic, resolver);
     }
     (CallResolution::Unresolved(dynamic), SelfArg::None.into())
+}
+
+/// What `self.method(...)` in `class` may run if `self` is an object of a subclass, whose method
+/// then runs: the `own` ones of the class first, which the limit on targets so keeps. `None` if the
+/// subclasses add none.
+fn resolve_overridden(
+    ctx: &CallResolveCtx<'_>,
+    call: &PyCallHint,
+    (class, method): (ClassId, &str),
+    own: &[FuncId],
+    resolver: &mut PyResolver<'_>,
+) -> Option<(CallResolution, SelfArgs)> {
+    let dynamic = IncompleteCode::DynamicDispatchOrReflection;
+    let subclasses = &ctx.objects.member_names.subclasses[&class];
+    let owners = ctx.objects.owners(subclasses, method, 0);
+    let classes = ctx.objects.classes;
+    if owners
+        .iter()
+        .any(|owner| classes[owner.0].is_unknown(method))
+    {
+        report(call, dynamic, resolver);
+    }
+    let theirs: BTreeSet<FuncId> = if own.is_empty() {
+        // What subclasses assign is followed already, as what the name leads to.
+        let defs = owners
+            .iter()
+            .filter_map(|owner| classes[owner.0].method(method));
+        defs.collect()
+    } else {
+        let theirs = ctx.objects.kinds_of_methods(owners, method, resolver);
+        theirs.into_iter().map(|(method, _)| method).collect()
+    };
+    let mut targets = own.to_vec();
+    targets.extend(theirs.into_iter().filter(|method| !own.contains(method)));
+    if targets.len() == own.len() {
+        return None;
+    }
+    // A class without the method may be an abstract one: what else runs is not known.
+    let resolution = if own.is_empty() {
+        report(call, dynamic, resolver);
+        CallResolution::Guessed {
+            targets,
+            certain: false,
+        }
+    } else {
+        CallResolution::PolymorphicMayTaint(targets)
+    };
+    Some((resolution, SelfArg::Bound.into()))
 }
 
 fn entity_to_call_resolution(
@@ -2659,7 +2719,8 @@ fn entity_to_call_resolution(
         }
         // A direct class attribute call does NOT bind `self`, but a class method gets the class.
         ResolvedEntity::ClassAttribute(class, name) => {
-            let methods = ctx.objects.kinds_of_methods(*class, name, 0, resolver);
+            let owners = ctx.objects.owners(&[*class], name, 0);
+            let methods = ctx.objects.kinds_of_methods(owners, name, resolver);
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }

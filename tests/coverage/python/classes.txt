@@ -314,7 +314,7 @@ class B:
         pass
 class A(B):
     def handle(self, x):
-        sink(x) #~ report, gap #37
+        sink(x) #~ report
 def main():
     A().go(src())
 
@@ -326,7 +326,7 @@ class C(Base):
     def setup(self):
         self.q = src()
 def main():
-    sink(C().q) #~ report, gap #37
+    sink(C().q) #~ report
 
 === abstract-base-parameter
 import abc
@@ -356,7 +356,7 @@ def main():
 === mixin-calls-sibling-method
 class M:
     def go(self):
-        sink(self.get()) #~ report, gap #37
+        sink(self.get()) #~ report
 class A:
     def get(self):
         return src()
@@ -2277,3 +2277,181 @@ class A:
 A.show = same
 def main():
     sink(A.show(src())) #~ report
+
+=== override-that-the-base-class-has-no-method-for
+class Base:
+    def show(self, v):
+        self.handle(v)
+class Child(Base):
+    def handle(self, v):
+        sink(v) #~ report
+def main():
+    Child().show(src())
+
+=== override-that-returns-the-value
+class Base:
+    def handle(self, v):
+        return "k"
+    def show(self, v):
+        sink(self.handle(v)) #~ report
+class Child(Base):
+    def handle(self, v):
+        return v
+def main():
+    Child().show(src())
+
+=== override-by-an-assignment-in-the-class-body
+def loud(self, v):
+    sink(v) #~ report
+class Base:
+    def handle(self, v):
+        pass
+    def show(self, v):
+        self.handle(v)
+class Child(Base):
+    handle = loud
+def main():
+    Child().show(src())
+
+=== override-that-a-mixin-brings
+class Base:
+    def handle(self, v):
+        pass
+    def show(self, v):
+        self.handle(v)
+class Mixin:
+    def handle(self, v):
+        sink(v) #~ report
+class Child(Mixin, Base):
+    pass
+def main():
+    Child().show(src())
+
+=== override-two-classes-down-in-another-file
+--- base.py
+class Base:
+    def handle(self, v):
+        pass
+    def show(self, v):
+        self.handle(v)
+--- child.py
+from base import Base
+class Middle(Base):
+    pass
+class Child(Middle):
+    def handle(self, v):
+        sink(v) #~ report
+--- a.py
+from child import Child
+def main():
+    Child().show(src())
+
+=== override-of-a-class-method
+class Base:
+    @classmethod
+    def handle(cls, v):
+        pass
+    @classmethod
+    def show(cls, v):
+        cls.handle(v)
+class Child(Base):
+    @classmethod
+    def handle(cls, v):
+        sink(v) #~ report
+def main():
+    Child.show(src())
+
+=== override-of-a-static-method
+class Base:
+    @staticmethod
+    def handle(v):
+        pass
+    def show(self, v):
+        self.handle(v)
+class Child(Base):
+    @staticmethod
+    def handle(v):
+        sink(v) #~ report, gap no-issue: a static method called through an object is not followed
+def main():
+    Child().show(src())
+
+=== override-that-a-call-makes
+def make(f):
+    return f
+def loud(self, v):
+    sink(v) #~ report, gap no-issue: what `handle = make(loud)` runs is not followed
+class Base:
+    def handle(self, v):
+        pass
+    def show(self, v):
+        self.handle(v)
+class Child(Base):
+    handle = make(loud)
+def main():
+    Child().show(src())
+
+=== override-of-a-method-held-in-a-variable
+class Base:
+    def handle(self, v):
+        pass
+    def show(self, v):
+        h = self.handle
+        h(v)
+class Child(Base):
+    def handle(self, v):
+        sink(v) #~ report, gap #37
+def main():
+    Child().show(src())
+
+=== override-called-by-a-function-inside-the-method
+class Base:
+    def handle(self, v):
+        pass
+    def show(self, v):
+        def inner():
+            self.handle(v)
+        inner()
+class Child(Base):
+    def handle(self, v):
+        sink(v) #~ report, gap #37
+def main():
+    Child().show(src())
+
+=== override-called-through-type-of-self
+class Base:
+    def handle(self, v):
+        pass
+    def show(self, v):
+        type(self).handle(self, v)
+class Child(Base):
+    def handle(self, v):
+        sink(v) #~ report, gap #37
+def main():
+    Child().show(src())
+
+=== override-in-a-sibling-of-the-class-that-runs
+class Base:
+    def handle(self, v):
+        pass
+    def show(self, v):
+        self.handle(v)
+class Child(Base):
+    def handle(self, v):
+        sink(v) #~ clean, gap no-issue: the object that a method runs on is not told apart
+class Other(Base):
+    pass
+def main():
+    Other().show(src())
+    Child().handle("k")
+
+=== override-that-does-not-clean-what-the-base-method-cleans
+class Base:
+    def clean(self, v):
+        return "k"
+    def show(self, v):
+        sink(self.clean(v)) #~ clean, gap no-issue: the object that a method runs on is not told apart
+class Child(Base):
+    def clean(self, v):
+        return v
+def main():
+    Base().show(src())
