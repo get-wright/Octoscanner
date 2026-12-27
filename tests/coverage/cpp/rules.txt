@@ -520,6 +520,75 @@ void f(int a) {
     walk([&]() { sink(src()); });
 }
 
+# The grammar reads `T a(get(n));` and `int f(Row(Arg));` alike, and both are read as a call, so
+# that no call of a declared object is lost.
+
+=== rule-prototype-parameter-is-no-call
+--- rule
+pattern: Row(...)
+--- a.cc
+struct Arg { };
+struct Row { Row(Arg); };
+int f(Row(Arg)); //~ clean, gap #227
+
+# Neither a variable that has the name of a class nor `sizeof` makes the call a parameter.
+
+=== rule-call-with-a-variable-named-like-a-class
+--- rule
+pattern: get(...)
+--- a.cc
+struct Row { int v; };
+char *get(char *p);
+struct T { T(char *p); };
+void m(char *p) {
+    char *Row = p;
+    T a(get(Row)); //~ report
+}
+
+=== rule-call-with-the-size-of-a-class
+--- rule
+pattern: load(...)
+--- a.cc
+#include <cstddef>
+struct Row { int v; };
+char *load(size_t n);
+struct T { T(char *p); };
+void m() {
+    T a(load(sizeof(struct Row))); //~ report, gap no-issue: `struct` in the parentheses keeps it a function
+    T b(load(sizeof(Row))); //~ report
+}
+
+=== rule-source-in-the-parentheses-of-an-object
+--- rule
+mode: taint
+pattern-sources: [{pattern: load(...)}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.cc
+#include <cstddef>
+void sink(const char *p);
+struct Row { int v; };
+char *load(size_t n);
+struct T { char *v; T(char *p) : v(p) { } void show() { sink(v); } }; //~ report
+void m() {
+    T a(load(sizeof(Row)));
+    a.show();
+}
+
+=== rule-sink-in-the-parentheses-of-an-object
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sinks: [{pattern: get(...)}]
+--- a.cc
+struct Row { int v; };
+char *src();
+char *get(char *p);
+struct T { T(char *p); };
+void m() {
+    char *Row = src();
+    T a(get(Row)); //~ report
+}
+
 === value-sink-second-argument
 --- rule
 mode: taint

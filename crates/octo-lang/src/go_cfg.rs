@@ -10,6 +10,7 @@
 //! `PrecisionTierGap` on unmodeled concurrency/closure constructs).
 
 use crate::chain::{names_in, subtree, unfollowed_index};
+use crate::go_lower::is_other_or_punctuated_type;
 use crate::go_pointers::{Pointee, Pointers, PointsTo};
 use crate::nesting::owner;
 use crate::python_cfg::compute_temp_liveness;
@@ -2920,7 +2921,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
     /// Whether `node` is the `[T]` of a generic function, or the `[i]` of an element.
     fn is_type_args(&self, node: AstNodeId) -> bool {
-        self.ast.node(node).detail == AstNodeDetail::Container(ContainerKind::Other)
+        is_other_or_punctuated_type(self.ast.node(node).detail)
     }
 
     /// Lowers what is called by a call with children `kids`.
@@ -3386,8 +3387,7 @@ fn split_case(ast: &NormalizedAst, case: AstNodeId) -> (&[AstNodeId], &[AstNodeI
     {
         (&kids[..1], &kids[1..])
     } else if first_kind == AstNodeKind::Identifier
-        || (first_kind == AstNodeKind::Container
-            && first_detail == AstNodeDetail::Container(ContainerKind::Other))
+        || (first_kind == AstNodeKind::Container && is_other_or_punctuated_type(first_detail))
     {
         // Type case leading type expression(s).
         let split = kids
@@ -3395,7 +3395,7 @@ fn split_case(ast: &NormalizedAst, case: AstNodeId) -> (&[AstNodeId], &[AstNodeI
             .position(|&k| {
                 !matches!(ast.node(k).kind, AstNodeKind::Identifier)
                     && !(ast.node(k).kind == AstNodeKind::Container
-                        && ast.node(k).detail == AstNodeDetail::Container(ContainerKind::Other))
+                        && is_other_or_punctuated_type(ast.node(k).detail))
             })
             .unwrap_or(kids.len());
         (&kids[..split], &kids[split..])
