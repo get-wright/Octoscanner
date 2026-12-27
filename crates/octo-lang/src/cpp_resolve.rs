@@ -219,7 +219,9 @@ impl<'a> Classes<'a> {
     }
 
     /// Whether an `arg` is known to convert to a `param`, seen from `namespace`. Which
-    /// constructors and conversion operators a class has is not looked up.
+    /// constructors and conversion operators a class has is not looked up, so two classes of the
+    /// project are `Doubtful` unless the parameter's is a base of the argument's.
+    /// `ArgClasses::takes_another_class` relies on that.
     fn conversion(&self, param: &str, arg: &str, namespace: &str) -> Fit {
         let is_std = |ty: &str| ty.starts_with("std::") && !is_number_type(ty);
         let is_basic = |ty: &str| is_number_type(ty) || ty.ends_with('*');
@@ -934,6 +936,45 @@ impl Resolver<'_> {
     }
 }
 
+/// The classes of the arguments of a call, to pass over overloads that take other classes. That
+/// is much cheaper than ranking them, and a name may have very many.
+struct ArgClasses<'a, 'c> {
+    classes: &'c Classes<'c>,
+    args: &'c [Option<String>],
+    /// The class of each argument with its bases, seen from a namespace: that of the overload
+    /// that was looked at last.
+    seen_from: Option<(&'a str, Vec<Option<Vec<String>>>)>,
+}
+
+impl<'a> ArgClasses<'a, '_> {
+    /// Whether a parameter of `overload` is a class of the project that its argument is not, and
+    /// does not derive from. Not said of a template or of one with `...`.
+    fn takes_another_class(&mut self, overload: &IndexedFunc<'a>) -> bool {
+        let (classes, f) = (self.classes, overload.f);
+        if f.takes_more || f.is_template {
+            return false;
+        }
+        if self
+            .seen_from
+            .as_ref()
+            .is_none_or(|(from, _)| *from != f.namespace)
+        {
+            let lineages = self.args.iter().map(|arg| {
+                let class = classes.class_of(arg.as_deref()?, &f.namespace)?;
+                Some(classes.transitive_bases(&class))
+            });
+            self.seen_from = Some((&f.namespace, lineages.collect()));
+        }
+        let params = overload.param_classes.get_or_init(|| {
+            let types = f.param_types.iter();
+            types.map(|ty| classes.class_of(ty, &f.namespace)).collect()
+        });
+        let lineages = self.seen_from.iter().flat_map(|(_, lineages)| lineages);
+        let mut pairs = params.iter().zip(lineages);
+        pairs.any(|pair| matches!(pair, (Some(param), Some(arg)) if !arg.contains(param)))
+    }
+}
+
 /// Which of `overloads` a call with arguments of these types may mean: those that fit best, and how
 /// well they do. Which conversion C++ prefers is not judged.
 fn fitting_overloads<'a>(
@@ -963,41 +1004,27 @@ fn fitting_overloads<'a>(
         let needs_default = worst <= Fit::Unknown && count != args.len();
         Some((other_count, worst, needs_default))
     };
-    // To find that an argument is of another class than a parameter is much cheaper than to rank
-    // the overload, and a name may have very many of them. Which classes the arguments are, and
-    // their bases, depends on the namespace of the overload; kept for the next one of the same.
-    let mut seen_from: Option<(&str, Vec<Option<Vec<String>>>)> = None;
-    let mut takes_another_class = |of: &IndexedFunc<'a>| {
-        let f = of.f;
-        if f.takes_more || f.is_template {
-            return false;
-        }
-        if seen_from
-            .as_ref()
-            .is_none_or(|(from, _)| *from != f.namespace)
-        {
-            let lineages = args.iter().map(|arg| {
-                let class = classes.class_of(arg.as_deref()?, &f.namespace)?;
-                Some(classes.transitive_bases(&class))
-            });
-            seen_from = Some((&f.namespace, lineages.collect()));
-        }
-        let params = of.param_classes.get_or_init(|| {
-            let types = f.param_types.iter();
-            types.map(|ty| classes.class_of(ty, &f.namespace)).collect()
-        });
-        let mut pairs = params
-            .iter()
-            .zip(seen_from.iter().flat_map(|(_, args)| args));
-        pairs.any(|pair| matches!(pair, (Some(param), Some(arg)) if !arg.contains(param)))
+    // An overload that takes another class does not fit or ranks `Doubtful`, so it is not ranked
+    // at first, and `None` in `ranks` says "does not fit" or "not ranked". That is enough if one
+    // of the others takes this number of arguments and ranks better than `Doubtful`: then none
+    // that is left out is the best, the same as it or better. The number counts first: `false`
+    // sorts before `true`, so a `Doubtful` one that takes it beats an exact one that does not.
+    // One with `...` is never left out, as it may be meant all the same.
+    let mut arg_classes = ArgClasses {
+        classes,
+        args: &args,
+        seen_from: None,
     };
     let mut ranks: Vec<_> = overloads
         .iter()
-        .map(|of| (!takes_another_class(of)).then(|| rank(of.f)).flatten())
+        .map(|of| {
+            (!arg_classes.takes_another_class(of))
+                .then(|| rank(of.f))
+                .flatten()
+        })
         .collect();
-    // Those left out would rank `Doubtful`, which matters only if none ranks better than that.
-    let is_better = |rank: &(bool, Fit, bool)| !rank.0 && rank.1 < Fit::Doubtful;
-    if !ranks.iter().flatten().any(is_better) {
+    let is_enough = |rank: &(bool, Fit, bool)| !rank.0 && rank.1 < Fit::Doubtful;
+    if !ranks.iter().flatten().any(is_enough) {
         ranks = overloads.iter().map(|of| rank(of.f)).collect();
     }
     let Some(&best) = ranks.iter().flatten().min() else {
