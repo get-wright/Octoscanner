@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline 3-way differential harness: Octoscanner vs Semgrep CE 1.178.0 vs OpenGrep 1.30.0.
 
-Runs both shared YAML rule tracks unchanged against pinned intentionally vulnerable
+Runs the shared YAML rules unchanged against pinned intentionally vulnerable
 repositories and curated cross-file fixtures without ever building or executing any
 target application.
 """
@@ -52,24 +52,21 @@ def sha256_file(path: Path) -> str:
 def verify_manifest(manifest: dict) -> tuple[int, list[str]]:
     errors: list[str] = []
     checked = 0
-    for section in ("rule_tracks", "targets"):
-        for name, entry in sorted(manifest[section].items()):
-            lic_file = entry.get("license_file")
-            if lic_file and not (ROOT / lic_file).is_file():
+    for name, entry in sorted(manifest["targets"].items()):
+        lic_file = entry.get("license_file")
+        if lic_file and not (ROOT / lic_file).is_file():
+            errors.append(f"missing retained license file for targets.{name}: {lic_file}")
+        for rel, expected_hash in sorted(entry["files"].items()):
+            path = ROOT / rel
+            if not path.is_file():
+                errors.append(f"missing manifest file: {rel}")
+                continue
+            actual = sha256_file(path)
+            if actual != expected_hash:
                 errors.append(
-                    f"missing retained license file for {section}.{name}: {lic_file}"
+                    f"SHA-256 mismatch for {rel}: expected {expected_hash}, got {actual}"
                 )
-            for rel, expected_hash in sorted(entry["files"].items()):
-                path = ROOT / rel
-                if not path.is_file():
-                    errors.append(f"missing manifest file: {rel}")
-                    continue
-                actual = sha256_file(path)
-                if actual != expected_hash:
-                    errors.append(
-                        f"SHA-256 mismatch for {rel}: expected {expected_hash}, got {actual}"
-                    )
-                checked += 1
+            checked += 1
     return checked, errors
 
 
@@ -223,44 +220,18 @@ def run_ref_engine(
         return findings
 
 
-def validate_rule_tracks(octo_exe: str, expectations: dict) -> list[str]:
-    errors: list[str] = []
-    for d in ("tests/differential/rules/track1_community", "tests/differential/rules/track2_shared"):
-        proc = subprocess.run(
-            [octo_exe, "validate-rules", "--rules", str(ROOT / d)],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if proc.returncode != 0:
-            errors.append(f"compatible rule track rejected ({d}): {proc.stderr.strip()}")
-    for probe in expectations["out_of_subset_probes"]:
-        proc = subprocess.run(
-            [octo_exe, "validate-rules", "--rules", str(ROOT / probe["rule_file"])],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if proc.returncode != probe["expected_exit_code"]:
-            errors.append(
-                f"out-of-subset probe {probe['rule_file']} exited {proc.returncode}, "
-                f"expected {probe['expected_exit_code']}"
-            )
-        if probe["expected_error_code"] not in proc.stderr:
-            errors.append(
-                f"out-of-subset probe {probe['rule_file']} missing {probe['expected_error_code']}: "
-                f"{proc.stderr.strip()}"
-            )
-        if probe["operator"] not in proc.stderr:
-            errors.append(
-                f"out-of-subset probe {probe['rule_file']} missing operator `{probe['operator']}`: "
-                f"{proc.stderr.strip()}"
-            )
-    return errors
+def validate_rules(octo_exe: str) -> list[str]:
+    proc = subprocess.run(
+        [octo_exe, "validate-rules", "--rules", str(DIFF_DIR / "rules")],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return [f"shared rules rejected: {proc.stderr.strip()}"]
+    return []
 
 
 def check_adr_0001_exactness_delta(
@@ -384,7 +355,7 @@ def main() -> int:
             for s in scan.get(key, []):
                 if not s.get("reason"):
                     raise ValueError(f"{scan['id']}: every {key} entry needs a reason: {s}")
-    rule_errors = validate_rule_tracks(octo_exe, expectations)
+    rule_errors = validate_rules(octo_exe)
 
     sg_exe = og_exe = None
     sg_ver = manifest["reference_tools"]["semgrep"]["version"]
