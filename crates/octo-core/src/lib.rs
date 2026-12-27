@@ -28,11 +28,11 @@ pub use ids::{
 pub use ir::{
     BasicBlock, CallInstr, CallTarget, CapturedVar, DirectCallPatternSpec, EdgeKind, FileCfgs,
     FileSymbols, FocusTarget, FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint,
-    IndirectSinkHint, Lval, LvalOffset, Nesting, ParamRef, RawSpecMatch, Rval, RvalKind, ScopeInfo,
-    SecondNames, SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase, is_result_number,
-    without_std_prefix,
+    IndirectSinkHint, Lval, LvalOffset, Nesting, PACK_MARKER, ParamRef, RawSpecMatch, Rval,
+    RvalKind, ScopeInfo, SecondNames, SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+    is_result_number, without_std_prefix,
 };
-pub use library::{c_function_arguments, cpp_function_arguments};
+pub use library::{c_function_arguments, cpp_function_arguments, may_take, passes_more};
 pub use names::{FullName, ImportedNames, ImportedNamesBuilder, NameId, NameUse};
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,

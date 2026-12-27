@@ -5,7 +5,7 @@ use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
     CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CallTarget, CapturedVar,
     FunctionCfg, IlNodeId, Lval, ParamRef, Rval, RvalKind, SecondNames, SelfArg, SymbolId, VarBase,
-    c_function_arguments,
+    c_function_arguments, passes_more,
 };
 use std::collections::BTreeMap;
 
@@ -205,9 +205,10 @@ impl LibraryCalls<'_> {
         }
         let mut model = self.models.model_for(call)?;
         // With more arguments than the library function takes, it is another one. Fewer may be
-        // all that is written: `memcpy(to, rest...)` passes on a pack.
+        // all that is written: a macro of a header that was not found may stand for several.
         if let CallTarget::Direct { name, .. } = &call.callee
-            && c_function_arguments(name).is_some_and(|takes| call.args.len() > *takes.end())
+            && c_function_arguments(name)
+                .any(|takes| passes_more(&takes, call.args.len(), call.packs()))
         {
             return None;
         }

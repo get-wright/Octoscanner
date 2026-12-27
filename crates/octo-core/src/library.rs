@@ -1,6 +1,6 @@
 //! The library functions whose effect is known, each with the least and the most number of
-//! arguments that a call of it can have. A function of another number of arguments that has the
-//! name of one of them is not that function.
+//! arguments that a call of it can have, and whether a call can mean one of them. A function of
+//! another number of arguments that has the name of one of them is not that function.
 
 use crate::without_std_prefix;
 use std::ops::RangeInclusive;
@@ -73,7 +73,10 @@ const C_FUNCTIONS: &[(&str, usize, usize)] = &[
 
 /// Those that only C++ has, in `std`.
 const STD_FUNCTIONS: &[(&str, usize, usize)] = &[
-    ("move", 1, 4),
+    // `std::move` passes on one value, or moves a range, with or without an execution policy.
+    // It never takes two: a function with forms that leave a gap has a row for each.
+    ("move", 1, 1),
+    ("move", 3, 4),
     ("forward", 1, 1),
     ("to_string", 1, 1),
     ("string", 0, MORE),
@@ -83,19 +86,35 @@ const STD_FUNCTIONS: &[(&str, usize, usize)] = &[
     ("make_shared", 0, MORE),
 ];
 
-fn look_up(table: &[(&str, usize, usize)], name: &str) -> Option<RangeInclusive<usize>> {
+fn look_up<'a>(
+    table: &'static [(&str, usize, usize)],
+    name: &'a str,
+) -> impl Iterator<Item = RangeInclusive<usize>> + 'a {
     let name = without_std_prefix(name);
-    let found = table.iter().find(|(function, ..)| *function == name);
-    found.map(|&(_, least, most)| least..=most)
+    let rows = table.iter().filter(move |(function, ..)| *function == name);
+    rows.map(|&(_, least, most)| least..=most)
 }
 
-/// How many arguments a call of the C or POSIX function `name` can have. `None` if no function of
+/// How many arguments a call of the C or POSIX function `name` can have. Nothing if no function of
 /// that name is known. `name` may be written with `std::` or `::`.
-pub fn c_function_arguments(name: &str) -> Option<RangeInclusive<usize>> {
+pub fn c_function_arguments(name: &str) -> impl Iterator<Item = RangeInclusive<usize>> + '_ {
     look_up(C_FUNCTIONS, name)
 }
 
 /// Like [`c_function_arguments`], and also for the functions that only C++ has.
-pub fn cpp_function_arguments(name: &str) -> Option<RangeInclusive<usize>> {
-    look_up(C_FUNCTIONS, name).or_else(|| look_up(STD_FUNCTIONS, name))
+pub fn cpp_function_arguments(name: &str) -> impl Iterator<Item = RangeInclusive<usize>> + '_ {
+    look_up(C_FUNCTIONS, name).chain(look_up(STD_FUNCTIONS, name))
+}
+
+/// Whether a call passes more arguments than a function that takes `takes` can have. `written`
+/// counts the arguments of the call, of which `packs` are `xs...`: each passes any number, also
+/// none.
+pub fn passes_more(takes: &RangeInclusive<usize>, written: usize, packs: usize) -> bool {
+    written.saturating_sub(packs) > *takes.end()
+}
+
+/// Whether a call can mean a function that takes `takes` arguments, counted as for
+/// [`passes_more`].
+pub fn may_take(takes: &RangeInclusive<usize>, written: usize, packs: usize) -> bool {
+    !passes_more(takes, written, packs) && (packs > 0 || written >= *takes.start())
 }

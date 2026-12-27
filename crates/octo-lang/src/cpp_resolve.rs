@@ -14,7 +14,7 @@ use crate::cpp_index::{
 use crate::header_lookup::{Fitting, HeaderLookup, UnitText};
 use octo_core::{
     ByteSpan, CallResolution, FileId, FuncId, IncompleteCode, IncompleteSiteKey, SelfArg,
-    cpp_function_arguments, without_std_prefix,
+    cpp_function_arguments, may_take, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::OnceCell;
@@ -639,9 +639,10 @@ impl Resolver<'_> {
         let mut found =
             self.find_targets(site, &candidates, &names, may_be_member, &call.arg_types);
         // Whether one of the names is of a library function that can take the arguments.
+        let written = call.arg_types.len();
         let is_library = call.callee_names.iter().any(|name| {
             cpp_function_arguments(strip_template_args(name))
-                .is_some_and(|takes| takes.contains(&call.arg_types.len()))
+                .any(|takes| may_take(&takes, written, call.packs))
         });
         if is_library && self.may_mean_library(site, &found) {
             found.certainty = Certainty::MayBeOther;
@@ -664,10 +665,10 @@ impl Resolver<'_> {
         };
         let all_elsewhere = !found.targets.is_empty() && found.targets.iter().all(is_elsewhere);
         // The library declares no class of the project: one that takes such a class, and fits
-        // the arguments exactly, is what is meant.
+        // the arguments exactly, is what is meant. A parameter that gets no argument says nothing.
         let takes_own_class = |func: &FuncId| {
             let f = target(func).f;
-            let mut types = f.param_types.iter();
+            let mut types = f.param_types.iter().take(site.call.arg_types.len());
             types.any(|ty| self.classes.class_of(ty, &f.namespace).is_some())
         };
         let is_own = found.fit == Fit::Exact && found.targets.iter().all(takes_own_class);
@@ -1192,5 +1193,5 @@ fn is_known_library_name(call: &CppCallHint, name: &str) -> bool {
                 "c_str" | "data" | "size" | "length" | "empty" | "begin" | "end" | "substr"
             );
     }
-    cpp_function_arguments(name).is_some()
+    cpp_function_arguments(name).next().is_some()
 }

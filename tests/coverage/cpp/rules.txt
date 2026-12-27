@@ -519,6 +519,82 @@ void f(mover printf) {
     sink(p - 5); //~ report, gap no-issue: a variable of a named function type with a library name
 }
 
+=== rule-taint-library-call-that-expands-a-pack
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+template <class... E> void f(E... extra) {
+    char a[64] = "", b[64] = "";
+    std::strcpy(a, src(), extra...);
+    sink(a); //~ report
+    ::strcpy(b, src(), extra...);
+    sink(b); //~ report
+}
+template <class... A> void g(A... rest) {
+    char c[64] = "";
+    ::memcpy(c, rest...);
+    sink(c); //~ report
+}
+void h() { f(); g(src(), 4); }
+--- tests/stub.cc
+extern "C" char *strcpy(char *to, const char *from) { return to; }
+extern "C" void *memcpy(void *to, const void *from, unsigned long n) { return to; }
+
+=== rule-taint-function-with-a-class-parameter-that-gets-no-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void f(char *b) {
+    const char *s = src();
+    strcpy(b, s);
+    sink(b); //~ report
+}
+--- stub.cc
+struct Options { int k; };
+char *strcpy(char *to, const char *from, Options o = Options()) { return to; }
+
+=== rule-taint-move-with-two-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+int move(int, int);
+void f() {
+    sink(::move(src(), 1));
+}
+--- own.cc
+int move(int a, int b) { return 0; }
+
+=== rule-taint-move-of-a-range-beside-an-own-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <algorithm>
+using namespace std;
+void f() {
+    char *in[2] = { (char *)src(), 0 };
+    char *out[2];
+    sink(move(in, in + 2, out)); //~ report
+}
+--- own.cc
+void *move(void *a, void *b, void *c) { return 0; }
+
 === rule-taint-variable-with-the-name-of-a-library-function
 --- rule
 mode: taint

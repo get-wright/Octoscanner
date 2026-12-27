@@ -20,7 +20,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
-    OriginSpan, PathExistenceProbe, ProgramModel, SelfArg, c_function_arguments,
+    OriginSpan, PathExistenceProbe, ProgramModel, SelfArg, c_function_arguments, may_take,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
@@ -1309,7 +1309,7 @@ pub fn build_c_program_model_from_summaries(
             // may be a stub, or belong to another program of the scan.
             let is_of_unit = ext_defs.iter().any(|&(unit, ..)| unit == tu_file);
             let is_library =
-                c_function_arguments(name).is_some_and(|takes| takes.contains(&call.arg_count));
+                c_function_arguments(name).any(|takes| may_take(&takes, call.arg_count, 0));
             return Some(if !is_of_unit && is_library {
                 CallResolution::Guessed {
                     targets,
@@ -1545,5 +1545,5 @@ pub(crate) fn unknown_callee_resolution(is_known_library_fn: bool) -> CallResolu
 /// Whether `callee`, if it is no function of the project, is a C library function whose effect is
 /// known: what a library model says, or only a result that depends on its arguments.
 pub(crate) fn is_known_c_stdlib_fn(callee: &str) -> bool {
-    c_function_arguments(callee).is_some()
+    c_function_arguments(callee).next().is_some()
 }
