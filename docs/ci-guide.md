@@ -50,7 +50,8 @@ python3 -c 'import json; print(json.load(open("/var/tmp/report.json"))["complete
 
 **If your gate must not miss a flaw, fail the job on 3**; if the scan only advises, let it pass
 and print the counts. Expect 3 on large projects and C or C++ code: all four projects below hit
-limits, and Redis had about 1,500 syntax errors. You can raise a limit (`scan --help`) or leave a
+limits, and Redis had about 1,500 syntax errors, nearly all in its copy of jemalloc, whose headers
+are written when it is built. You can raise a limit (`scan --help`) or leave a
 file out (`--exclude`), which also leaves it unchecked. Exit code 1 can be incomplete too: see
 `completeness.has_degradation`.
 
