@@ -7,12 +7,6 @@
       "expected_exit_code": 2,
       "expected_error_code": "E_UNSUPPORTED_OPERATOR",
       "operator": "metavariable-comparison"
-    },
-    {
-      "rule_file": "tests/differential/rules/track1_out_of_subset/tainted-sql-string.yaml",
-      "expected_exit_code": 2,
-      "expected_error_code": "E_UNSUPPORTED_OPERATOR",
-      "operator": "metavariable-regex"
     }
   ],
   "scans": [

@@ -6,15 +6,17 @@ use crate::compiled_plan::{
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_joined_late};
 use crate::names::{
-    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
+    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted,
+    same_import, text_matches,
 };
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
     is_template_name, keywords_allow, literal_nodes_match, match_span, matched_declarator,
     metavariable_target, statement_alternatives, string_content_matches, template_base,
     wildcard_container_matches, written_around_children,
 };
+use octo_core::limits::REGEX_BYTES_PER_STATE;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
     IncompleteCode, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, RawSpecMatch,
@@ -222,14 +224,6 @@ impl FileIndex {
                 blocks.push(id);
             }
 
-            let is_matchable = !matches!(
-                kind,
-                AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator
-            );
-            if needs_all_matchable && is_matchable {
-                all_matchable.push(id);
-            }
-
             if track_tokens && kind == AstNodeKind::Identifier {
                 let text = ast.slice(node.span);
                 if let Some(tid) = plan.token_id(text) {
@@ -241,6 +235,14 @@ impl FileIndex {
                 {
                     present_tokens.set(tid);
                 }
+            }
+
+            // What follows are the places where a pattern can match.
+            if !is_searched(ast, id) {
+                continue;
+            }
+            if needs_all_matchable {
+                all_matchable.push(id);
             }
 
             if needs_calls && is_call_node(kind) {
@@ -258,7 +260,6 @@ impl FileIndex {
                     call_buckets[b].record_call(ast, plan, &plan.call_buckets[b], id, args);
                 }
             } else if needs_kinds
-                && is_matchable
                 && kidx < AST_KIND_COUNT
                 && let Some(b) = plan.kind_buckets[kidx]
             {
@@ -448,6 +449,7 @@ impl<'a> OptRuleMatcher<'a> {
                 insides,
                 nots,
                 not_insides,
+                regexes,
                 focus_slot,
             } => {
                 let sc = *slot_count as usize;
@@ -571,7 +573,23 @@ impl<'a> OptRuleMatcher<'a> {
                     matches.retain(|_| excluded.next() == Some(false));
                 }
 
-                // 5. `focus-metavariable` applied strictly after positives and exclusions.
+                // 5. `metavariable-regex` sees what the positive terms bind.
+                for (slot, regex) in regexes {
+                    let ast = self.ast;
+                    matches.retain(|hit| {
+                        let bound = slot.and_then(|slot| hit.env.slots[slot as usize]);
+                        bound.is_some_and(|bound| {
+                            // Many long texts take time as well.
+                            let steps = 1 + ast.node_text(bound.node).len() / REGEX_BYTES_PER_STATE;
+                            (0..steps).all(|_| self.tick()) && text_matches(ast, bound, regex)
+                        })
+                    });
+                    if self.aborted() {
+                        return Vec::new();
+                    }
+                }
+
+                // 6. `focus-metavariable` applied strictly after positives and exclusions.
                 if let Some(fslot) = *focus_slot {
                     let focused = matches.into_iter().filter_map(|m| {
                         let node = m.env.slots.get(fslot as usize).copied().flatten()?.node;

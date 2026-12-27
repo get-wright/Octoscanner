@@ -1,0 +1,694 @@
+=== regex-two-metavariables
+--- rule
+patterns:
+  - pattern: f($X, $Y)
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'a'
+  - metavariable-regex:
+      metavariable: $Y
+      regex: 'b'
+--- a.py
+f(a, b) #~ report
+f(a, c)
+f(c, b)
+f(ab, bb) #~ report
+
+=== regex-unbound
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $Z
+      regex: 'a'
+--- a.py
+f(a)
+f(b)
+
+=== regex-bound-only-in-pattern-not
+--- rule
+patterns:
+  - pattern: f($X)
+  - pattern-not: f($Y, ...)
+  - metavariable-regex:
+      metavariable: $Y
+      regex: a
+--- a.py
+f(a)
+f(b)
+
+=== regex-bound-in-one-alternative
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: f($X)
+      - pattern: g($Y)
+  - metavariable-regex:
+      metavariable: $X
+      regex: a
+--- a.py
+f(a) #~ report
+f(b)
+g(a)
+g(b)
+
+=== regex-either-branch
+--- rule
+pattern-either:
+  - patterns:
+      - pattern: f($X)
+      - metavariable-regex:
+          metavariable: $X
+          regex: a
+  - pattern: g($X)
+--- a.py
+f(a) #~ report
+f(b)
+g(a) #~ report
+g(b) #~ report
+
+=== regex-bound-by-pattern-inside
+--- rule
+patterns:
+  - patterns:
+      - pattern: f($X)
+  - pattern-inside: |
+      def $N(...): ...
+  - metavariable-regex:
+      metavariable: $N
+      regex: test
+--- a.py
+def test_a():
+    f(1) #~ report
+def other():
+    f(2)
+
+=== regex-before-the-pattern
+--- rule
+patterns:
+  - metavariable-regex:
+      metavariable: $X
+      regex: a
+  - pattern: f($X)
+--- a.py
+f(a) #~ report
+f(b)
+
+=== regex-with-focus
+--- rule
+patterns:
+  - pattern: f($X, $Y)
+  - focus-metavariable: $Y
+  - metavariable-regex:
+      metavariable: $X
+      regex: a
+--- a.py
+f(a, b) #~ report
+f(b, a)
+
+=== regex-after-pattern-not
+--- rule
+patterns:
+  - pattern: f($X)
+  - pattern-not: f(a1)
+  - metavariable-regex:
+      metavariable: $X
+      regex: a
+--- a.py
+f(a1)
+f(a2) #~ report
+f(b)
+
+=== regex-focus-on-one-of-several-arguments
+--- rule
+patterns:
+  - pattern: f(..., $X, ...)
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'a'
+  - focus-metavariable: $X
+--- a.py
+f(b, a, c) #~ report
+f(b, c)
+f(a, a) #~ report
+f(b, a, a) #~ report
+
+=== regex-callee
+--- rule
+patterns:
+  - pattern: $F(...)
+  - metavariable-regex:
+      metavariable: $F
+      regex: '(get|post)'
+--- a.py
+get(1) #~ report
+post(1) #~ report
+put(1)
+r.get(1)
+forget(1)
+getter(1) #~ report
+target.post(2)
+
+=== regex-name-as-written
+--- rule
+patterns:
+  - pattern: $F(...)
+  - metavariable-regex:
+      metavariable: $F
+      regex: 'system'
+--- a.py
+import os
+from os import system
+from os import system as s2
+import os as o
+os.system(1)
+system(1) #~ report
+s2(1)
+o.system(1)
+
+=== regex-quoted-contents-are-decoded
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'a\nb'
+--- a.py
+f("a\nb") #~ report
+f("""a #~ report
+b""")
+
+=== regex-dollar-before-last-line-break
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '^a$'
+--- a.py
+f("a") #~ report
+f("""a #~ report
+""")
+f("""a
+
+""")
+
+=== regex-must-not-be-but-match-the-rest
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '^(?!abc$)(a|b)\w+$'
+--- a.py
+f(abc)
+f(abcd) #~ report
+f(bcd) #~ report
+f(zabc)
+
+=== regex-must-not-contain
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '(?!.*b.*)'
+--- a.py
+f(abc)
+f(acc) #~ report
+f(a.b)
+f("""a #~ report
+b""")
+
+=== regex-word-is-ascii
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '\w+$'
+--- a.py
+f(abc) #~ report
+f(äbc)
+f(bäc)
+
+=== regex-class-takes-a-whole-letter
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '[^x]bc$'
+--- a.py
+f(abc) #~ report
+f(äbc) #~ report
+f(ääbc)
+
+=== regex-word-boundary-is-ascii
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'a\b'
+--- a.py
+f("a") #~ report
+f("aä") #~ report
+f("a b") #~ report
+f("ab")
+
+=== regex-flag-in-the-middle
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'a(?i)b'
+--- a.py
+f(ab) #~ report
+f(aB) #~ report
+f(Ab)
+
+=== regex-string-has-its-quotes
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '"abc'
+--- a.py
+f("abc") #~ report
+f('abc')
+f(r"abc")
+f(abc)
+
+=== regex-anchor-holds-for-all-alternatives
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'zabc|abc'
+--- a.py
+f("abc")
+f(abc) #~ report
+f(z.abc)
+f(zabc) #~ report
+
+=== regex-string-has-its-prefix
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'f"'
+--- a.py
+f("abc")
+f(r"abc")
+f(f"abc") #~ report
+
+=== regex-ignores-case-beyond-ascii
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '(?i)s$'
+--- a.py
+f("s") #~ report
+f("ſ") #~ report
+f("z")
+
+=== regex-not-a-word-in-a-class
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '[^\w]'
+--- a.py
+f("ä") #~ report
+f("a")
+f("-") #~ report
+
+=== regex-range-from-a-bracket
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '[]-a]'
+--- a.py
+f("]") #~ report
+f("_") #~ report
+f("a") #~ report
+f("-")
+f("b")
+
+=== regex-dollar-after-carriage-return
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'a$'
+--- a.py
+f("a\r\n")
+f("a\n") #~ report
+
+=== regex-nested-quantifiers-end
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '(a+)+$'
+--- a.py
+f("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!")
+f("aaa") #~ report
+
+=== regex-content-of-an-fstring
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'abc'
+--- a.py
+f(f"abc") #~ report
+f(f"abc{x}")
+
+=== regex-taint-source
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $R.$F(...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: '^(read|recv)$'
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(s):
+    a = s.read()
+    b = s.write()
+    sink(a) #~ report
+    sink(b)
+    sink(s.recv(1)) #~ report
+    sink(s.reader())
+
+=== regex-taint-sink-focus
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: $F($A, $B)
+      - focus-metavariable: $B
+      - metavariable-regex:
+          metavariable: $F
+          regex: 'sink'
+--- a.py
+def f():
+    a = src()
+    sink(1, a) #~ report
+    sink(a, 1)
+    other(1, a)
+    sink2(1, a) #~ report
+
+=== regex-taint-sink-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: sink($A, $B)
+      - metavariable-regex:
+          metavariable: $A
+          regex: '"SELECT'
+--- a.py
+def f():
+    a = src()
+    sink("SELECT 1", a) #~ report
+    sink("select 1", a)
+    sink(a, 1)
+
+=== regex-taint-sanitizer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - patterns:
+      - pattern: $F(...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: '.*(clean|escape)'
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f():
+    a = src()
+    sink(escape(a))
+    sink(my_clean(a))
+    sink(shout(a)) #~ report
+    b = cleanup(a)
+    sink(b)
+
+=== regex-taint-source-parameter
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: |
+          def $F($P, ...): ...
+      - focus-metavariable: $P
+      - metavariable-regex:
+          metavariable: $P
+          regex: '(user|raw)_'
+      - metavariable-regex:
+          metavariable: $F
+          regex: '(?!_)'
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(user_a):
+    sink(user_a) #~ report
+def g(a):
+    sink(a)
+def _h(raw_a):
+    sink(raw_a)
+def k(raw_a, user_b):
+    sink(raw_a) #~ report
+    sink(user_b)
+
+=== regex-taint-sink-string
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: db.run("$Q" + $X)
+      - metavariable-regex:
+          metavariable: $Q
+          regex: '(?i)select'
+--- a.py
+def f():
+    a = src()
+    db.run("select " + a) #~ report
+    db.run("SELECT " + a) #~ report
+    db.run("drop " + a)
+
+=== regex-must-not-start-with-group
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '(?!(a|c)b)'
+--- a.py
+f(a) #~ report
+f(ab)
+f(bc) #~ report
+f(cb)
+
+=== regex-must-not-be
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '(?!get$)'
+--- a.py
+f(get)
+f(getter) #~ report
+f(forget) #~ report
+
+=== regex-must-not-start-with-any-case
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '(?!(?i)get)'
+--- a.py
+f(getter)
+f(GET)
+f(forget) #~ report
+
+=== regex-must-not-be-but-start-with
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '(?!(?:a|get)$)(a|g)'
+--- a.py
+f(a)
+f(ab) #~ report
+f(b)
+f(get)
+f(getter) #~ report
+
+=== regex-around-and-in-an-alternative
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: f($X)
+      - patterns:
+          - pattern: g($X)
+          - metavariable-regex:
+              metavariable: $X
+              regex: a
+  - metavariable-regex:
+      metavariable: $X
+      regex: .*b
+--- a.py
+f(ab) #~ report
+f(b) #~ report
+f(a)
+g(ab) #~ report
+g(b)
+g(a)
+
+=== regex-before-focus-nested
+--- rule
+patterns:
+  - patterns:
+      - pattern: f($X, $Y)
+      - focus-metavariable: $Y
+  - pattern: $Z
+  - metavariable-regex:
+      metavariable: $Z
+      regex: b
+--- a.py
+f(a, b) #~ report
+f(b, a)
+
+=== regex-value-from-the-surrounding-code
+--- rule
+patterns:
+  - pattern-inside: |
+      $X = $V
+      ...
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $V
+      regex: '"a'
+--- a.py
+def h():
+    a = "abc"
+    f(a) #~ report
+def k():
+    a = "xyz"
+    f(a)
+
+=== regex-one-of-several-arguments
+--- rule
+patterns:
+  - pattern: f(..., $X, ...)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '^c$'
+--- a.py
+f(a, b, c) #~ report
+f(a, b)
+f(c, c) #~ report
+
+=== regex-imported-module
+--- rule
+patterns:
+  - pattern: $O.system(...)
+  - metavariable-regex:
+      metavariable: $O
+      regex: '^os$'
+--- a.py
+import os
+from os import system
+import os as o
+from a.b import system as s3
+os.system(1) #~ report
+system(1) #~ report
+o.system(1) #~ report
+s3(1)
+
+=== regex-imported-function
+--- rule
+patterns:
+  - pattern: os.$F(...)
+  - metavariable-regex:
+      metavariable: $F
+      regex: '^(system|popen)$'
+--- a.py
+import os
+from os import system, getcwd
+from os import popen as p
+import os as o
+os.system(1) #~ report
+system(1) #~ report
+p(1) #~ report
+o.popen(1) #~ report
+getcwd()
+
+=== regex-module-of-an-imported-name
+--- rule
+patterns:
+  - pattern: $O.system(...)
+  - metavariable-regex:
+      metavariable: $O
+      regex: '^a\.b$'
+--- a.py
+from a.b import system
+from a.c import system as other
+import a.b
+system(1) #~ report
+other(1)
+a.b.system(1) #~ report
+
+=== regex-class-without-a-caret
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '[^^]+]$'
+--- a.py
+f("ab]") #~ report
+f("ab")
+f("a^]")
+
+=== regex-letter-by-its-number
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: '\x{e4}\x4a[\x{4b}-M]$'
+--- a.py
+f("äJL") #~ report
+f("äJN")
+f("e4J")

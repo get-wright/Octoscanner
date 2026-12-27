@@ -285,7 +285,7 @@ patterns:
       regex: "^str(cpy|cat)$"
 --- a.c
 void f(char *a, char *b) {
-    strcpy(a, b); //~ report, gap #42
+    strcpy(a, b); //~ report
     strncpy(a, b, 1);
 }
 
@@ -645,4 +645,60 @@ void safe(void) {
 }
 void g(void) {
     system(getenv("A")); //~ report
+}
+
+=== regex-c-string-with-quotes
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '"abc'
+--- a.c
+void h(void) {
+	f("abc"); //~ report
+	f(L"abc");
+	f(u8"abc");
+	f("abc" "def"); //~ report
+}
+
+=== regex-c-prefix-and-contents
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'abc$'
+--- a.c
+void h(void) {
+	f("abc"); //~ report
+	f(L"abc"); //~ report
+	f(u8"abc"); //~ report
+	f("ab" "c"); //~ report
+	f("a\142c");
+}
+
+=== regex-taint-c
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $F(...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: '^get(env|s)$'
+pattern-sinks:
+  - patterns:
+      - pattern: $F($X, ...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: '^exec[lv]p?$'
+--- a.c
+void f(void) {
+	char *a = getenv("X");
+	execl(a, "x"); //~ report
+	execlp(a, "x"); //~ report
+	execute(a);
+	char *b = getname("X");
+	execl(b, "x");
 }

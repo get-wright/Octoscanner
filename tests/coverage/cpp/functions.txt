@@ -815,9 +815,9 @@ int main() {
 struct Mask { Mask operator!() const { return *this; } };
 typedef Mask Bits;
 void f(Mask m, const char *b) { sink(b); } //~ report
-void f(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
+void f(bool n, const char *b) { sink(b); } //~ clean, gap #222
 void g(Mask m, const char *b) { sink(b); } //~ report
-void g(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
+void g(bool n, const char *b) { sink(b); } //~ clean, gap #222
 void h(Mask m, const char *b) { sink(b); }
 void h(bool n, const char *b) { sink(b); } //~ report
 int main() {
@@ -830,6 +830,107 @@ int main() {
     g(true, "x");
     h(!place, src());
     h(mask, "x");
+}
+
+=== overload-for-a-negated-object-with-two-operators
+struct Mask {
+    Mask &operator!() { return *this; }
+    bool operator!() const { return true; }
+};
+void f(Mask m, const char *b) { sink(b); } //~ report
+void f(bool n, const char *b) { sink(b); } //~ clean, gap #222
+int main() {
+    Mask mask;
+    f(!mask, src());
+}
+
+=== overload-for-a-negated-object-with-a-free-operator
+struct Base { bool operator!() const { return true; } };
+struct Mask : Base { };
+Mask operator!(const Mask &m) { return m; }
+void f(Mask m, const char *b) { sink(b); } //~ report
+void f(bool n, const char *b) { sink(b); } //~ clean, gap #222
+int main() {
+    Mask mask;
+    f(!mask, src());
+}
+
+=== overload-for-a-negated-object-with-a-nested-result
+struct R { };
+struct Mask {
+    struct R { };
+    R operator!() const { return R(); }
+};
+void f(Mask::R m, const char *b) { sink(b); } //~ report
+void f(R n, const char *b) { sink(b); } //~ clean, gap #222
+int main() {
+    Mask mask;
+    f(!mask, src());
+}
+
+=== overload-for-a-negated-pointer-from-new
+struct Mask { Mask operator!() const { return *this; } };
+void f(Mask m, const char *b) { sink(b); } //~ clean, gap #222
+void f(bool n, const char *b) { sink(b); } //~ report
+int main() {
+    auto p = new Mask();
+    f(!p, src());
+}
+
+=== overload-for-a-negated-object-behind-an-operator
+struct Mask { Mask operator!() const { return *this; } };
+struct Ptr {
+    Mask *p;
+    Mask &operator*() const { return *p; }
+    explicit operator bool() const { return true; }
+};
+void f(Mask m, const char *b) { sink(b); } //~ report
+void f(bool n, const char *b) { sink(b); } //~ clean, gap #222
+int main() {
+    Mask mask;
+    Ptr ptr{&mask};
+    f(!*ptr, src());
+}
+
+=== overload-for-a-negated-object-of-a-class-outside-the-scan
+#include "gone.h"
+struct Mask { bool operator!() const { return true; } };
+void f(lib::Mask m, const char *b) { sink(b); } //~ report
+void f(bool n, const char *b) { sink(b); } //~ clean, gap #222
+int main() {
+    lib::Mask mask;
+    f(!mask, src());
+}
+
+=== overload-chosen-among-many-by-the-class
+struct Row { };
+struct Pen { };
+struct Cup { };
+struct Mug : Cup { };
+void run(Row r, const char *s) { sink(s); } //~ report
+void run(Pen p, const char *s) { sink(s); }
+void run(Cup c, const char *s) { sink(s); } //~ report
+int main() {
+    Row row;
+    Mug mug;
+    run(row, src());
+    run(mug, src());
+}
+
+=== overload-of-another-class-where-the-same-class-lacks-an-argument
+struct Cup { };
+struct Pen { Pen(const Cup &) {} };
+void run(Pen p, const char *s) { sink(s); } //~ report
+void run(Cup c, const char *s, int n) { sink(s); }
+int main() {
+    run(Cup(), src());
+}
+
+=== overload-converts-a-source-and-has-a-default
+#include <string>
+void run(const std::string &s, unsigned n) { sink(s); } //~ report
+int main() {
+    run(src(0), 1);
 }
 
 === overload-only-reached-by-a-conversion-between-two
@@ -1060,4 +1161,28 @@ int main() {
     f(text);
     f(fixed);
     g(fixed);
+}
+
+=== library-function-under-the-name-of-a-namespace
+#include <cstring>
+namespace s = std;
+namespace n { using ::strcpy; }
+int main() {
+    char a[64], b[64];
+    s::strcpy(a, src());
+    sink(a); //~ report
+    n::strcpy(b, src());
+    sink(b); //~ report
+}
+
+=== result-of-a-call-that-fills-a-buffer
+#include <cstring>
+int main() {
+    char a[64] = "", b[64];
+    strcat(a, "x");
+    sink(strcat(a, src())); //~ report
+    char *p = strcpy(b, a);
+    sink(p); //~ report
+    strcat(a, "y");
+    sink(a); //~ report
 }

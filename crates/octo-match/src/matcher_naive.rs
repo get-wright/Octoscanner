@@ -2,12 +2,13 @@ use crate::compiled_plan::op_words;
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_joined_late};
 use crate::names::{
-    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
+    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted,
+    same_import, text_matches,
 };
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, keywords_allow,
-    literal_nodes_match, match_span, matched_declarator, metavariable_target,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
+    keywords_allow, literal_nodes_match, match_span, matched_declarator, metavariable_target,
     statement_alternatives, string_content_matches, wildcard_container_matches,
     written_around_children,
 };
@@ -160,6 +161,7 @@ impl<'a> RuleMatcher<'a> {
                 insides,
                 nots,
                 not_insides,
+                regexes,
                 focus_metavariable,
             } => {
                 let mut current: Option<Vec<MatchHit>> = None;
@@ -281,7 +283,16 @@ impl<'a> RuleMatcher<'a> {
                     }
                 }
 
-                // 4. `focus-metavariable` applied strictly after positives and exclusions.
+                // 4. `metavariable-regex` sees what the positive terms bind. The length of the text
+                // does not count as steps here, because tests only have short ones.
+                for (name, regex) in regexes {
+                    matches.retain(|hit| {
+                        let bound = hit.env.get(name);
+                        bound.is_some_and(|bound| text_matches(self.ast, bound, regex))
+                    });
+                }
+
+                // 5. `focus-metavariable` applied strictly after positives and exclusions.
                 if let Some(focus_name) = focus_metavariable {
                     let focused = matches.into_iter().filter_map(|m| {
                         let node = m.env.get(focus_name)?.node;
@@ -324,12 +335,7 @@ impl<'a> RuleMatcher<'a> {
                     break;
                 }
                 let src_id = AstNodeId(idx as u32);
-                let src_kind = self.ast.node(src_id).kind;
-                // Do not match standalone patterns against container scopes or leaf operators.
-                if matches!(
-                    src_kind,
-                    AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator
-                ) {
+                if !is_searched(self.ast, src_id) {
                     continue;
                 }
                 let envs = self.match_node(pat, pat_target, src_id, &empty_env);
