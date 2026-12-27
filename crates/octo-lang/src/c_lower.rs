@@ -813,6 +813,26 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             return;
         }
 
+        if kind_str == "qualified_identifier" && !node.has_error() {
+            // Each part of the name, with the `::` before it. A name with an error in it, such as
+            // `EXPORT std::string f` for an unknown macro, keeps everything that is written.
+            let mut parts = Vec::new();
+            let mut colons = None;
+            let mut rest = node;
+            while rest.kind() == "qualified_identifier"
+                && let Some(name) = rest.child_by_field_name("name")
+            {
+                parts.push((rest.child_by_field_name("scope"), colons));
+                colons = rest.children(&mut rest.walk()).find(|n| n.kind() == "::");
+                rest = name;
+            }
+            if colons.is_some() {
+                parts.push((Some(rest), colons));
+                self.lower_qualified_name(span.start, &parts, parent, depth, out);
+                return;
+            }
+        }
+
         // Operator-bearing expressions.
         if matches!(
             kind_str,
@@ -822,11 +842,17 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                 | "update_expression"
                 | "assignment_expression"
                 | "field_expression"
+                | "qualified_identifier"
         ) {
             if !self.has_node_budget(span) {
                 return;
             }
-            let op_node = node.child_by_field_name("operator");
+            let op_node = match kind_str {
+                "qualified_identifier" => {
+                    node.children(&mut node.walk()).find(|n| n.kind() == "::")
+                }
+                _ => node.child_by_field_name("operator"),
+            };
             let op_span = op_node.map_or(ByteSpan::new(0, 0), node_span);
             let op_text = op_node.and_then(|n| {
                 let k = n.kind();
@@ -843,7 +869,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                         AstNodeKind::AugAssign
                     }
                 }
-                "field_expression" => AstNodeKind::Attribute,
+                "field_expression" | "qualified_identifier" => AstNodeKind::Attribute,
                 _ => unreachable!(),
             };
             let id = self.push_node(ast_kind, span, Some(parent), AstNodeDetail::None);
@@ -990,25 +1016,6 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             self.set_children(id, &kids);
             out.push(id);
             return;
-        }
-
-        if kind_str == "qualified_identifier" && !node.has_error() {
-            // Each part of the name, with the `::` before it.
-            let mut parts = Vec::new();
-            let mut colons = None;
-            let mut rest = node;
-            while rest.kind() == "qualified_identifier"
-                && let Some(name) = rest.child_by_field_name("name")
-            {
-                parts.push((rest.child_by_field_name("scope"), colons));
-                colons = rest.children(&mut rest.walk()).find(|n| n.kind() == "::");
-                rest = name;
-            }
-            if colons.is_some() {
-                parts.push((Some(rest), colons));
-                self.lower_qualified_name(span.start, &parts, parent, depth, out);
-                return;
-            }
         }
 
         // Preprocessor directives (only in unpreprocessed `OriginalView`).
