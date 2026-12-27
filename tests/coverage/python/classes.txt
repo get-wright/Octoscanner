@@ -2494,3 +2494,30 @@ class Logout(Redirects):
 def main():
     Logout().url()
     Login().valid()
+
+=== override-of-a-private-method
+class Base:
+    def show(self, v):
+        self.__handle(v)
+    def __handle(self, v):
+        pass
+class Child(Base):
+    def __handle(self, v):
+        sink(v)
+    def run(self, v):
+        self.__handle(v)
+def main():
+    Child().show(src())
+    Child().run("k")
+
+=== override-of-a-method-named-like-an-operator
+class Base:
+    def show(self, v):
+        self.__handle__(v)
+    def __handle__(self, v):
+        pass
+class Child(Base):
+    def __handle__(self, v):
+        sink(v) #~ report
+def main():
+    Child().show(src())

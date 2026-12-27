@@ -1684,30 +1684,6 @@ fn watch_follows_an_override_in_another_file_like_a_cold_scan() {
     watch.expect("removed", &cold);
 }
 
-/// Over the limit on targets the method of the class itself is still followed, and the report
-/// says that others are not.
-#[test]
-fn more_overrides_than_the_limit_keep_the_method_of_the_class() {
-    let dir = TempDir::new("many_overrides");
-    let rules = dir.write("rules.yaml", SRC_TO_SINK);
-    // The file of the base class sorts after all the others.
-    dir.write(
-        "src/z.py",
-        "class Base:\n    def handle(self, v):\n        sink(v)\n    def show(self):\n        self.handle(src())\n",
-    );
-    let subclasses: String = (0..40)
-        .map(|n| format!("class A{n}(Base):\n    def handle(self, v):\n        pass\n"))
-        .collect();
-    dir.write("src/a.py", &format!("from z import Base\n{subclasses}"));
-    let (_, report) = cold_scan_json(&rules, &dir.path().join("src"), &[]);
-    assert_eq!(finding_count(&report), 1);
-    let diagnostics = report["completeness"]["diagnostics"].to_string();
-    assert!(
-        diagnostics.contains("POLYMORPHIC_TARGET_BUDGET_EXCEEDED"),
-        "{diagnostics}"
-    );
-}
-
 /// What a name in `pattern-not-inside` stands for can change with another file.
 #[test]
 fn watch_follows_pattern_not_inside_like_a_cold_scan() {

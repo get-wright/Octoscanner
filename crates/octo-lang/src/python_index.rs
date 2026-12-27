@@ -2343,7 +2343,8 @@ impl Objects<'_> {
 struct CallResolveCtx<'a> {
     file: FileId,
     current_class: Option<ClassId>,
-    /// The first parameter of a method: the object, which may be one of a subclass.
+    /// The first parameter of a function in a class: the object, which may be one of a subclass,
+    /// or the class in a class method. A static method has neither, but is read the same way.
     self_var: Option<SymbolId>,
     nested_map: Option<&'a BTreeMap<String, FuncId>>,
     objects: Objects<'a>,
@@ -2528,10 +2529,10 @@ fn older_call(call: &PyCallHint) -> Option<PyCallHint> {
     })
 }
 
-/// What a call may run besides `now`, what it runs by the names at the end: by an older value of
-/// a name, as a function of a module may run while the module loads, or by a method of a subclass.
-/// `more` only adds. The targets of `now` stay and come first, which the limit on targets so keeps,
-/// those of `more` follow, and a call that may run something unknown still may.
+/// Adds to `now`, what a call runs by the names at the end, what else it may run: by an older
+/// value of a name, or by a method of a subclass. `more` only adds. The targets of `now` stay and
+/// come first, which the limit on targets so keeps, those of `more` follow, and a call that may run
+/// something unknown still may.
 fn add_targets(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
@@ -2729,7 +2730,9 @@ fn overrides(
     resolver: &mut PyResolver<'_>,
 ) -> Option<(CallResolution, SelfArgs)> {
     let (variable, method) = (call.receiver_var?, call.method_name.as_deref()?);
-    if ctx.self_var != Some(variable) || call.receiver_is_self_attr.is_some() {
+    // Python renames a private name for each class, so a subclass does not override it.
+    let is_private = method.starts_with("__") && !method.ends_with("__");
+    if ctx.self_var != Some(variable) || call.receiver_is_self_attr.is_some() || is_private {
         return None;
     }
     let class = ctx.current_class?;
@@ -2748,7 +2751,7 @@ fn overrides(
         theirs.into_iter().map(|(method, _)| method).collect()
     } else {
         // The class may be an abstract one. What subclasses assign is followed already, as what
-        // the name leads to.
+        // the name leads to: adding it here too would reach the limit where there are many.
         let defs = owners
             .iter()
             .filter_map(|owner| classes[owner.0].method(method));

@@ -668,3 +668,27 @@ def main():
         1
     );
 }
+
+/// Over the limit on targets the method of the class itself is still followed, and the report
+/// says that others are not.
+#[test]
+fn more_overrides_than_the_limit_keep_the_method_of_the_class() {
+    let dir = TempDir::new("many_overrides");
+    let rules = dir.write("rules.yaml", CORE_RULES);
+    // The file of the base class sorts after all the others.
+    dir.write(
+        "src/z.py",
+        "class Base:\n    def handle(self, v):\n        os.system(v)\n    def show(self):\n        self.handle(get_user_input())\n",
+    );
+    let subclasses: String = (0..40)
+        .map(|n| format!("class A{n}(Base):\n    def handle(self, v):\n        pass\n"))
+        .collect();
+    dir.write("src/a.py", &format!("from z import Base\n{subclasses}"));
+    let (_, report) = scan_json(&rules, &dir.0.join("src"), &[]);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+    let diagnostics = report["completeness"]["diagnostics"].to_string();
+    assert!(
+        diagnostics.contains("POLYMORPHIC_TARGET_BUDGET_EXCEEDED"),
+        "{diagnostics}"
+    );
+}
