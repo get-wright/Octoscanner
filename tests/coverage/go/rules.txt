@@ -1358,6 +1358,20 @@ package p
 var a string = "x"
 var b *T = nil //~ report
 var c = &T{}
+var d []T = nil
+var e chan T = nil
+var f *int = nil //~ report
+
+=== rule-pointer-type-of-a-declaration
+--- rule
+pattern: var $X *T = $V
+--- a.go
+package p
+
+var a *T = nil //~ report
+var b []T = nil
+var c *int = nil
+var d T = x
 
 === rule-declaration-without-a-type
 --- rule

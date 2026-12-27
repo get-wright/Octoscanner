@@ -250,8 +250,9 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
   - C++: `"$X"` also has the content of `R"(raw)"`, which neither tool matches.
 - `metavariable-regex`: a rule can load whose expression both tools refuse, such as `[\w-.]` or `\b{2}`. A match against one long text is not interrupted by `--file-timeout`: `[ab]*a[ab]{2400}z` takes 37 seconds on a string of 1.9 MB.
 - C, C++ and Go: a value inside a cast is not looked at without the cast, so `free($X)` with a condition on the name of `$X` misses `free((void *)password)`, and `f($X)` misses `f([]byte(password))`.
+- Go: `f($X)` misses a call with type arguments, `f[int](1)`; both tools report it.
 - C and C++: a sink with `metavariable-regex` or `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
-- Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. Whether a declaration has `var` or `const` is not compared, and as a type `*$T` also matches `[]int`. `var $V $T = $X` reports `var i, j int = 1, 2` only if the rule names two variables; both tools report it.
+- Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. Whether a declaration has `var` or `const` is not compared. `var $V $T = $X` reports `var i, j int = 1, 2` only if the rule names two variables; both tools report it.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
 - The engine matches where Semgrep reports nothing for named casts to a primitive type (`static_cast<int>($X)`; Semgrep does match a template call such as `foo<int>($X)`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
