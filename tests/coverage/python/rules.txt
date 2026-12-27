@@ -1075,3 +1075,47 @@ def read():
 --- compat.py
 def read():
     return "clean"
+
+=== rule-on-the-origin-of-what-an-older-import-passes-on
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: origin.emit(...)
+--- a.py
+import facade as api
+def go():
+    api.emit(src()) #~ report
+go()
+import other as api
+--- facade.py
+from origin import emit
+--- origin.py
+def emit(x):
+    pass
+--- other.py
+def emit(x):
+    pass
+
+=== rule-sanitizer-by-the-name-at-the-end
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: lib.clean(...)
+--- a.py
+from compat import clean
+def page():
+    sink(clean(src())) #~ report, gap no-issue: a sanitizer by the name at the end holds for the call
+page()
+from lib import clean
+--- lib.py
+def clean(x):
+    return ""
+--- compat.py
+def clean(x):
+    return x

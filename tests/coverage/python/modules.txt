@@ -2197,3 +2197,111 @@ def go():
     sink(f(src())) #~ report, gap no-issue: a value that a call made is not kept as what a name was before
 go()
 f = quiet
+
+=== same-function-called-before-and-constructed-after
+def setup(first, value=None):
+    sink(first) #~ report
+class Made:
+    __init__ = setup
+run = setup
+def go():
+    run(src())
+go()
+run = Made
+
+=== same-method-called-unbound-before-and-bound-after
+class Box:
+    def put(self, value=None):
+        sink(self) #~ report
+run = Box.put
+def go():
+    run(src())
+go()
+run = Box().put
+
+=== import-replaced-by-a-decorated-function
+from loud import emit
+def go():
+    emit(src())
+def run(fn):
+    go()
+    return fn
+@run
+def emit(x):
+    pass
+--- loud.py
+def emit(x):
+    sink(x) #~ report
+
+=== value-replaced-by-a-decorated-class
+def loud(x):
+    sink(x) #~ report
+f = loud
+def go():
+    f(src())
+def run(cls):
+    go()
+    return cls
+@run
+class f:
+    pass
+
+=== decorated-function-that-its-decorator-runs
+def loud(x):
+    sink(x) #~ report
+f = loud
+def run(fn):
+    fn()
+    return fn
+@run
+def go():
+    f(src())
+f = print
+
+=== object-made-while-the-module-loads-by-a-replaced-class
+class Loud:
+    def emit(self, x):
+        sink(x) #~ report
+class Quiet:
+    def emit(self, x):
+        pass
+Factory = Loud
+def go():
+    obj = Factory()
+    obj.emit(src())
+go()
+Factory = Quiet
+
+=== object-of-a-class-that-a-later-import-replaces
+from loud import Thing
+def go():
+    obj = Thing()
+    obj.emit(src())
+go()
+from quiet import Thing
+--- loud.py
+class Thing:
+    def emit(self, x):
+        sink(x) #~ report
+--- quiet.py
+class Thing:
+    def emit(self, x):
+        pass
+
+=== object-of-a-replaced-class-in-an-attribute
+class Loud:
+    def emit(self, x):
+        sink(x) #~ report, gap no-issue: an attribute gets the classes of a name as it is in the end
+class Quiet:
+    def emit(self, x):
+        pass
+Factory = Loud
+class Holder:
+    def __init__(self):
+        self.obj = Factory()
+    def use(self):
+        self.obj.emit(src())
+def go():
+    Holder().use()
+go()
+Factory = Quiet

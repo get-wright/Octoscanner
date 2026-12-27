@@ -1191,20 +1191,21 @@ impl<'a> Resolver<'a> {
 
     /// Called before the module no longer has what these names are now.
     fn keep_older(&mut self, names: Range<usize>) {
-        let [module] = &self.scopes[..] else {
-            return;
-        };
+        for at in names {
+            self.keep(at, self.scopes[0].now.get(at));
+        }
+    }
+
+    /// Keeps `was` as what the name `at` of the module was, if a function may have seen it.
+    fn keep(&mut self, at: usize, was: Values) {
         let functions = self.functions_at_call;
-        if functions == 0 {
+        if self.scopes.len() > 1 || functions == 0 {
             return;
         }
-        for at in names {
-            let was = module.now.get(at);
-            let older = self.older.entry(at).or_default();
-            match older.last_mut() {
-                Some(last) if last.functions == functions => last.was = last.was.join(was),
-                _ => older.push(Older { functions, was }),
-            }
+        let older = self.older.entry(at).or_default();
+        match older.last_mut() {
+            Some(last) if last.functions == functions => last.was = last.was.join(was),
+            _ => older.push(Older { functions, was }),
         }
     }
 
@@ -1248,10 +1249,24 @@ impl<'a> Resolver<'a> {
         let children = ast.child_ids(id);
         match node.kind {
             AstNodeKind::Identifier => self.use_name(id),
-            // A function of the module may run here. A decorator is called without a `Call`.
-            AstNodeKind::Call | AstNodeKind::Decorated => {
+            // A function of the module may run here.
+            AstNodeKind::Call => {
                 self.walk_all(children);
                 self.functions_at_call = self.later.len();
+            }
+            // A decorator is called without a `Call`, after the function or class is made and
+            // before its name is bound.
+            AstNodeKind::Decorated => {
+                let name = children
+                    .last()
+                    .and_then(|&made| ast.child_ids(made).first());
+                let at = name.and_then(|&name| self.index.get(ast.node_text(name)).copied());
+                let before = at.map(|at| (at, self.scope().now.get(at)));
+                self.walk_all(children);
+                self.functions_at_call = self.later.len();
+                if let Some((at, was)) = before {
+                    self.keep(at, was);
+                }
             }
             // Only what an attribute is read from is a name here.
             AstNodeKind::Attribute => self.walk_all(children.get(..1).unwrap_or_default()),
@@ -1830,27 +1845,45 @@ impl<'a> Resolver<'a> {
         let known = self.uses.get_key_value(&meaning);
         let meaning = &known.map_or_else(|| Arc::new(meaning), |(known, _)| Arc::clone(known));
         self.meanings.imports.insert(id, Arc::clone(meaning));
-        for name in meaning.names(self.targets, name_alone) {
-            let name = self.names.intern(&name);
-            self.names.insert(id, name);
-        }
-        // `name.a.b`: a module of the project may pass on what it imported.
+        self.publish(id, meaning, None);
+    }
+
+    /// Publishes what `meaning` names at the name `id` and at what is read from it: in
+    /// `name.a.b`, a module of the project may pass on what it imported. With `beside`, `meaning`
+    /// is what the name also was, and only what `beside` does not give at a place is added there.
+    fn publish(&mut self, id: AstNodeId, meaning: &Arc<Meaning>, beside: Option<&Meaning>) {
+        let (ast, targets) = (self.ast, self.targets);
         let mut attributes = String::new();
-        let mut inner = id;
-        while let Some(outer) = ast.node(inner).parent
-            && ast.node(outer).kind == AstNodeKind::Attribute
-            && let [base, attribute] = *ast.child_ids(outer)
-            && base == inner
-        {
-            if !attributes.is_empty() {
-                attributes.push('.');
+        let mut node = id;
+        loop {
+            let names_of = |of: &Meaning| match attributes.as_str() {
+                "" => of.names(targets, name_alone),
+                attributes => targets.get(of, attributes).unwrap_or_default().to_vec(),
+            };
+            let known = beside.map(names_of).unwrap_or_default();
+            for mut name in names_of(meaning) {
+                if known.iter().any(|known| known.text == name.text) {
+                    continue;
+                }
+                // It may be what the name is at the end instead, so it makes nothing sure.
+                name.or_own |= beside.is_some();
+                let name = self.names.intern(&name);
+                self.names.insert(node, name);
             }
-            attributes.push_str(ast.node_text(attribute));
-            for name in self.targets.get(meaning, &attributes).unwrap_or_default() {
-                let name = self.names.intern(name);
-                self.names.insert(outer, name);
+            let outer = ast.node(node).parent;
+            if let Some(outer) = outer
+                && ast.node(outer).kind == AstNodeKind::Attribute
+                && let [base, attribute] = *ast.child_ids(outer)
+                && base == node
+            {
+                if !attributes.is_empty() {
+                    attributes.push('.');
+                }
+                attributes.push_str(ast.node_text(attribute));
+                node = outer;
+            } else {
+                break;
             }
-            inner = outer;
         }
         if !self.uses.contains_key(meaning) {
             self.uses.insert(Arc::clone(meaning), BTreeSet::new());
@@ -1865,19 +1898,9 @@ impl<'a> Resolver<'a> {
     /// Records what the name at `id` also was, beside what it `is`.
     fn use_older(&mut self, id: AstNodeId, at: usize, was: Values, is: &Meaning) {
         let meaning = self.meaning(at, was);
-        let known = is.names(self.targets, name_alone);
-        for mut name in meaning.names(self.targets, name_alone) {
-            if !known.iter().any(|known| known.text == name.text) {
-                // It may be what the name is at the end instead, so it makes nothing sure.
-                name.or_own = true;
-                let name = self.names.intern(&name);
-                self.names.insert(id, name);
-            }
-        }
         let meaning = (!meaning.imports.is_empty()).then(|| Arc::new(meaning));
         if let Some(meaning) = &meaning {
-            let attributes = self.uses.entry(Arc::clone(meaning)).or_default();
-            attributes.insert("".into());
+            self.publish(id, meaning, Some(is));
         }
         let held = self.held_by(at, was).unwrap_or_else(|| Held {
             values: Vec::new(),
