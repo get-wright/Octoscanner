@@ -1804,8 +1804,38 @@ fn chain_of_calls(language: &str, length: usize, is_ring: bool) -> Vec<(String, 
         .collect()
 }
 
-/// A scan and a watch of the functions of [`chain_of_calls`] follow the taint to the end.
-fn assert_calls_are_followed(language: &str, length: usize, is_ring: bool) {
+/// `length` Python classes in several files, each the base of the one before, with a sink in a
+/// method that only the last one has, called on the first.
+fn chain_of_classes(length: usize) -> Vec<(String, String)> {
+    // Few in each file: the classes of a file are looked at first to last, so only the files
+    // behind the first one make the walk deep.
+    const PER_FILE: usize = 500;
+    (0..length / PER_FILE)
+        .map(|file| {
+            let classes = file * PER_FILE..(file + 1) * PER_FILE;
+            let mut code = if classes.end < length {
+                format!("from m{} import C{}\n", file + 1, classes.end)
+            } else {
+                String::new()
+            };
+            // A base class is defined before the class that names it.
+            for i in classes.rev() {
+                code += &if i + 1 < length {
+                    format!("class C{i}(C{}):\n    pass\n", i + 1)
+                } else {
+                    format!("class C{i}:\n    def m(self, a):\n        sink(a)\n")
+                };
+            }
+            if file == 0 {
+                code += "def main():\n    C0().m(src())\n";
+            }
+            (format!("src/m{file}.py"), code)
+        })
+        .collect()
+}
+
+/// A scan and a watch of `files` follow the taint from the source to the sink.
+fn assert_followed(language: &str, files: Vec<(String, String)>) {
     let id = match language {
         "py" => "python",
         "cc" => "cpp",
@@ -1819,7 +1849,7 @@ fn assert_calls_are_followed(language: &str, length: usize, is_ring: bool) {
              pattern-sources:\n  - pattern: src()\n  pattern-sinks:\n  - pattern: sink(...)\n"
         ),
     );
-    for (name, code) in chain_of_calls(language, length, is_ring) {
+    for (name, code) in files {
         dir.write(&name, &code);
     }
     let src = dir.path().join("src");
@@ -1834,7 +1864,7 @@ fn assert_calls_are_followed(language: &str, length: usize, is_ring: bool) {
 #[test]
 fn a_chain_of_calls_as_long_as_the_project_is_followed() {
     for language in ["py", "go", "c", "cc"] {
-        assert_calls_are_followed(language, 20_000, false);
+        assert_followed(language, chain_of_calls(language, 20_000, false));
     }
 }
 
@@ -1842,5 +1872,11 @@ fn a_chain_of_calls_as_long_as_the_project_is_followed() {
 /// for each, so it takes more of them. The walk is the same for every language.
 #[test]
 fn a_ring_of_calls_as_long_as_the_project_is_followed() {
-    assert_calls_are_followed("py", 100_000, true);
+    assert_followed("py", chain_of_calls("py", 100_000, true));
+}
+
+/// Finding where Python looks for a method called itself for each base class.
+#[test]
+fn a_chain_of_base_classes_as_long_as_the_project_is_followed() {
+    assert_followed("py", chain_of_classes(8_000));
 }
