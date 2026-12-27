@@ -148,7 +148,7 @@ impl IncompleteCode {
                 "an imported name may stand for more names than are followed"
             }
             Self::PreprocBudgetExceeded => {
-                "preprocessor macro recursion or expansion budget exceeded"
+                "preprocessor budget exceeded (macro recursion or expansion, or depth of an #if condition)"
             }
             Self::BuildMetadataError => "failed to load or parse project build metadata",
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",

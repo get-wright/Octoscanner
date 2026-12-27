@@ -2194,6 +2194,7 @@ impl<'c> Preprocessor<'c> {
         };
         let value = parser.parse_ternary();
         if parser.too_deep {
+            self.record(origin, IncompleteCode::PreprocBudgetExceeded);
             return CondVal::Unknown;
         }
         match value {

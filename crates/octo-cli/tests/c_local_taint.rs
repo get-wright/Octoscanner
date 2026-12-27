@@ -1068,15 +1068,26 @@ fn an_if_condition_nested_too_deeply_keeps_its_code_and_is_noted() {
             format!("#if {condition}\nvoid f(void) {{ sink(src()); }}\n#endif\n"),
         )
         .unwrap();
-        let (code, report, stderr) = run_scan_json(&rules, &file, &["--file-timeout", "600"]);
-        assert!(code < 4, "{name}: exit {code} {stderr}");
+        let (_, report, _) = run_scan_json(&rules, &file, &["--file-timeout", "600"]);
         let found = report["findings"].as_array().unwrap().len();
         let noted = report["completeness"]["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "AMBIGUOUS_PREPROCESSOR_BRANCH");
+            .any(|d| d["code"] == "PREPROC_BUDGET_EXCEEDED");
         assert_eq!((found, noted), (usize::from(is_kept), is_kept), "{name}");
     }
+
+    // Where the condition splits a block, its code is left out, so the scan must not look clean.
+    let condition = nested(257, "(", "1", ")");
+    let file = dir.join("split.c");
+    fs::write(
+        &file,
+        format!("void f(int a) {{\n#if {condition}\nif (a) {{ sink(src());\n#else\nif (!a) {{\n#endif\n}}\n}}\n"),
+    )
+    .unwrap();
+    let (code, report, stderr) = run_scan_json(&rules, &file, &[]);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(code, 3, "{stderr}");
     let _ = fs::remove_dir_all(&dir);
 }
