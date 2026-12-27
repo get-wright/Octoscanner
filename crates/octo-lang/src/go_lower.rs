@@ -1148,17 +1148,40 @@ fn type_form(node: Node<'_>, kind: &str) -> Option<TypeForm> {
         "array_type" => TypeForm::Array,
         "map_type" => TypeForm::Map,
         "function_type" => TypeForm::Function,
-        "channel_type" => {
-            // The arrow is in front of `chan`, behind it, or not there.
-            let mut cursor = node.walk();
-            match node.children(&mut cursor).position(|c| c.kind() == "<-") {
-                Some(0) => TypeForm::ReceiveChannel,
-                Some(_) => TypeForm::SendChannel,
-                None => TypeForm::Channel,
-            }
-        }
+        "channel_type" => channel_form(node),
         _ => return None,
     })
+}
+
+/// Whether the `<-` of a `channel_type` is in front of `chan` or behind it, if it has one.
+fn arrow_is_in_front(node: Node<'_>) -> Option<bool> {
+    let mut cursor = node.walk();
+    let at = node.children(&mut cursor).position(|c| c.kind() == "<-");
+    at.map(|at| at == 0)
+}
+
+/// Go gives a `<-` to the leftmost `chan` that can take it: `chan<- chan int` is
+/// `chan<- (chan int)`. The grammar reads it as `chan (<-chan int)`.
+fn channel_form(node: Node<'_>) -> TypeForm {
+    let is_channel = |n: &Node<'_>| n.kind() == "channel_type";
+    match arrow_is_in_front(node) {
+        Some(false) => return TypeForm::SendChannel,
+        // It stays here unless a `chan` around this one is without an arrow of its own.
+        Some(true) => {
+            let mut around = std::iter::successors(node.parent(), Node::parent)
+                .take_while(|n| is_channel(n) && arrow_is_in_front(*n) != Some(false));
+            if !around.any(|n| arrow_is_in_front(n).is_none()) {
+                return TypeForm::ReceiveChannel;
+            }
+        }
+        None => {}
+    }
+    let element = node.child_by_field_name("value").filter(is_channel);
+    if element.and_then(arrow_is_in_front) == Some(true) {
+        TypeForm::SendChannel
+    } else {
+        TypeForm::Channel
+    }
 }
 
 fn classify_go_kind(node: Node<'_>, kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {

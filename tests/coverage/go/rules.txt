@@ -1087,3 +1087,188 @@ func f() {
 	var e func(int, int)
 	use(a, b, c, d, e)
 }
+
+# `<-` belongs to the leftmost `chan` that can take it: `chan<- chan int` is `chan<- (chan int)`.
+=== rule-channel-of-both-directions
+--- rule
+pattern: var $X chan $E
+--- a.go
+package m
+
+func f() {
+	var a chan int //~ report
+	var b chan<- int
+	var c chan<- chan int
+	var d chan<- (chan int)
+	var e chan (<-chan int) //~ report
+	var g <-chan chan int
+	var h chan<- <-chan int
+	var i chan<- chan<- int
+	var j <-chan <-chan int
+	var k chan chan int //~ report
+	var l chan<- chan <-chan int
+	var m chan chan<- chan int //~ report
+	var n <-chan chan<- chan int
+	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
+}
+
+=== rule-channel-to-send-to
+--- rule
+pattern: var $X chan<- $E
+--- a.go
+package m
+
+func f() {
+	var a chan int
+	var b chan<- int //~ report
+	var c chan<- chan int //~ report
+	var d chan<- (chan int) //~ report
+	var e chan (<-chan int)
+	var g <-chan chan int
+	var h chan<- <-chan int //~ report
+	var i chan<- chan<- int //~ report
+	var j <-chan <-chan int
+	var k chan chan int
+	var l chan<- chan <-chan int //~ report
+	var m chan chan<- chan int
+	var n <-chan chan<- chan int
+	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
+}
+
+=== rule-channel-to-receive-from
+--- rule
+pattern: var $X <-chan $E
+--- a.go
+package m
+
+func f() {
+	var a chan int
+	var b chan<- int
+	var c chan<- chan int
+	var d chan<- (chan int)
+	var e chan (<-chan int)
+	var g <-chan chan int //~ report
+	var h chan<- <-chan int
+	var i chan<- chan<- int
+	var j <-chan <-chan int //~ report
+	var k chan chan int
+	var l chan<- chan <-chan int
+	var m chan chan<- chan int
+	var n <-chan chan<- chan int //~ report
+	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
+}
+
+=== rule-channel-to-send-channels-to
+--- rule
+pattern: var $X chan<- chan $E
+--- a.go
+package m
+
+func f() {
+	var a chan int
+	var b chan<- int
+	var c chan<- chan int //~ report
+	var d chan<- (chan int) //~ report
+	var e chan (<-chan int)
+	var g <-chan chan int
+	var h chan<- <-chan int
+	var i chan<- chan<- int
+	var j <-chan <-chan int
+	var k chan chan int
+	var l chan<- chan <-chan int
+	var m chan chan<- chan int
+	var n <-chan chan<- chan int
+	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
+}
+
+=== rule-channel-of-channels-to-receive-from
+--- rule
+pattern: var $X chan (<-chan $E)
+--- a.go
+package m
+
+func f() {
+	var a chan int
+	var b chan<- int
+	var c chan<- chan int
+	var d chan<- (chan int)
+	var e chan (<-chan int) //~ report
+	var g <-chan chan int
+	var h chan<- <-chan int
+	var i chan<- chan<- int
+	var j <-chan <-chan int
+	var k chan chan int
+	var l chan<- chan <-chan int
+	var m chan chan<- chan int
+	var n <-chan chan<- chan int
+	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
+}
+
+=== rule-channel-to-send-receivers-to
+--- rule
+pattern: var $X chan<- <-chan $E
+--- a.go
+package m
+
+func f() {
+	var a chan int
+	var b chan<- int
+	var c chan<- chan int
+	var d chan<- (chan int)
+	var e chan (<-chan int)
+	var g <-chan chan int
+	var h chan<- <-chan int //~ report
+	var i chan<- chan<- int
+	var j <-chan <-chan int
+	var k chan chan int
+	var l chan<- chan <-chan int
+	var m chan chan<- chan int
+	var n <-chan chan<- chan int
+	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
+}
+
+=== rule-channel-to-send-senders-to
+--- rule
+pattern: var $X chan<- chan<- $E
+--- a.go
+package m
+
+func f() {
+	var a chan int
+	var b chan<- int
+	var c chan<- chan int
+	var d chan<- (chan int)
+	var e chan (<-chan int)
+	var g <-chan chan int
+	var h chan<- <-chan int
+	var i chan<- chan<- int //~ report
+	var j <-chan <-chan int
+	var k chan chan int
+	var l chan<- chan <-chan int //~ report
+	var m chan chan<- chan int
+	var n <-chan chan<- chan int
+	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
+}
+
+=== rule-channel-of-channels-to-send-to
+--- rule
+pattern: var $X chan chan<- $E
+--- a.go
+package m
+
+func f() {
+	var a chan int
+	var b chan<- int
+	var c chan<- chan int
+	var d chan<- (chan int)
+	var e chan (<-chan int)
+	var g <-chan chan int
+	var h chan<- <-chan int
+	var i chan<- chan<- int
+	var j <-chan <-chan int
+	var k chan chan int
+	var l chan<- chan <-chan int
+	var m chan chan<- chan int //~ report
+	var n <-chan chan<- chan int
+	use(a, b, c, d, e, g, h, i, j, k, l, m, n)
+}
