@@ -972,6 +972,38 @@ def main(items):
     for found[j.dumps(3)] in (1, 2): #~ report
         pass
 
+=== rule-after-assert-false-under-with-in-a-module
+--- rule
+pattern: subprocess.call(..., shell=True)
+--- a.py
+import contextlib
+import subprocess as sp
+with contextlib.suppress(AssertionError):
+    assert False, "never"
+sp.call("ls", shell=True) #~ report
+
+=== rule-after-assert-false-under-with-in-a-function
+--- rule
+pattern: subprocess.call(..., shell=True)
+--- a.py
+import contextlib
+def main():
+    import subprocess as sp
+    with contextlib.suppress(AssertionError):
+        assert False
+    sp.call("ls", shell=True) #~ report
+
+=== rule-after-assert-false-under-with-in-a-class-body
+--- rule
+pattern: subprocess.call(..., shell=True)
+--- a.py
+import contextlib
+class A:
+    import subprocess as sp
+    with contextlib.suppress(AssertionError):
+        assert False
+    sp.call("ls", shell=True) #~ report
+
 === value-sink-second-argument
 --- rule
 mode: taint
