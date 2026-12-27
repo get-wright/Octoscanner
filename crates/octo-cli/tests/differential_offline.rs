@@ -15,6 +15,12 @@ fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_octoscanner")
 }
 
+/// The folder that Cargo keeps for the files of these tests. Unlike the temporary folder of the
+/// system, it is not shared with other users.
+fn scratch_folder() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+}
+
 #[test]
 fn offline_differential_manifest_rules_and_buckets_pass() {
     let root = repo_root();
@@ -63,7 +69,7 @@ struct BrokenFile(PathBuf);
 impl BrokenFile {
     fn new(label: &str) -> Self {
         let name = format!("octoscanner_{label}_{}_broken", std::process::id());
-        let folder = std::env::temp_dir().join(name);
+        let folder = scratch_folder().join(name);
         fs::create_dir_all(&folder).expect("create folder");
         let text = "import os\nos.system(request.GET.get('c'))\ndef broken(:\n";
         fs::write(folder.join("broken.py"), text).expect("write broken.py");
@@ -97,7 +103,7 @@ fn harness_with(label: &str, edit: impl FnOnce(&mut Value)) -> (Option<i32>, Str
         .expect("read expectations.json");
     let mut expectations: Value = serde_json::from_str(&text).expect("parse expectations.json");
     edit(&mut expectations);
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch_folder().join(format!(
         "octoscanner_{label}_{}_expectations.json",
         std::process::id()
     ));
