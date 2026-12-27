@@ -103,13 +103,83 @@ fn the_search_for_lost_taint_has_the_same_limit() {
 
 /// The report of one file under a limit of so many KiB.
 fn scan_with_limit(kib: usize, code: &str) -> ScanReport {
+    scan_files_with_limit(kib, "python", &[("main.py", code)])
+}
+
+fn scan_files_with_limit(kib: usize, language: &str, files: &[(&str, &str)]) -> ScanReport {
     let config = EngineConfig {
         max_function_memory: kib * 1024,
         ..EngineConfig::default()
     };
-    let files = InMemoryWatchAdapter::from_files([("main.py", code)]);
-    let engine = WorkspaceEngine::initialize(config, &RULES, &files).unwrap();
+    let rules = RULES[0].content.replace("python", language);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules,
+    }];
+    let files = InMemoryWatchAdapter::from_files(files.iter().copied());
+    let engine = WorkspaceEngine::initialize(config, &rules, &files).unwrap();
     engine.last_result().report.clone()
+}
+
+/// Each variable gets the same 200 origins on a way of its own.
+#[test]
+fn the_steps_of_the_traces_count() {
+    let ways: String = (0..10)
+        .map(|var| {
+            format!(
+                "    v{var} = a\n{}",
+                format!("    w = v{var}\n    v{var} = w\n").repeat(14)
+            )
+        })
+        .collect();
+    let sources = ["src()"; 200].join(", ");
+    let code = format!("def f():\n    sink(src())\n    a = [{sources}]\n{ways}    sink(a)\n");
+    let report = scan_with_limit(2048, &code);
+    assert_eq!(ended_early(&report), ["main.py"]);
+    assert_eq!(places(&report), [("main.py", 2)]);
+}
+
+/// The traces are copied for each of the 16 results, after the last step of the function.
+#[test]
+fn what_a_function_returns_counts() {
+    let sources = ["src()"; 200].join(", ");
+    let code = |results: usize| {
+        let types = ["[]string"; 16][..results].join(", ");
+        let values = ["a"; 16][..results].join(", ");
+        format!(
+            "package m\nfunc f() ({types}) {{\n\tsink(src())\n\ta := []string{{{sources}}}\n\treturn {values}\n}}\n"
+        )
+    };
+    let notes = [(1, vec![]), (16, vec!["main.go"])];
+    for (results, notes) in notes {
+        let report = scan_files_with_limit(512, "go", &[("main.go", &code(results))]);
+        assert_eq!(ended_early(&report), notes);
+        assert_eq!(places(&report), [("main.go", 3)]);
+    }
+}
+
+/// A `static` function in a header is another one in each file, but its sinks are at one place.
+#[test]
+fn a_sink_in_a_header_counts_once() {
+    let header = format!(
+        "static void put(long p) {{\n{}}}\n",
+        "  sink(p);\n".repeat(10)
+    );
+    let user = |name: &str| format!("#include \"put.h\"\nvoid {name}(long p) {{ put(p); }}\n");
+    let sources = ["src()"; 100].join(" + ");
+    let main = format!(
+        "void one(long p);\nvoid two(long p);\nvoid both(long p) {{ one(p); two(p); }}\n\
+         void f() {{ both({sources}); }}\n"
+    );
+    let files = [
+        ("put.h", &*header),
+        ("one.c", &user("one")),
+        ("two.c", &user("two")),
+        ("main.c", &main),
+    ];
+    let report = scan_files_with_limit(640, "c", &files);
+    assert_eq!(ended_early(&report), [""; 0]);
+    assert_eq!(report.findings.len(), 1000);
 }
 
 /// The call copies all origins for each of the 60 fields, but needs only one copy at a time. More
@@ -175,6 +245,7 @@ const LANGUAGES: [Language; 4] = [
             "    V = keep(V, W)\n",
             "    def hN():\n        sink(V)\n    hN()\n",
             "    V.xN = W\n",
+            "    V = W\n    W = V\n",
         ],
         end: "    return a\n",
     },
@@ -197,6 +268,7 @@ const LANGUAGES: [Language; 4] = [
             "\tV = keep(V, W)\n",
             "\thN := func() { sink(V) }\n\thN()\n",
             "\tV.xN = W\n",
+            "\tV = W\n\tW = V\n",
         ],
         end: "\treturn a\n}\n",
     },
@@ -234,6 +306,7 @@ const C_STEPS: &[&str] = &[
     "  V = add(W);\n",
     "  V = keep(V, W);\n",
     "  V.xN = W;\n",
+    "  V = W; W = V;\n",
 ];
 
 const PROGRAMS: usize = 12;

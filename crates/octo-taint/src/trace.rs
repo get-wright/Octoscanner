@@ -4,6 +4,7 @@
 //! start alike. A [`Trace`] is therefore a linked list from its last step to its first: copying
 //! one, and adding a step to it, leave the steps before that in place.
 
+use crate::held::{Held, NODE};
 use crate::solver::TaintTraceStep;
 use octo_core::TraceStepKind;
 use std::cmp::Ordering;
@@ -18,6 +19,7 @@ struct Node {
     /// Steps up to and including this one.
     len: usize,
     before: Trace,
+    _held: Held,
 }
 
 impl Trace {
@@ -35,6 +37,7 @@ impl Trace {
             step,
             len: self.len() + 1,
             before: self,
+            _held: Held::new(NODE),
         })))
     }
 
@@ -80,6 +83,22 @@ impl Trace {
                 text.then(whole)
             })
             .is_lt()
+    }
+
+    /// Becomes the better trace of two origins that become one. If the two are equal, that is a copy:
+    /// they come in the order of a map, which must not decide with whom steps are shared, as that
+    /// changes what the function holds.
+    pub(crate) fn take_better(&mut self, other: &Self) {
+        if let (Some(a), Some(b)) = (&self.0, &other.0)
+            && Arc::ptr_eq(a, b)
+        {
+            return;
+        }
+        if other.is_better_than(self) {
+            *self = other.clone();
+        } else if self == other {
+            *self = Self::from_steps(self.to_vec());
+        }
     }
 
     pub(crate) fn to_vec(&self) -> Vec<TaintTraceStep> {
@@ -183,6 +202,7 @@ fn takes_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::held;
     use octo_core::{ByteSpan, FileId};
 
     fn step(at: u32, file: u32) -> TaintTraceStep {
@@ -227,6 +247,21 @@ mod tests {
             }
         }
         assert!(!truncated);
+    }
+
+    /// The winner shares its steps with neither `a` nor its equal, so what is held does not tell
+    /// which of them came first.
+    #[test]
+    fn the_better_of_two_equal_traces_weighs_the_same_in_any_order() {
+        let long = || Trace::from_steps(vec![step(1, 0), step(2, 0)]);
+        let (a, equal, worse) = (long(), long(), Trace::from_steps(vec![step(3, 0); 2]));
+        let before = held::total();
+        for order in [[&a, &equal, &a], [&a, &a, &equal], [&equal, &worse, &a]] {
+            let mut best = worse.clone();
+            order.iter().for_each(|&other| best.take_better(other));
+            assert!(best == a);
+            assert_eq!(held::total(), before + 2 * NODE);
+        }
     }
 
     #[test]

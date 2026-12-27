@@ -1,10 +1,11 @@
 //! Counts what the solve of one function holds, so that it can end before it needs too much memory.
 //!
-//! What counts are the entries: the values in the states of the blocks, their fields and origins,
-//! and the flows that were found. Each has a fixed weight, about the bytes that it takes. So the count
-//! follows from what the solve knows. The bytes in use would not do: how full a map is depends on
-//! the hashes and the order of its keys, and with them on the numbers of the files. A function would
-//! end elsewhere, with other findings, once there is an unrelated file, and in watch.
+//! What counts are the entries: the values in the states of the blocks, their fields and origins, the
+//! steps of the traces, and the flows that were found. Each has a fixed weight, about the bytes that
+//! it takes. So the count follows from what the solve knows. The bytes in use would not do: how full
+//! a map is depends on the hashes and the order of its keys, and with them on the numbers of the
+//! files. A function would end elsewhere, with other findings, once there is an unrelated file, and
+//! in watch.
 
 use rustc_hash::FxHashMap;
 use std::cell::Cell;
@@ -15,8 +16,10 @@ use std::ops::Deref;
 pub(crate) const VALUE: usize = 512;
 /// A field of a value, without what it holds.
 const FIELD: usize = 200;
-/// An origin in a value, with one step of its trace. It shares the others.
-const ORIGIN: usize = 128;
+/// An origin in a value, without its trace.
+const ORIGIN: usize = 56;
+/// A step of a trace. Traces that share it count it once.
+pub(crate) const NODE: usize = 72;
 /// A finding, or a way from a parameter to a sink, without its trace.
 const FLOW: usize = 160;
 /// A step in the trace of a flow.

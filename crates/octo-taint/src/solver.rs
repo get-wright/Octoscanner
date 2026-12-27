@@ -39,13 +39,18 @@ impl TaintLimits<'_> {
             || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
+    /// Whether the function would hold too much with this much more.
+    pub(crate) fn has_no_room_for(&self, more: usize) -> bool {
+        held::total().saturating_add(more) > self.max_function_memory
+    }
+
     /// Whether the solve of a function has to end here. Asked before every instruction, because a
     /// block of a generated function can be very long.
     pub(crate) fn check(&self) -> ControlFlow<Stop> {
         if self.should_stop() {
             return ControlFlow::Break(Stop::Scan);
         }
-        if held::total() > self.max_function_memory {
+        if self.has_no_room_for(0) {
             return ControlFlow::Break(Stop::Memory);
         }
         ControlFlow::Continue(())

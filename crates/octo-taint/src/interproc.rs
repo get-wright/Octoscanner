@@ -54,6 +54,10 @@ impl AccessPath {
 /// A sink, as [`FunctionSummary::param_to_sink`] names it.
 type SinkKey = (FuncId, u32);
 
+/// What tells the flows of one origin apart: for a source the place that is reported, for a
+/// parameter also the sink. A function in a header has a sink of its own in each file, at one place.
+type FlowKey = ((FileId, ByteSpan), Option<SinkKey>);
+
 /// Span-decoupled semantic summary of one callable for one rule.
 ///
 /// Implements `Eq + PartialEq` without source byte offsets so whitespace or sibling
@@ -258,6 +262,8 @@ enum SymOrigin {
 
 const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
 const MAX_SHAPE_NODES: usize = 32;
+/// Origins that a call may hold for all paths it gives taint to, before it reads each path twice.
+const MAX_KEPT_ORIGINS: usize = 10_000;
 /// Paths of one parameter a [`FunctionSummary`] lists for one sink. Every caller copies them, so
 /// without a limit they multiply with the sinks up the call graph. The limit is far above what
 /// ordinary code reaches: nothing is lost past it, but the paths are no longer told apart.
@@ -322,8 +328,9 @@ impl SymTaintSet {
             if let SymOrigin::Param { param: p, .. } = origin
                 && *p == param
             {
-                if best.as_ref().is_none_or(|cur| trace.is_better_than(cur)) {
-                    best = Some(trace.clone());
+                match &mut best {
+                    Some(best) => best.take_better(trace),
+                    None => best = Some(trace.clone()),
                 }
                 removed_any |= *origin != root;
                 return false;
@@ -381,9 +388,13 @@ impl SymTaintSet {
                 changed |= Change::taint_if(self.collapse_param(param));
             }
         }
+        // Parameters whose paths in `other` become one here, once the first of them was taken.
+        let mut folded = Vec::new();
         for (origin, trace) in other.origins.iter() {
+            let mut folds = None;
             let norm_origin = match origin {
                 SymOrigin::Param { param, .. } if self.is_param_widened(*param) => {
+                    folds = Some(*param);
                     Cow::Owned(SymOrigin::Param {
                         param: *param,
                         offsets: vec![any_depth()],
@@ -395,13 +406,18 @@ impl SymTaintSet {
                 None => {
                     changed |=
                         Change::taint_if(self.insert_uncovered(norm_origin.into_owned(), trace));
+                    folded.extend(folds);
                 }
                 Some(existing) => {
-                    if trace.is_better_than(existing) {
-                        self.change(|origins| {
-                            origins.insert(norm_origin.into_owned(), trace.clone())
-                        });
+                    let is_better = trace.is_better_than(existing);
+                    if is_better {
                         changed |= Change::Trace;
+                    }
+                    if is_better || folds.is_some_and(|param| folded.contains(&param)) {
+                        self.change(|origins| {
+                            insert_best(origins, norm_origin.into_owned(), trace.clone());
+                        });
+                        folded.extend(folds);
                     }
                 }
             }
@@ -569,11 +585,7 @@ fn insert_best(origins: &mut FxHashMap<SymOrigin, Trace>, origin: SymOrigin, tra
         Entry::Vacant(v) => {
             v.insert(trace);
         }
-        Entry::Occupied(mut o) => {
-            if trace.is_better_than(o.get()) {
-                o.insert(trace);
-            }
-        }
+        Entry::Occupied(mut o) => o.get_mut().take_better(&trace),
     }
 }
 
@@ -1494,6 +1506,20 @@ struct Passed<'a> {
     actuals: Actuals<SymShape>,
     summary: &'a FunctionSummary,
     traces: Option<&'a SummaryTraceData>,
+}
+
+/// A path of a parameter from which a function reaches `sinks`.
+struct Way<'a> {
+    path: &'a AccessPath,
+    sinks: &'a BTreeSet<SinkKey>,
+    traces: Option<&'a SummaryTraceData>,
+}
+
+impl<'a> Way<'a> {
+    /// The rest of the way to each sink.
+    fn traces(&self) -> Option<&'a BTreeMap<SinkKey, Vec<TaintTraceStep>>> {
+        self.traces?.param_sink_traces.get(self.path)
+    }
 }
 
 type SymEnv = Env<SymShape>;
@@ -3757,6 +3783,8 @@ fn analyze_function_summary(
     if let Some(exit_env) = &in_envs[cfg.exit.0 as usize] {
         ctx.record_param_mutations(exit_env);
     }
+    // The summary needs room, and only what is returned.
+    drop((in_envs, entry_env));
 
     // Every path to a sink has a trace.
     let traces = local_td.param_sink_traces.iter();
@@ -3775,14 +3803,22 @@ fn analyze_function_summary(
             &mut depth_exceeded,
             &mut paths,
         );
-        for part in paths {
-            let dst_off = part.path;
+        let returned = paths.into_iter().filter_map(|part| {
             let keeps = |step| !part.whole.is_empty() && part.own.keeps(&part.whole, step);
-            let is_kept = dst_off.last().is_some_and(keeps);
+            let is_kept = part.path.last().is_some_and(keeps);
             let taint_set = if is_kept { part.written } else { part.own };
-            if taint_set.is_empty() && (is_kept || part.whole.is_empty()) {
-                continue;
-            }
+            let is_nothing = taint_set.is_empty() && (is_kept || part.whole.is_empty());
+            (!is_nothing).then_some((part.path, is_kept, taint_set))
+        });
+        let mut returned: Vec<_> = returned.collect();
+        // Each path gets a copy of all traces. As for the flows of a call, all have room or none.
+        let traces = returned.iter().flat_map(|(_, _, set)| set.origins.values());
+        let size: usize = traces.map(|trace| held::flow(trace.len())).sum();
+        if limits.has_no_room_for(size) {
+            memory_exceeded = true;
+            returned.clear();
+        }
+        for (dst_off, is_kept, taint_set) in returned {
             summary.param_to_return.entry(dst_off.clone()).or_default();
             if is_kept {
                 summary.return_keeps_whole.insert(dst_off.clone());
@@ -4364,41 +4400,49 @@ impl<'a> InterprocTransferCtx<'a> {
         passed: &[Passed<'_>],
         call_step: &TaintTraceStep,
     ) -> ControlFlow<Stop> {
-        self.check_new_flows(passed)?;
-        self.for_each_way(passed, |ctx, taint, sinks, traces| {
+        let known = self.check_new_flows(passed)?;
+        self.for_each_way(passed, &known, |ctx, taint, way| {
+            let traces = way.traces();
             for (origin, trace) in taint.origins.iter() {
                 if ctx.limits.should_stop() {
                     return ControlFlow::Break(Stop::Scan);
                 }
-                ctx.pass_origin_to_sinks(origin, trace, call_step, sinks, traces);
+                ctx.pass_origin_to_sinks(origin, trace, call_step, way.sinks, traces);
             }
             ControlFlow::Continue(())
         })
     }
 
     /// Calls `visit` with the taint that comes to each path of a parameter from which sinks are
-    /// reached, those sinks, and the rest of the way to each. There can be hundreds of paths, each
-    /// with a copy of all origins, so only one is held at a time.
+    /// reached. There can be hundreds of paths, each with a copy of all origins, so only one is held
+    /// at a time. The first ones may be `known`.
     fn for_each_way<'b>(
         &mut self,
         passed: &[Passed<'b>],
-        mut visit: impl FnMut(
-            &mut Self,
-            &SymTaintSet,
-            &'b BTreeSet<SinkKey>,
-            Option<&'b BTreeMap<SinkKey, Vec<TaintTraceStep>>>,
-        ) -> ControlFlow<Stop>,
+        known: &[SymTaintSet],
+        mut visit: impl FnMut(&mut Self, &SymTaintSet, Way<'b>) -> ControlFlow<Stop>,
     ) -> ControlFlow<Stop> {
+        let mut known = known.iter().cloned();
         for passed in passed {
             for (path, sinks) in &passed.summary.param_to_sink {
                 let Some(value) = passed.actuals.get(path.param) else {
                     continue;
                 };
-                let taint = value
-                    .read_shape(&path.offsets, self.max_shape_depth, self.depth_exceeded)
-                    .flatten_all(self.depth_exceeded);
-                let traces = passed.traces.and_then(|td| td.param_sink_traces.get(path));
-                visit(self, &taint, sinks, traces)?;
+                let taint = known.next().unwrap_or_else(|| {
+                    value
+                        .read_shape(&path.offsets, self.max_shape_depth, self.depth_exceeded)
+                        .flatten_all(self.depth_exceeded)
+                });
+                let traces = passed.traces;
+                visit(
+                    self,
+                    &taint,
+                    Way {
+                        path,
+                        sinks,
+                        traces,
+                    },
+                )?;
             }
         }
         ControlFlow::Continue(())
@@ -4406,34 +4450,42 @@ impl<'a> InterprocTransferCtx<'a> {
 
     /// Whether there is room for all flows that `passed` brings, which can be millions. Either all of
     /// them are recorded or none: the origins do not have the same order in every scan, and what is
-    /// found must not depend on it.
-    fn check_new_flows(&mut self, passed: &[Passed<'_>]) -> ControlFlow<Stop> {
+    /// found must not depend on it. Returns the first of what comes to each path, to spare reading it
+    /// again.
+    fn check_new_flows(&mut self, passed: &[Passed<'_>]) -> ControlFlow<Stop, Vec<SymTaintSet>> {
         let room = self
             .limits
             .max_function_memory
             .saturating_sub(held::total());
         let mut pairs = 0_usize;
-        self.for_each_way(passed, |_, taint, sinks, _| {
-            pairs += taint.origins.len() * sinks.len();
+        let mut origins = 0;
+        let mut known = Vec::new();
+        self.for_each_way(passed, &[], |_, taint, way| {
+            pairs += taint.origins.len() * way.sinks.len();
+            origins += taint.origins.len();
+            if origins <= MAX_KEPT_ORIGINS {
+                known.push(taint.clone());
+            }
             ControlFlow::Continue(())
         })?;
         // Quick, and never less than the exact sum below.
         if pairs.saturating_mul(held::flow(self.max_trace_hops)) <= room {
-            return ControlFlow::Continue(());
+            return ControlFlow::Continue(known);
         }
         // Mostly the same taint comes in many paths that reach the same sinks, or is known already.
-        let mut new: FxHashMap<SymOrigin, FxHashMap<SinkKey, usize>> = FxHashMap::default();
+        let mut new: FxHashMap<SymOrigin, FxHashMap<FlowKey, usize>> = FxHashMap::default();
         let mut count = 0;
-        self.for_each_way(passed, |ctx, taint, sinks, traces| {
+        self.for_each_way(passed, &known, |ctx, taint, way| {
+            let traces = way.traces();
             for (origin, trace) in taint.origins.iter() {
                 if ctx.limits.should_stop() {
                     return ControlFlow::Break(Stop::Scan);
                 }
                 let steps = new.entry(origin.clone()).or_default();
-                for sink in ctx.unknown_flows(origin, sinks) {
+                for (sink, flow) in ctx.unknown_flows(origin, way.sinks) {
                     let after = traces.and_then(|traces| traces.get(&sink));
                     let way = trace.len() + 1 + after.map_or(0, Vec::len);
-                    let shortest = steps.entry(sink).or_insert_with(|| {
+                    let shortest = steps.entry(flow).or_insert_with(|| {
                         count += 1;
                         way
                     });
@@ -4451,27 +4503,37 @@ impl<'a> InterprocTransferCtx<'a> {
         if sizes.sum::<usize>() > room {
             return ControlFlow::Break(Stop::Memory);
         }
-        ControlFlow::Continue(())
+        ControlFlow::Continue(known)
     }
 
-    /// The `sinks` that taint of `origin` is not yet known to reach.
-    fn unknown_flows(&self, origin: &SymOrigin, sinks: &BTreeSet<SinkKey>) -> Vec<SinkKey> {
-        let mut unknown: Vec<SinkKey> = sinks.iter().copied().collect();
-        match origin {
-            SymOrigin::Source { file, span } => unknown.retain(|&sink| {
-                self.sink_place(sink).is_some_and(|(sink_file, sink_span)| {
-                    let key = (self.rule_id, *file, *span, sink_file, sink_span);
-                    !self.findings.contains_key(&key)
-                })
-            }),
+    /// The `sinks` that taint of `origin` is not yet known to reach, with the flow to each.
+    fn unknown_flows(
+        &self,
+        origin: &SymOrigin,
+        sinks: &BTreeSet<SinkKey>,
+    ) -> Vec<(SinkKey, FlowKey)> {
+        let known = match origin {
             SymOrigin::Param { param, offsets } => {
                 let path = AccessPath::new(*param, offsets.clone());
-                if let Some(known) = self.local_td.param_sink_traces.get(&path) {
-                    unknown.retain(|sink| !known.contains_key(sink));
-                }
+                self.local_td.param_sink_traces.get(&path)
             }
-        }
-        unknown
+            SymOrigin::Source { .. } => None,
+        };
+        let unknown = sinks.iter().filter_map(|&sink| {
+            let place = self.sink_place(sink)?;
+            let (is_known, of_param) = match *origin {
+                SymOrigin::Source { file, span } => {
+                    let key = (self.rule_id, file, span, place.0, place.1);
+                    (self.findings.contains_key(&key), None)
+                }
+                SymOrigin::Param { .. } => (
+                    known.is_some_and(|known| known.contains_key(&sink)),
+                    Some(sink),
+                ),
+            };
+            (!is_known).then_some((sink, (place, of_param)))
+        });
+        unknown.collect()
     }
 
     fn sink_place(&self, (func, id): SinkKey) -> Option<(FileId, ByteSpan)> {
