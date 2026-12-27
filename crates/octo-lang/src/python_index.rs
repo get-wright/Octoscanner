@@ -2595,19 +2595,25 @@ fn entity_to_call_resolution(
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
-            // `Name.method = function` elsewhere is not followed, which is said for a lambda.
-            let is_lambda =
-                |(method, _): &(FuncId, bool)| ctx.objects.member_names.lambdas.contains(method);
-            if methods.iter().any(is_lambda) {
-                report(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
-            }
             let with_self_arg = |(method, is_class_method)| match is_class_method {
                 true => (method, SelfArg::Held),
                 false => (method, SelfArg::None),
             };
             let (methods, self_args): (Vec<FuncId>, Vec<SelfArg>) =
                 methods.into_iter().map(with_self_arg).unzip();
-            (CallResolution::Resolved(methods), self_args.into())
+            // `Name.method = function` elsewhere is not followed. So a call through the class of a
+            // lambda may also run something that is not known.
+            let is_lambda = |method| ctx.objects.member_names.lambdas.contains(method);
+            let resolution = if methods.iter().any(is_lambda) {
+                report(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
+                CallResolution::Guessed {
+                    targets: methods,
+                    certain: false,
+                }
+            } else {
+                CallResolution::Resolved(methods)
+            };
+            (resolution, self_args.into())
         }
         ResolvedEntity::ModuleGetAttr
         | ResolvedEntity::DynamicReflection

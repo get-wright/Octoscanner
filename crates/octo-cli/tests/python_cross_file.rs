@@ -633,28 +633,30 @@ def handle(req):
     assert_eq!(findings[0]["rule"], "cmd-injection");
 }
 
-/// What is assigned to `Class.name` elsewhere is not followed. A lambda in the body is, and the call
-/// keeps its note.
+/// What is assigned to `Class.name` elsewhere is not followed. A lambda in the body is, and a call
+/// through the class may still run something else: it keeps its note, and what it is given.
 #[test]
-fn a_call_through_the_class_of_a_lambda_is_noted() {
+fn a_call_through_the_class_of_a_lambda_may_run_something_else() {
     let dir = TempDir::new("class_lambda");
     let rules = dir.write("rules.yaml", CORE_RULES);
     dir.write(
         "a.py",
         r#"
 class A:
-    show = lambda v: None
+    show = lambda v: "k"
 
-def loud(v):
-    os.system(v)
+def same(v):
+    return v
 
 def main():
-    A.show = loud
-    A.show(get_user_input())
+    A.show = same
+    os.system(A.show(get_user_input()))
+    x = A.show(get_user_input())
 "#,
     );
 
     let (_, val) = scan_json(&rules, &dir.0, &["--report-lost-taint"]);
+    assert_eq!(val["findings"].as_array().unwrap().len(), 1);
     assert_eq!(
         val["completeness"]["summary"]["precision_gap"]["DYNAMIC_DISPATCH_OR_REFLECTION"],
         1
