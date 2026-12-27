@@ -29,6 +29,7 @@
         "tests/differential/rules/track1_community/insecure-use-scanf-fn.yaml": "d799e9c15714ebf429038b9d7525a64807fbccb9978331cc67268d50f7cd9d71",
         "tests/differential/rules/track1_community/insecure-use-string-copy-fn.yaml": "a81c657d2db8ac8abd51b4ef775e8c2019add23efdc7cda5ba2502debc06978e",
         "tests/differential/rules/track1_community/raw-query.yaml": "3ed9f9713f2928257c648cf4c5c20fda908f17c07eea153f243c9950c34a1d10",
+        "tests/differential/rules/track1_community/tainted-sql-string.yaml": "6c28ef216e3aba3b69849cb2862af72553f6e5c6335706354d475d1f4debb56b",
         "tests/differential/rules/track1_community/unsafe.yaml": "016d45988f01916f75e11c1f2dcde886b8b7fcba5c39f4ba88b18d78a86c59a0",
         "tests/differential/rules/track1_community/use_of_weak_crypto.yaml": "cc86af55aa9354cf08c8acadb9b09ebd6f2c3f30ce2c20f1423b1641999752e8"
       }
@@ -41,8 +42,7 @@
       "external_test_input_only": true,
       "files": {
         "tests/differential/rules/track1_out_of_subset/LICENSE": "1a6466ae5f1c68631bbd13e3f1aa8f380d84219853c08f0456b853fccfacee1d",
-        "tests/differential/rules/track1_out_of_subset/insecure-use-printf-fn.yaml": "38a42785d6249dd84f1e8f774e8dbb5bc1dc96dff370c6f9e739d7ba96b20c72",
-        "tests/differential/rules/track1_out_of_subset/tainted-sql-string.yaml": "6c28ef216e3aba3b69849cb2862af72553f6e5c6335706354d475d1f4debb56b"
+        "tests/differential/rules/track1_out_of_subset/insecure-use-printf-fn.yaml": "38a42785d6249dd84f1e8f774e8dbb5bc1dc96dff370c6f9e739d7ba96b20c72"
       }
     }
   },

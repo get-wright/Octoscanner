@@ -449,8 +449,8 @@ patterns:
       metavariable: $F
       regex: "^(load|store)$"
 --- a.py
-load(1) #~ report, gap #42
-store(1) #~ report, gap #42
+load(1) #~ report
+store(1) #~ report
 loader(1)
 
 === rule-metavariable-regex-starts-at-the-beginning
@@ -461,8 +461,8 @@ patterns:
       metavariable: $F
       regex: load
 --- a.py
-load(1) #~ report, gap #42
-load_all(1) #~ report, gap #42
+load(1) #~ report
+load_all(1) #~ report
 reload(1)
 
 === rule-metavariable-regex-negated
@@ -473,7 +473,7 @@ patterns:
       metavariable: $X
       regex: "^(?!safe_)"
 --- a.py
-load(raw) #~ report, gap #42
+load(raw) #~ report
 load(safe_a)
 
 === rule-metavariable-comparison

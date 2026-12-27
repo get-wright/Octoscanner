@@ -1689,6 +1689,38 @@ fn watch_follows_pattern_not_inside_like_a_cold_scan() {
     }
 }
 
+/// The text of a metavariable can come from an import that changes in another file, and the
+/// expression from a rule that changes.
+#[test]
+fn watch_follows_metavariable_regex_like_a_cold_scan() {
+    let dir = TempDir::new("metavariable_regex");
+    let rules_with = |regex: &str| {
+        format!(
+            "rules:\n  - id: r\n    languages: [python]\n    mode: taint\n    message: m\n    severity: ERROR\n    \
+             pattern-sources: [{{pattern: src(...)}}]\n    pattern-sinks:\n      - patterns:\n          \
+             - pattern: $M.run(...)\n          - metavariable-regex: {{metavariable: $M, regex: '{regex}'}}\n"
+        )
+    };
+    let rules = dir.write("rules.yaml", &rules_with("^lib$"));
+    dir.write("src/a.py", "from names import run\nrun(src())\n");
+    dir.write("src/names.py", "from lib import run\n");
+    let src = dir.path().join("src");
+    let (watch, first) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&first), 1);
+    let other = rules_with("^other$");
+    for (file, content, findings) in [
+        ("src/names.py", "from other import run\n", 0),
+        ("src/names.py", "from lib import run\n", 1),
+        ("rules.yaml", other.as_str(), 0),
+        ("src/names.py", "from other import run\n", 1),
+    ] {
+        dir.write(file, content);
+        let (_, cold) = cold_scan_json(&rules, &src, &[]);
+        assert_eq!(finding_count(&cold), findings, "{content}");
+        watch.expect(content, &cold);
+    }
+}
+
 #[test]
 fn watch_reports_malformed_go_metadata_like_scan() {
     let dir = TempDir::new("go_metadata_error");

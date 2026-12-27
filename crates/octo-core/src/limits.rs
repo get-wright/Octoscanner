@@ -24,3 +24,13 @@ pub const MAX_SHAPE_DEPTH: u32 = 8;
 pub const MAX_POLYMORPHIC_TARGETS: u32 = 32;
 /// Trace steps retained per taint origin.
 pub const MAX_TRACE_HOPS: u32 = 32;
+/// Length in bytes that the expression of a `metavariable-regex` may have. This and the next limit
+/// bound the memory and the time that a rule can take: a longer or larger one is an error of it.
+pub const MAX_REGEX_LENGTH: usize = 4096;
+/// Size in bytes of one compiled expression. Counted repetitions make a short one large.
+pub const MAX_REGEX_BYTES: usize = 256 * 1024;
+/// What one expression may remember on one thread to be faster, in bytes. When this is full it
+/// starts again or becomes slower, but its answers stay the same.
+pub const MAX_REGEX_CACHE_BYTES: usize = 64 * 1024;
+/// Bytes of text for which a `metavariable-regex` uses one of the [`MAX_MATCH_STATES`].
+pub const REGEX_BYTES_PER_STATE: usize = 1024;

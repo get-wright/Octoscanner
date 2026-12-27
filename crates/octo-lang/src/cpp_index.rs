@@ -558,6 +558,7 @@ pub fn build_cpp_program_model_from_summaries(
                 fid,
                 file: summary.file_id,
                 f,
+                param_classes: OnceCell::new(),
             });
 
             if let Some(ref cls) = f.class_name {
