@@ -1442,3 +1442,838 @@ class E:
 D.show = E.show
 class D:
     show = E.show
+
+=== def-under-a-false-condition-leaves-the-base-method
+flag = False
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    if flag:
+        def show(self, v):
+            pass
+def main():
+    A().show(src())
+
+=== def-in-every-branch-of-if-hides-the-base-method
+flag = False
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    if flag:
+        def show(self, v):
+            pass
+    elif not flag:
+        def show(self, v):
+            pass
+    else:
+        def show(self, v):
+            pass
+def main():
+    Base().show("ok")
+    A().show(src())
+
+=== def-in-one-branch-of-if-leaves-the-base-method
+flag = False
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    if flag:
+        def show(self, v):
+            pass
+    else:
+        other = None
+def main():
+    A().show(src())
+
+=== def-in-try-and-in-its-except-hides-the-base-method
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    try:
+        import missing_module
+        def show(self, v):
+            pass
+    except ImportError:
+        def show(self, v):
+            pass
+def main():
+    Base().show("ok")
+    A().show(src())
+
+=== def-in-try-that-may-fail-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    try:
+        missing
+        def show(self, v):
+            pass
+    except NameError:
+        pass
+def main():
+    A().show(src())
+
+=== def-in-finally-hides-the-base-method
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    try:
+        pass
+    finally:
+        def show(self, v):
+            pass
+def main():
+    Base().show("ok")
+    A().show(src())
+
+=== def-beside-a-branch-that-raises-hides-the-base-method
+flag = True
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    if flag:
+        def show(self, v):
+            pass
+    else:
+        raise ValueError
+def main():
+    Base().show("ok")
+    A().show(src())
+
+=== def-beside-an-except-that-raises-hides-the-base-method
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    try:
+        def show(self, v):
+            pass
+    except ImportError:
+        raise
+def main():
+    Base().show("ok")
+    A().show(src())
+
+=== def-beside-assert-false-hides-the-base-method
+flag = True
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    if flag:
+        def show(self, v):
+            pass
+    else:
+        assert False
+def main():
+    Base().show("ok")
+    A().show(src())
+
+=== def-under-if-true-hides-the-base-method
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    if True:
+        def show(self, v):
+            pass
+def main():
+    Base().show("ok")
+    A().show(src())
+
+=== def-in-with-hides-the-base-method
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    with open(__file__):
+        def show(self, v):
+            pass
+def main():
+    Base().show("ok")
+    A().show(src())
+
+=== def-in-for-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    for _ in []:
+        def show(self, v):
+            pass
+def main():
+    A().show(src())
+
+=== def-in-while-leaves-the-base-method
+flag = False
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    while flag:
+        def show(self, v):
+            pass
+def main():
+    A().show(src())
+
+=== classmethod-of-a-function-gets-the-class-as-init
+def loud(self, v):
+    sink(v) #~ report
+class A:
+    __init__ = classmethod(loud)
+def main():
+    f = A
+    f(src())
+    A(src())
+
+=== classmethod-of-a-function-gets-the-class-from-class-and-object
+def loud(cls, v):
+    sink(cls)
+    sink(v) #~ report
+class A:
+    show = classmethod(loud)
+def main():
+    A.show(src())
+    A().show(src())
+    show = A.show
+    show(src())
+
+=== none-in-a-class-hides-the-base-method
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    show = None
+def main():
+    Base().show("ok")
+    a = A()
+    f = a.show
+    if f: f(src())
+    if a.show: a.show(src())
+
+=== lambda-in-a-class-hides-the-base-method
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    show = lambda self, v: None
+def main():
+    Base().show("ok")
+    A().show(src())
+    show = A().show
+    show(src())
+
+=== lambda-in-a-class-gets-the-object
+class A:
+    show = lambda self, v: sink(v) #~ report
+    also = show
+    def go(self):
+        self.show(src())
+def main():
+    A().show(src())
+    A().also(src())
+    A().go()
+
+=== lambda-on-either-way-through-the-class-body-may-run
+flag = True
+class A:
+    if flag:
+        show = lambda self, v: sink(v) #~ report
+    else:
+        show = lambda self, v: None
+def main():
+    A().show(src())
+
+=== lambda-in-a-class-does-not-hide-the-def-of-a-subclass
+class Field:
+    clean = lambda self, value: None
+class Text(Field):
+    def clean(self, value):
+        sink(value) #~ report
+def run(field: Field):
+    field.clean(src())
+def main():
+    run(Text())
+
+=== def-after-a-lambda-replaces-it
+class A:
+    show = lambda self, v: None
+    def show(self, v):
+        sink(v) #~ report
+def main():
+    A().show(src())
+
+=== lambda-after-a-def-replaces-it
+class A:
+    def show(self, v):
+        sink(v)
+    show(None, "ok")
+    show = lambda self, v: None
+def main():
+    A().show(src())
+
+=== none-after-a-def-replaces-it
+class A:
+    def __init__(self, x):
+        sink(x)
+    __init__(None, "ok")
+    __init__ = None
+def main():
+    if A.__init__: A(src())
+
+=== def-after-none-replaces-it
+class A:
+    __init__ = None
+    def __init__(self, x):
+        sink(x) #~ report
+def main():
+    A(src())
+
+=== none-on-one-way-leaves-the-def-of-another
+flag = False
+class A:
+    if flag:
+        __init__ = None
+    else:
+        def __init__(self, x):
+            sink(x) #~ report
+def main():
+    A(src())
+
+=== none-under-a-condition-leaves-the-def-before-it
+flag = False
+class A:
+    def __init__(self, x):
+        sink(x) #~ report
+    if flag:
+        __init__ = None
+def main():
+    A(src())
+
+=== lambda-on-one-way-leaves-the-def-of-another
+flag = True
+class A:
+    if flag:
+        def show(self, v):
+            sink(v) #~ report
+    else:
+        show = lambda self, v: None
+def main():
+    A().show(src())
+
+=== def-under-a-condition-and-the-value-before-it-may-both-run
+def c_f(cls, x):
+    sink(x) #~ report
+flag = False
+class A:
+    __init__ = classmethod(c_f)
+    if flag:
+        def __init__(self, x):
+            pass
+def main():
+    A(src())
+
+=== value-under-a-condition-and-the-def-before-it-may-both-run
+def loud(self, v):
+    sink(v) #~ report
+flag = True
+class A:
+    def show(self, v):
+        pass
+    if flag:
+        show = loud
+def main():
+    A().show(src())
+
+=== lambda-on-one-way-leaves-the-function-of-another
+def loud(self, v):
+    sink(v) #~ report
+flag = False
+class A:
+    if flag:
+        show = lambda self, v: None
+    else:
+        show = loud
+def main():
+    A().show(src())
+
+=== each-method-of-a-name-keeps-its-own-kind
+flag = True
+class A:
+    @staticmethod
+    def show(x):
+        sink(x) #~ report
+class B(A):
+    if flag:
+        @classmethod
+        def show(cls, x):
+            sink(cls)
+            sink(x) #~ report
+def main():
+    A.show(src())
+    B.show(src())
+
+=== unknown-value-in-a-class-leaves-the-base-method
+def same(f):
+    return f
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+    def __init__(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = same(Base.show)
+    __init__ = same(Base.__init__)
+def main():
+    a = A(src())
+    a.show(src())
+    show = a.show
+    show(src())
+
+=== unknown-value-in-a-class-counts-as-the-base-method
+def same(f):
+    return f
+class Base:
+    def show(self, v):
+        return "k"
+class A(Base):
+    show = same(Base.show)
+def main():
+    sink(A().show(src()))
+
+=== class-method-that-another-class-takes-over
+class A:
+    @classmethod
+    def show(cls, x):
+        sink(cls)
+        sink(x) #~ report
+    also = show
+class B:
+    show = A.show
+def main():
+    B.show(src())
+    B().show(src())
+    A.also(src())
+    show = B.show
+    show(src())
+
+=== class-attribute-that-a-subclass-replaces-with-a-method
+class Base:
+    view = True
+    def go(self):
+        if callable(self.view):
+            self.view(src())
+class Child(Base):
+    def view(self, x):
+        sink(x) #~ report
+def main():
+    Child().go()
+    Base().go()
+
+=== none-or-a-lambda-that-the-object-replaces-leaves-the-base-method
+class Base:
+    def get(self, v):
+        sink(v) #~ report
+    def step(self, v):
+        sink(v) #~ report
+class A(Base):
+    get = None
+    def __init__(self):
+        self.get = super().get
+class B(Base):
+    step = lambda self, v: None
+    def __init__(self):
+        self.step = super().step
+def main():
+    A().get(src())
+    B().step(src())
+    a = A()
+    b = B()
+    a.get(src())
+    b.step(src())
+
+=== del-under-a-condition-leaves-the-base-method
+flag = True
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    if flag:
+        del show
+def main():
+    A().show(src())
+
+=== del-of-a-lambda-under-a-condition-leaves-the-base-method
+flag = True
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = lambda self, v: None
+    if flag:
+        del show
+def main():
+    A().show(src())
+
+=== del-in-try-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    try:
+        del show
+    except NameError:
+        pass
+def main():
+    A().show(src())
+
+=== del-in-a-loop-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    for _ in [1]:
+        del show
+def main():
+    A().show(src())
+
+=== del-in-one-branch-and-none-in-the-other-leaves-the-base-method
+flag = True
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    if flag:
+        del show
+    else:
+        show = None
+def main():
+    A().show(src())
+
+=== lambda-in-a-class-reaches-super
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = lambda self, v: super().show(v)
+def main():
+    A().show(src())
+
+=== lambda-in-a-class-reaches-super-of-two-arguments
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = lambda self, v: super(A, self).show(v)
+def main():
+    A().show(src())
+
+=== lambda-as-init-reaches-super
+class Base:
+    def __init__(self, v):
+        sink(v) #~ report
+class A(Base):
+    __init__ = lambda self, v: super().__init__(v)
+def main():
+    A(src())
+
+=== name-that-a-base-writes-on-self-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+    def __init__(self):
+        self.show = Base.show.__get__(self)
+class A(Base):
+    show = None
+def main():
+    A().show(src())
+
+=== name-that-a-subclass-writes-on-self-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+class B(A):
+    def __init__(self):
+        self.show = super(A, self).show
+def main():
+    B().show(src())
+
+=== name-written-on-another-parameter-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    def __init__(this):
+        this.show = super().show
+def main():
+    A().show(src())
+
+=== name-written-in-a-tuple-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    def __init__(self):
+        self.show, self.x = super().show, 1
+def main():
+    A().show(src())
+
+=== name-written-by-for-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    def __init__(self):
+        for self.show in [super().show]:
+            pass
+def main():
+    A().show(src())
+
+=== name-written-by-with-leaves-the-base-method
+import contextlib
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    def __init__(self):
+        with contextlib.nullcontext(super().show) as self.show:
+            pass
+def main():
+    A().show(src())
+
+=== name-written-by-a-class-method-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    @classmethod
+    def setup(cls):
+        cls.show = Base.show
+def main():
+    A.setup()
+    A().show(src())
+
+=== name-written-on-an-object-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+def main():
+    a = A()
+    a.show = Base().show
+    a.show(src())
+
+=== name-written-on-the-class-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+A.show = Base.show
+def main():
+    A().show(src())
+
+=== name-deleted-from-the-class-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+del A.show
+def main():
+    A().show(src())
+
+=== name-written-by-setattr-on-the-class-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+setattr(A, "show", Base.show)
+def main():
+    A().show(src())
+
+=== name-written-by-setattr-on-self-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    def __init__(self):
+        setattr(self, "show", super().show)
+def main():
+    A().show(src())
+
+=== name-written-by-another-file-leaves-the-base-method
+--- a.py
+import b
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+def main():
+    b.fill(A, Base.show)
+    A().show(src())
+--- b.py
+def fill(cls, function):
+    cls.show = function
+
+=== name-written-by-a-decorator-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+def fill(cls):
+    cls.show = Base.show
+    return cls
+@fill
+class A(Base):
+    show = None
+def main():
+    A().show(src())
+
+=== name-written-through-dict-hides-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report, gap not-planned: reflection
+class A(Base):
+    show = None
+    def __init__(self):
+        self.__dict__["show"] = super().show
+def main():
+    A().show(src())
+
+=== name-written-over-a-def-keeps-the-def-hiding
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    def off(self):
+        self.show = None
+    def show(self, v):
+        pass
+def main():
+    Base().show("k")
+    A().show(src())
+
+=== lambda-that-the-class-is-given-another-may-run-something-else
+def same(v):
+    return v
+class A:
+    show = lambda v: "k"
+A.show = same
+def main():
+    sink(A.show(src())) #~ report
+
+=== value-over-a-decorated-def-of-a-base-that-the-class-is-given-another
+def same(v):
+    return v
+class A:
+    @property
+    def show(self):
+        return same
+class O:
+    show = lambda v: "k"
+class C(A):
+    show = O.show
+C.show = same
+def main():
+    sink(C.show(src())) #~ report
+
+=== setattr-with-a-made-name-may-give-the-class-another
+def same(v):
+    return v
+class A:
+    show = lambda v: "k"
+for name in ["show"]:
+    setattr(A, name, same)
+def main():
+    sink(A.show(src())) #~ report
+
+=== lambda-that-nothing-replaces-is-all-that-runs
+class A:
+    show = lambda v: "k"
+def main():
+    sink(A.show(src()))
+
+=== global-in-a-class-body-is-not-of-the-class
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    global show
+    show = None
+def main():
+    A().show(src())
+
+=== name-that-setattr-makes-on-self-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    def __init__(self, name):
+        setattr(self, name, super().show)
+def main():
+    A("show").show(src())
+
+=== name-that-setattr-makes-on-the-class-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+for name in ["show"]:
+    setattr(A, name, Base.show)
+def main():
+    A().show(src())
+
+=== lambda-in-a-class-calls-a-method-of-the-object
+class A:
+    def consume(self, v):
+        sink(v) #~ report, gap no-issue: the object that a lambda of a class gets
+    show = lambda self, v: self.consume(v)
+def main():
+    A().show(src())
+
+=== lambda-in-a-class-calls-a-method-that-a-subclass-overrides
+class Base:
+    def handle(self, v):
+        return "k"
+    show = lambda self, v: self.handle(v)
+class Child(Base):
+    def handle(self, v):
+        return v
+def main():
+    sink(Base.show(Child(), src())) #~ report
+    sink(Child().show(src())) #~ report
+
+=== def-that-a-lambda-replaces-does-not-settle-what-runs
+def same(v):
+    return v
+class A:
+    def show(v):
+        return v
+    show = lambda v: "k"
+A.show = same
+def main():
+    sink(A.show(src())) #~ report
