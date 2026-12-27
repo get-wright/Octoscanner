@@ -245,6 +245,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - A `with` rule with two items does not match two nested `with` statements.
 - `metavariable-regex`, the text of a metavariable:
   - For an imported name, `$M` in `$M.run(...)` only has the name of the module (`a.b`). Both tools also compare the word at the use (`run`), and for a dotted module only that.
+  - Python: a name that another file of the project imports under a new name (`import math as module` there, `from names import module` here) is followed where the pattern writes a name, as in `use(math)` or `$M.sqrt(...)`. A condition on a metavariable alone, `use($X)` with `^math$`, does not ask for that and misses `use(module)`. Neither tool follows names into other files.
   - C and C++: `$T` in `$T $V = $X` or in a parameter has the type without `*`, `&` and `const` (`char` for `const char *p`), so a condition such as `char \*` never matches there. A focus on `$T` reports the same part.
   - Python: a generator as the only argument has its parentheses (`(x for x in y)` in `any(x for x in y)`). `\a`, `\b`, `\f`, `\v` and escapes by number (`\x41`) in a string are not resolved; Semgrep does not resolve `\x41` either.
   - C++: `"$X"` also has the content of `R"(raw)"`, which neither tool matches.
