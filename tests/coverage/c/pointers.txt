@@ -375,7 +375,7 @@ void f(int c) {
     sink(x); //~ report
     char *a[2], **q = &y;
     if (c) q = &a[0];
-    sink(*q = "ok"); //~ report, gap #221
+    sink(*q = "ok"); //~ report
 }
 
 === exact-sanitizer-on-an-uncertain-write
@@ -470,22 +470,14 @@ int main() {
     f(1);
 }
 
-=== variable-read-by-its-name-in-the-call-that-gets-the-value
+=== global-that-the-caller-tainted
 static char *x;
 static void show(char *v) {
-    sink(v);
-    sink(x); //~ report, gap no-issue: a function reads, by its name, what its argument is written to
-}
-static void f(int c) {
-    char *y = "k";
-    char **p = &y;
-    x = src();
-    if (c) p = &x;
-    show(*p = "ok");
+    sink(x); //~ report, gap no-issue: a function reads a global variable that its caller tainted
 }
 int main() {
-    f(0);
-    f(1);
+    x = src();
+    show("k");
 }
 
 === pointer-stays-sure-after-a-call-that-only-reads
@@ -661,4 +653,21 @@ static void after_the_address(void) {
 int main(void) {
     value();
     after_the_address();
+}
+
+=== copy-of-what-an-uncertain-pointer-leads-to
+int main(int argc, char **argv) {
+    char *a = src(), *y = "k";
+    char **q = &y, **other = &a, **p = &a;
+    char ***r = &q;
+    if (argc > 5) r = &other;
+    for (int i = 0;; i++) {
+        if (i) {
+            *p = "ok";
+            break;
+        }
+        p = *r;
+    }
+    sink(a); //~ report
+    *other = "k";
 }
