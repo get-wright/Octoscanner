@@ -1404,7 +1404,7 @@ struct MemberNames {
     /// Those that the body of a class assigns.
     assigned: FxHashSet<String>,
     class_methods: FxHashSet<FuncId>,
-    /// Those that are lambdas in the body of a class.
+    /// The lambdas of class bodies.
     lambdas: FxHashSet<FuncId>,
     /// Each class with all that inherit from it.
     subclasses: FxHashMap<ClassId, Vec<ClassId>>,
@@ -2595,16 +2595,21 @@ fn entity_to_call_resolution(
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
+            // What `Name.method = function` assigns elsewhere is not followed. So a lambda and
+            // `classmethod(f)` of a class body may also run something that is not known.
+            let is_value = |&(method, is_class_method): &(FuncId, bool)| {
+                let names = ctx.objects.member_names;
+                let is_decorated = names.class_methods.contains(&method);
+                names.lambdas.contains(&method) || is_class_method && !is_decorated
+            };
+            let may_be_other = methods.iter().any(is_value);
             let with_self_arg = |(method, is_class_method)| match is_class_method {
                 true => (method, SelfArg::Held),
                 false => (method, SelfArg::None),
             };
             let (methods, self_args): (Vec<FuncId>, Vec<SelfArg>) =
                 methods.into_iter().map(with_self_arg).unzip();
-            // `Name.method = function` elsewhere is not followed. So a call through the class of a
-            // lambda may also run something that is not known.
-            let is_lambda = |method| ctx.objects.member_names.lambdas.contains(method);
-            let resolution = if methods.iter().any(is_lambda) {
+            let resolution = if may_be_other {
                 report(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
                 CallResolution::Guessed {
                     targets: methods,
