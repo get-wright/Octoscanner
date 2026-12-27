@@ -1656,8 +1656,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// The object of a `with` may catch what the body raises, which may be after any part of it. For
-    /// imports, only a `raise`, an `assert False` and an import count: to say of every body that it may not have run hides
-    /// more. For the values of a variable, a call counts as well.
+    /// imports, only a `raise`, an `assert False` and an import count: to say of every body that it
+    /// may not have run hides more. For the values of a variable, a call counts as well.
     fn walk_with(&mut self, children: &[AstNodeId]) {
         let Some((&body, items)) = children.split_last() else {
             return;
