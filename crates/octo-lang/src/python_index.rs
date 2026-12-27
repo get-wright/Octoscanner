@@ -3086,6 +3086,25 @@ mod tests {
     }
 
     #[test]
+    fn a_very_long_chain_of_base_classes_is_ordered_without_recursion() {
+        const CLASSES: usize = 2_000;
+        // Far less stack than a walk would need that called itself for each class.
+        const STACK: usize = 64 << 10;
+        let above: Vec<[usize; 1]> = (0..CLASSES - 1).map(|class| [class]).collect();
+        let bases: Vec<[&[usize]; 1]> = above.iter().map(|base| [&base[..]]).collect();
+        let mut classes: Vec<&[&[usize]]> = vec![&[]];
+        classes.extend(bases.iter().map(|base| &base[..]));
+        let found = std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let walk = thread.spawn_scoped(scope, || orders_of_last(&classes));
+            walk.unwrap().join().unwrap()
+        });
+        let up: Vec<_> = (0..CLASSES).rev().map(ClassId).collect();
+        assert_eq!(found.orders, [up]);
+        assert!(found.is_complete);
+    }
+
+    #[test]
     fn c3_mro_linearizes_diamond_inheritance() {
         // D(B, C), B(A), C(A), A() -> [D, B, C, A]
         let found = orders_of_last(&[&[], &[&[0]], &[&[0]], &[&[1], &[2]]]);

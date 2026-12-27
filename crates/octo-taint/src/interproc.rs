@@ -5143,3 +5143,62 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octo_core::{ByteSpan, FuncMeta, OriginSpan};
+
+    /// Far more functions than a walk could take on `STACK`, if it called itself for each.
+    const FUNCTIONS: u32 = 10_000;
+    const STACK: usize = 64 << 10;
+
+    fn on_a_small_stack<T: Send>(walk: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            thread.spawn_scoped(scope, walk).unwrap().join().unwrap()
+        })
+    }
+
+    /// `FUNCTIONS` functions, each calling the next. With `is_ring` the last calls the first.
+    fn chain(is_ring: bool) -> ProgramModel {
+        let mut model = ProgramModel::default();
+        for i in 0..FUNCTIONS {
+            model.funcs.push(FuncMeta {
+                id: FuncId(i),
+                file: FileId(0),
+                callable: CallableId(i),
+                name: None,
+                qualified_name: None,
+                param_count: 0,
+                param_names: Vec::new(),
+                is_method: false,
+                is_pointer_receiver: false,
+                is_decorated: false,
+                is_module: false,
+                origin: OriginSpan::direct(FileId(0), ByteSpan::new(0, 1)),
+            });
+            if i + 1 < FUNCTIONS || is_ring {
+                let next = vec![FuncId((i + 1) % FUNCTIONS)];
+                model.call_graph.caller_callees.insert(FuncId(i), next);
+            }
+        }
+        model
+    }
+
+    #[test]
+    fn a_very_long_chain_of_calls_is_grouped_without_recursion() {
+        let model = chain(false);
+        let groups = on_a_small_stack(|| compute_tarjan_sccs(&model));
+        let callees_first: Vec<_> = (0..FUNCTIONS).rev().map(|i| vec![FuncId(i)]).collect();
+        assert_eq!(groups, callees_first);
+    }
+
+    #[test]
+    fn a_very_long_ring_of_calls_is_ordered_without_recursion() {
+        let model = chain(true);
+        let group: Vec<_> = (0..FUNCTIONS).map(FuncId).collect();
+        let order = on_a_small_stack(|| callees_first(&model, &group));
+        assert_eq!(order, (0..FUNCTIONS).rev().map(FuncId).collect::<Vec<_>>());
+    }
+}

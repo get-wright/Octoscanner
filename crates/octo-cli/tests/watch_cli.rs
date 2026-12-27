@@ -1742,31 +1742,6 @@ fn watch_reports_malformed_go_metadata_like_scan() {
     watch.expect("fixed go.mod", &cold);
 }
 
-/// The solver goes one call deeper for each function of a chain, on whatever thread it runs.
-#[test]
-fn a_long_chain_of_calls_fits_on_the_stack_of_a_worker() {
-    const CALLS: usize = 6_000;
-    let dir = TempDir::new("long_chain");
-    let rules = dir.write(
-        "rules.yaml",
-        "rules:\n  - {id: r, languages: [go], mode: taint, message: m, severity: ERROR, \
-         pattern-sources: [{pattern: src()}], pattern-sinks: [{pattern: sink(...)}]}\n",
-    );
-    let mut code = String::from("package p\nfunc start() {\n\tf0(src())\n}\n");
-    for i in 0..CALLS {
-        code += &format!("func f{i}(p string) {{\n\tf{}(p)\n}}\n", i + 1);
-    }
-    code += &format!("func f{CALLS}(p string) {{\n\tsink(p)\n}}\n");
-    dir.write("src/a.go", &code);
-    let src = dir.path().join("src");
-    // What is checked is the stack, so a slow machine must not reach the limit on time.
-    let options = ["--jobs", "2", "--file-timeout", "600"];
-    let (_, cold) = cold_scan_json(&rules, &src, &options);
-    assert_eq!(finding_count(&cold), 1);
-    let (_watch, initial) = Watch::spawn(&rules, &src, &options, &[]);
-    assert_eq!(initial["findings"], cold["findings"]);
-}
-
 /// A header beside the including file takes precedence over the `-I` one already resolved,
 /// whatever its extension or ignore status.
 fn assert_a_shadowing_header_matches_cold(label: &str, gitignore: &str, include: &str) {
@@ -1832,119 +1807,69 @@ fn watch_says_that_fixes_are_not_applied_once_a_rule_has_one() {
     });
 }
 
-/// `length` functions in several files, each calling the next, with a source in front of the first
-/// and a sink in the last. With `is_ring` the last one calls the first one too.
-fn chain_of_calls(language: &str, length: usize, is_ring: bool) -> Vec<(String, String)> {
+/// Go functions in several files, each returning what the next one returns, so that `sink` in front
+/// of the first gets `src()` from the last. The function `CUT` can stop calling the next one.
+struct ChainOfCalls;
+
+impl ChainOfCalls {
+    /// Enough that a walk of the calls which called itself for each one runs out of stack.
+    const LENGTH: usize = 24_000;
     const PER_FILE: usize = 2_000;
-    let files = length / PER_FILE;
-    let next = |i: usize| (i + 1 < length || is_ring).then_some((i + 1) % length);
-    (0..files)
-        .map(|file| {
-            let functions = file * PER_FILE..(file + 1) * PER_FILE;
-            let after = next(functions.end - 1);
-            let mut code = match language {
-                "py" => after.map_or(String::new(), |f| {
-                    format!("from m{} import f{f}\n", (file + 1) % files)
-                }),
-                "go" => "package a\n".to_string(),
-                _ => (functions.clone().chain(after))
-                    .map(|i| format!("void f{i}(char *a);\n"))
-                    .collect(),
-            };
-            for i in functions {
-                let call = next(i).map_or(String::new(), |f| format!("f{f}(a)"));
-                let sink = if i + 1 == length { "sink(a)" } else { "" };
-                code += &match language {
-                    "py" => format!("def f{i}(a):\n    {call}\n    {sink}\n"),
-                    "go" => format!("func f{i}(a string) {{\n\t{call}\n\t{sink}\n}}\n"),
-                    _ => format!("void f{i}(char *a) {{ {call}; {sink}; }}\n"),
-                };
-            }
-            if file == 0 {
-                code += match language {
-                    "py" => "def main():\n    f0(src())\n",
-                    "go" => "func main() { f0(src()) }\n",
-                    _ => "int main(void) { f0(src()); }\n",
-                };
-            }
-            (format!("src/m{file}.{language}"), code)
-        })
-        .collect()
-}
+    const CUT: usize = Self::LENGTH / 2;
 
-/// `length` Python classes in several files, each the base of the one before, with a sink in a
-/// method that only the last one has, called on the first.
-fn chain_of_classes(length: usize) -> Vec<(String, String)> {
-    // Few in each file: the classes of a file are looked at first to last, so only the files
-    // behind the first one make the walk deep.
-    const PER_FILE: usize = 500;
-    (0..length / PER_FILE)
-        .map(|file| {
-            let classes = file * PER_FILE..(file + 1) * PER_FILE;
-            let mut code = if classes.end < length {
-                format!("from m{} import C{}\n", file + 1, classes.end)
+    fn file(file: usize, is_cut: bool) -> (String, String) {
+        let mut code = String::from("package a\n");
+        for i in file * Self::PER_FILE..(file + 1) * Self::PER_FILE {
+            let returned = if i + 1 == Self::LENGTH {
+                "src()".to_string()
+            } else if is_cut && i == Self::CUT {
+                "\"\"".to_string()
             } else {
-                String::new()
+                format!("f{}()", i + 1)
             };
-            // A base class is defined before the class that names it.
-            for i in classes.rev() {
-                code += &if i + 1 < length {
-                    format!("class C{i}(C{}):\n    pass\n", i + 1)
-                } else {
-                    format!("class C{i}:\n    def m(self, a):\n        sink(a)\n")
-                };
-            }
-            if file == 0 {
-                code += "def main():\n    C0().m(src())\n";
-            }
-            (format!("src/m{file}.py"), code)
-        })
-        .collect()
+            code += &format!("func f{i}() string {{ return {returned} }}\n");
+        }
+        if file == 0 {
+            code += "func main() { sink(f0()) }\n";
+        }
+        (format!("src/m{file}.go"), code)
+    }
 }
 
-/// A scan and a watch of `files` follow the taint from the source to the sink.
-fn assert_followed(language: &str, files: Vec<(String, String)>) {
-    let id = match language {
-        "py" => "python",
-        "cc" => "cpp",
-        other => other,
-    };
+/// A scan and a watch follow a chain as long as the project, and see one call of it go and come
+/// back. The walks of calls and of base classes have tests of their own, on a small stack.
+#[test]
+fn a_chain_of_calls_as_long_as_the_project_is_followed() {
     let dir = TempDir::new("long_chain");
     let rules = dir.write(
         "rules.yaml",
-        &format!(
-            "rules:\n- id: r\n  languages: [{id}]\n  severity: ERROR\n  message: m\n  mode: taint\n  \
-             pattern-sources:\n  - pattern: src()\n  pattern-sinks:\n  - pattern: sink(...)\n"
-        ),
+        "rules:\n  - {id: r, languages: [go], mode: taint, message: m, severity: ERROR, \
+         pattern-sources: [{pattern: src()}], pattern-sinks: [{pattern: sink(...)}]}\n",
     );
-    for (name, code) in files {
+    for file in 0..ChainOfCalls::LENGTH / ChainOfCalls::PER_FILE {
+        let (name, code) = ChainOfCalls::file(file, false);
         dir.write(&name, &code);
     }
     let src = dir.path().join("src");
-    let (code, cold) = cold_scan_json(&rules, &src, &[]);
-    assert_eq!((code, finding_count(&cold)), (Some(1), 1), "{language}");
-    let (_watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
-    assert_eq!(initial["findings"], cold["findings"], "{language}");
-    assert_eq!(initial["completeness"], cold["completeness"], "{language}");
-}
+    // What is checked is the stack, so a slow machine must not reach the limit on time.
+    let options = ["--jobs", "2", "--file-timeout", "600"];
+    let (_, whole) = cold_scan_json(&rules, &src, &options);
+    assert_eq!(finding_count(&whole), 1);
+    let (watch, initial) = Watch::spawn(&rules, &src, &options, &[]);
+    assert_eq!(initial["findings"], whole["findings"]);
 
-/// A walk of the calls that called itself for each function ran out of stack on these.
-#[test]
-fn a_chain_of_calls_as_long_as_the_project_is_followed() {
-    for language in ["py", "go", "c", "cc"] {
-        assert_followed(language, chain_of_calls(language, 20_000, false));
-    }
-}
+    let next_cycle = |label: &str, expected: &Value| {
+        recv_json_matching(&watch.stdout, Duration::from_secs(120), label, |v| {
+            v["findings"] == expected["findings"] && v["completeness"] == expected["completeness"]
+        });
+    };
+    let (name, code) = ChainOfCalls::file(ChainOfCalls::CUT / ChainOfCalls::PER_FILE, true);
+    dir.write(&name, &code);
+    let (_, cut) = cold_scan_json(&rules, &src, &options);
+    assert_eq!(finding_count(&cut), 0);
+    next_cycle("one call cut", &cut);
 
-/// The functions of a ring are one group. Ordering them walks them again, with less on the stack
-/// for each, so it takes more of them. The walk is the same for every language.
-#[test]
-fn a_ring_of_calls_as_long_as_the_project_is_followed() {
-    assert_followed("py", chain_of_calls("py", 100_000, true));
-}
-
-/// Finding where Python looks for a method called itself for each base class.
-#[test]
-fn a_chain_of_base_classes_as_long_as_the_project_is_followed() {
-    assert_followed("py", chain_of_classes(8_000));
+    let (name, code) = ChainOfCalls::file(ChainOfCalls::CUT / ChainOfCalls::PER_FILE, false);
+    dir.write(&name, &code);
+    next_cycle("the call restored", &initial);
 }

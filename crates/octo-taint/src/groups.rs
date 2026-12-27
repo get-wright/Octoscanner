@@ -24,7 +24,8 @@ pub(crate) fn call_groups(
             continue;
         }
         way.push((root, 0));
-        while let Some(&(node, followed)) = way.last() {
+        while let Some((node, followed)) = way.last_mut() {
+            let node = *node;
             if found_at[node] == usize::MAX {
                 found_at[node] = next;
                 low[node] = next;
@@ -32,9 +33,8 @@ pub(crate) fn call_groups(
                 open.push(node);
                 is_open[node] = true;
             }
-            if let Some(to) = callee(node, followed) {
-                let last = way.len() - 1;
-                way[last].1 += 1;
+            if let Some(to) = callee(node, *followed) {
+                *followed += 1;
                 if to >= count {
                     continue;
                 }

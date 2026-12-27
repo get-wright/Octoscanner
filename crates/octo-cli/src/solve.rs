@@ -23,8 +23,8 @@ pub(crate) enum LostTaint {
     FoundByCaller,
 }
 
-/// The stack of a main thread on Linux. The solver goes one call deeper for each function of a call
-/// chain, so watch must not get less on a worker than with `--jobs 1`.
+/// The stack of a main thread on Linux. A walk of a syntax tree goes one call deeper for each level
+/// of nesting, so watch must not get less on a worker than with `--jobs 1`.
 const WORKER_STACK_BYTES: usize = 8 << 20;
 
 pub(crate) fn worker_pool(jobs: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
