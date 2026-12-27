@@ -18,8 +18,8 @@ pub const MAX_MATCH_STATES: u64 = 200_000;
 pub const MAX_CFG_ITERS: u32 = 100;
 /// About the bytes that the taint analysis of one function may use for one rule. It is an estimate
 /// from the number of entries, which is the same in every scan. For the functions that need the
-/// most in large projects, it is between 0.6 and 0.8 of the real bytes. With ordinary rules, none
-/// of them needs a tenth of this limit.
+/// most in large projects, it is 0.6 to 0.8 of the real bytes, and for generated ones 0.2 to 1.9.
+/// With ordinary rules, none in large projects needs a tenth of this limit.
 pub const MAX_FUNCTION_MEMORY: usize = 256 * 1024 * 1024;
 /// Fixed-point rounds for cyclic or mutually recursive SCCs.
 pub const MAX_SCC_ROUNDS: u32 = 16;
