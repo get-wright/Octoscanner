@@ -274,7 +274,7 @@ fn same_escape(escape: &str) -> Option<String> {
     if let Some(number) = escape.strip_prefix(r"\x")
         && !number.starts_with('{')
     {
-        // The crate needs two digits. PCRE2 also takes one, and none for zero.
+        // The crate needs two digits. PCRE2 also takes one, and none for the null character.
         return Some(format!(r"\x{{0{number}}}"));
     }
     let is_same = match escape {
