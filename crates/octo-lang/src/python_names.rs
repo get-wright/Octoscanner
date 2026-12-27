@@ -1191,6 +1191,9 @@ impl<'a> Resolver<'a> {
 
     /// Called before the module no longer has what these names are now.
     fn keep_older(&mut self, names: Range<usize>) {
+        if self.scopes.len() > 1 {
+            return;
+        }
         for at in names {
             self.keep(at, self.scopes[0].now.get(at));
         }
