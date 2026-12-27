@@ -113,7 +113,10 @@ def pack(target: Path, folder: str, members: list[tuple[str, bytes, int]], mtime
 def build(target_dir: Path) -> tuple[Path, list[str]]:
     """Builds the binary. Returns it, and the folders of this machine that it must not name."""
     cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
-    renamed = [(cargo_home / "registry" / "src", "/cargo"), (ROOT, "/octoscanner"), (target_dir, "/target")]
+    # Where one folder lies in another, the compilers take the last that fits: the inner one.
+    renamed = [(ROOT, "/octoscanner"), (target_dir, "/target"), (cargo_home / "registry" / "src", "/cargo")]
+    if spaced := [str(old) for old, _ in renamed if re.search(r"\s", str(old))]:
+        fail(f"the C compiler cannot rename a folder with a space in its path: {', '.join(spaced)}")
     environment = dict(os.environ)
     environment.pop("RUSTFLAGS", None)
     environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f"--remap-path-prefix={old}={new}" for old, new in renamed)
@@ -121,7 +124,7 @@ def build(target_dir: Path) -> tuple[Path, list[str]]:
     environment["CFLAGS"] = " ".join(f"-ffile-prefix-map={old}={new}" for old, new in renamed)
     subprocess.run(["cargo", "build", "--release", "--locked", "--target", PLATFORM, "-p", "octo-cli"],
                    check=True, cwd=ROOT, env=environment)
-    local = [str(Path.home()), str(ROOT), str(cargo_home), str(target_dir)]
+    local = [str(Path.home()), *(str(old) for old, _ in renamed)]
     return target_dir / PLATFORM / "release" / "octoscanner", local
 
 
