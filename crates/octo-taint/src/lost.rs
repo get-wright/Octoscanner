@@ -13,7 +13,7 @@ use crate::env::{Change, Env, Value};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
-use crate::solver::{FunctionLimits, Stop, TaintLimits};
+use crate::solver::{Stop, TaintLimits};
 use octo_core::{
     ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
@@ -349,9 +349,17 @@ impl<'a> LostTaintPass<'a> {
                         effects: Effects::default(),
                         facts: Facts::default(),
                     };
-                    if function.run().is_break() {
-                        self.stopped = Some(fid);
-                        return;
+                    match function.run() {
+                        ControlFlow::Continue(()) => {}
+                        ControlFlow::Break(Stop::Scan) => {
+                            self.stopped = Some(fid);
+                            return;
+                        }
+                        ControlFlow::Break(Stop::Memory) => {
+                            let code = IncompleteCode::FunctionMemoryBudgetExceeded;
+                            let place = (cfg.origin.file, cfg.origin.range, code);
+                            function.facts.gaps.insert(place, SOURCE);
+                        }
                     }
                     let Function {
                         effects: found,
@@ -580,10 +588,9 @@ struct Function<'a> {
 }
 
 impl Function<'_> {
-    /// Breaks when the scan has to stop.
-    fn run(&mut self) -> ControlFlow<()> {
+    /// Breaks when the solve of the function has to end.
+    fn run(&mut self) -> ControlFlow<Stop> {
         let cfg = self.cfg;
-        let limits = FunctionLimits::new(self.limits);
         let mut entry = OriginEnv::default();
         for (param, symbol) in cfg.all_params() {
             if cfg.written_deeper.contains(&symbol) {
@@ -622,20 +629,12 @@ impl Function<'_> {
             };
             let block = &cfg.blocks[block_idx];
             for instr in &block.instrs {
-                match runs.step(instr, &mut env, &limits, |instr, env| {
-                    self.instr(instr, env)
-                }) {
-                    Step::Settled => {}
-                    Step::GaveUp => {
-                        self.unsupported(instr.origin.file, instr.origin.range, SOURCE);
-                    }
-                    Step::Stopped(Stop::Scan) => return ControlFlow::Break(()),
-                    Step::Stopped(Stop::Memory) => {
-                        let code = IncompleteCode::LocalFixpointBudgetExceeded;
-                        let place = (cfg.origin.file, cfg.origin.range, code);
-                        self.facts.gaps.insert(place, SOURCE);
-                        return ControlFlow::Continue(());
-                    }
+                let step = runs.step(instr, &mut env, self.limits, |instr, env| {
+                    self.instr(instr, env);
+                    ControlFlow::Continue(())
+                })?;
+                if step == Step::GaveUp {
+                    self.unsupported(instr.origin.file, instr.origin.range, SOURCE);
                 }
             }
             match &block.terminator {

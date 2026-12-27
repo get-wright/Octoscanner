@@ -46,6 +46,7 @@ pub enum IncompleteCode {
     SyntaxNodeBudgetExceeded,
     MatchStateBudgetExceeded,
     LocalFixpointBudgetExceeded,
+    FunctionMemoryBudgetExceeded,
     SccFixpointBudgetExceeded,
     ShapeDepthBudgetExceeded,
     PolymorphicTargetBudgetExceeded,
@@ -77,6 +78,7 @@ impl IncompleteCode {
             | Self::SyntaxNodeBudgetExceeded
             | Self::MatchStateBudgetExceeded
             | Self::LocalFixpointBudgetExceeded
+            | Self::FunctionMemoryBudgetExceeded
             | Self::SccFixpointBudgetExceeded
             | Self::ShapeDepthBudgetExceeded
             | Self::PolymorphicTargetBudgetExceeded
@@ -108,6 +110,7 @@ impl IncompleteCode {
             Self::SyntaxNodeBudgetExceeded => "SYNTAX_NODE_BUDGET_EXCEEDED",
             Self::MatchStateBudgetExceeded => "MATCH_STATE_BUDGET_EXCEEDED",
             Self::LocalFixpointBudgetExceeded => "LOCAL_FIXPOINT_BUDGET_EXCEEDED",
+            Self::FunctionMemoryBudgetExceeded => "FUNCTION_MEMORY_BUDGET_EXCEEDED",
             Self::SccFixpointBudgetExceeded => "SCC_FIXPOINT_BUDGET_EXCEEDED",
             Self::ShapeDepthBudgetExceeded => "SHAPE_DEPTH_BUDGET_EXCEEDED",
             Self::PolymorphicTargetBudgetExceeded => "POLYMORPHIC_TARGET_BUDGET_EXCEEDED",
@@ -138,7 +141,10 @@ impl IncompleteCode {
             Self::SyntaxNodeBudgetExceeded => "syntax node budget exceeded",
             Self::MatchStateBudgetExceeded => "matcher state budget exceeded",
             Self::LocalFixpointBudgetExceeded => {
-                "taint analysis of a function ended early: iteration or memory budget exceeded"
+                "intraprocedural taint CFG iteration budget exceeded"
+            }
+            Self::FunctionMemoryBudgetExceeded => {
+                "taint analysis of a function ended early because it needs too much memory; findings in it and its callers may be missing; split the function or exclude the file"
             }
             Self::SccFixpointBudgetExceeded => "interprocedural SCC round budget exceeded",
             Self::ShapeDepthBudgetExceeded => "taint path depth or count limit exceeded (folded)",

@@ -1,7 +1,6 @@
 use clap::{Parser, Subcommand};
 use octo_cli::scan::{OutputFormat, ScanConfig, run_scan};
 use octo_cli::watch::{WatchConfig, read_rule_files, run_watch};
-use octo_core::memory::Counted;
 use octo_core::{fixes_note, limits};
 use octo_lang::LanguageRegistry;
 use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
@@ -10,11 +9,7 @@ use std::process::ExitCode;
 
 #[cfg(unix)]
 #[global_allocator]
-static GLOBAL: Counted<tikv_jemallocator::Jemalloc> = Counted(tikv_jemallocator::Jemalloc);
-
-#[cfg(not(unix))]
-#[global_allocator]
-static GLOBAL: Counted<std::alloc::System> = Counted(std::alloc::System);
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// The settings that the allocator reads at the start. By default it has four areas per core, and
 /// each keeps free memory for ten seconds, or until a thread uses it again. Watch then holds twice
@@ -269,20 +264,5 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(code) => code,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use octo_core::memory;
-
-    /// Without this, no function would ever reach its limit.
-    #[test]
-    fn the_program_counts_its_memory() {
-        let before = memory::in_use();
-        let bytes = Vec::<u8>::with_capacity(1000);
-        assert_eq!(memory::in_use() - before, 1000);
-        drop(bytes);
-        assert_eq!(memory::in_use(), before);
     }
 }

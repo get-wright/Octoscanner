@@ -7,7 +7,6 @@ pub mod completeness;
 pub mod ids;
 pub mod ir;
 pub mod limits;
-pub mod memory;
 pub mod names;
 pub mod pattern;
 pub mod program;

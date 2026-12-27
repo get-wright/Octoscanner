@@ -4,6 +4,7 @@
 //! copies of an [`Env`] share what has not changed since: a long function would need memory for
 //! all its variables in all its blocks otherwise. Shared by the solver and the lost-taint pass.
 
+use crate::held::{Held, VALUE};
 use archery::RcK;
 use octo_core::VarBase;
 use rpds::HashTrieMap;
@@ -44,11 +45,17 @@ pub(crate) trait Value: Clone + Default + Eq {
 /// and an entry never holds the default. A variable can be clean and still have an entry. After
 /// `x.f = "k"` it tells that `x.f` is clean, whatever is stored in `x` later.
 #[derive(Clone, Default)]
-pub(crate) struct Env<V>(HashTrieMap<VarBase, Rc<V>, RcK, FxBuildHasher>);
+pub(crate) struct Env<V>(HashTrieMap<VarBase, Rc<Entry<V>>, RcK, FxBuildHasher>);
+
+type Entry<V> = (V, Held);
+
+fn entry<V>(value: V) -> Rc<Entry<V>> {
+    Rc::new((value, Held::new(VALUE)))
+}
 
 impl<V: Value> Env<V> {
     pub(crate) fn get(&self, var: VarBase) -> Option<&V> {
-        self.0.get(&var).map(|value| &**value)
+        self.0.get(&var).map(|entry| &entry.0)
     }
 
     /// What `var` holds, which is the default if it has no entry.
@@ -58,7 +65,7 @@ impl<V: Value> Env<V> {
 
     pub(crate) fn set(&mut self, var: VarBase, value: V) {
         if value != V::default() {
-            self.0.insert_mut(var, Rc::new(value));
+            self.0.insert_mut(var, entry(value));
         } else if self.0.contains_key(&var) {
             self.0.remove_mut(&var);
         }
@@ -71,8 +78,8 @@ impl<V: Value> Env<V> {
             let mut value = V::default();
             change(&mut value);
             self.set(var, value);
-        } else if let Some(value) = self.0.get_mut(&var) {
-            let value = Rc::make_mut(value);
+        } else if let Some(entry) = self.0.get_mut(&var) {
+            let value = &mut Rc::make_mut(entry).0;
             change(value);
             if *value == V::default() {
                 self.0.remove_mut(&var);
@@ -115,16 +122,16 @@ impl<V: Value> Env<V> {
             in_both += usize::from(known.is_some());
             let both = match known {
                 // Quick for a value that both states share.
-                Some(known) if known == added && fits(added) => continue,
-                known if added.is_clean() => known.cloned(),
-                None if fits(added) => {
+                Some(known) if known == added && fits(&added.0) => continue,
+                known if added.0.is_clean() => known.cloned(),
+                None if fits(&added.0) => {
                     changed = Change::Taint;
                     Some(Rc::clone(added))
                 }
                 known => {
-                    let (both, change) = join(known.map_or(&nothing, |known| &**known), added);
+                    let (both, change) = join(known.map_or(&nothing, |known| &known.0), &added.0);
                     changed |= change;
-                    Some(Rc::new(both))
+                    Some(entry(both))
                 }
             };
             let in_joined = if is_incoming_larger {
@@ -183,7 +190,7 @@ mod tests {
     }
 
     fn values(env: &Env<u8>) -> Vec<(VarBase, u8)> {
-        let mut values: Vec<_> = env.0.iter().map(|(&var, value)| (var, **value)).collect();
+        let mut values: Vec<_> = env.0.iter().map(|(&var, entry)| (var, entry.0)).collect();
         values.sort_unstable();
         values
     }

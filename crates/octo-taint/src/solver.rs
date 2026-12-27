@@ -1,6 +1,7 @@
 //! Limits and trace steps shared by the taint solver and its callers.
 
-use octo_core::{ByteSpan, FileId, TraceStepKind, limits, memory};
+use crate::held;
+use octo_core::{ByteSpan, FileId, TraceStepKind, limits};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -12,8 +13,7 @@ pub struct TaintLimits<'a> {
     /// fixpoint has this many for each of the two orders it may try, and as many again for better
     /// traces of the taint it has found.
     pub max_cfg_iters: u32,
-    /// Maximum bytes that the solve of one function may use. Needs the allocator
-    /// [`Counted`](octo_core::memory::Counted).
+    /// Maximum bytes that the solve of one function may hold, as [`held`] estimates them.
     pub max_function_memory: usize,
     /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs.
     pub max_scc_rounds: u32,
@@ -38,6 +38,23 @@ impl TaintLimits<'_> {
         self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
             || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
+
+    /// Whether the solve of a function has to end here. Asked before every instruction, because a
+    /// block of a generated function can be very long.
+    pub(crate) fn check(&self) -> ControlFlow<Stop> {
+        self.check_with(0)
+    }
+
+    /// The same before a step after which the function may hold this much `more`.
+    pub(crate) fn check_with(&self, more: usize) -> ControlFlow<Stop> {
+        if self.should_stop() {
+            return ControlFlow::Break(Stop::Scan);
+        }
+        if held::total().saturating_add(more) > self.max_function_memory {
+            return ControlFlow::Break(Stop::Memory);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 impl Default for TaintLimits<'_> {
@@ -61,36 +78,8 @@ impl Default for TaintLimits<'_> {
 pub(crate) enum Stop {
     /// The whole scan has to stop.
     Scan,
-    /// The function has used all the memory it may use. The scan goes on without the rest of it.
+    /// The function holds as much as it may. The scan goes on without the rest of it.
     Memory,
-}
-
-/// Says when the solve of one function has to end. Made when it begins.
-pub(crate) struct FunctionLimits<'a> {
-    limits: TaintLimits<'a>,
-    memory_before: isize,
-}
-
-impl<'a> FunctionLimits<'a> {
-    pub(crate) fn new(limits: &TaintLimits<'a>) -> Self {
-        Self {
-            limits: *limits,
-            memory_before: memory::in_use(),
-        }
-    }
-
-    /// Asked before every instruction, because a block of a generated function can be very long.
-    pub(crate) fn check(&self) -> ControlFlow<Stop> {
-        if self.limits.should_stop() {
-            return ControlFlow::Break(Stop::Scan);
-        }
-        // One thread solves the function from start to end, so what others do does not count.
-        let used = memory::in_use().wrapping_sub(self.memory_before);
-        if used > self.limits.max_function_memory as isize {
-            return ControlFlow::Break(Stop::Memory);
-        }
-        ControlFlow::Continue(())
-    }
 }
 
 /// Unformatted trace step emitted by `octo-taint`.

@@ -4,7 +4,7 @@
 //! they are then. Until the function around it ends it may run again, after any instruction that
 //! changes one of them. Shared by the solver and the lost-taint pass.
 
-use crate::solver::{FunctionLimits, Stop};
+use crate::solver::{Stop, TaintLimits};
 use octo_core::{
     CallSiteKey, CallTarget, CapturedVar, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
     ParamRef, ProgramModel, RvalKind, VarBase,
@@ -39,8 +39,6 @@ pub(crate) enum Step {
     Settled,
     /// An inner function was applied [`MAX_RUNS`] times, and may still add taint.
     GaveUp,
-    /// The solve of the function has to end here.
-    Stopped(Stop),
 }
 
 struct Creation<'a> {
@@ -177,22 +175,20 @@ impl<'a> InnerRuns<'a> {
         &self,
         instr: &'a IlInstr,
         state: &mut S,
-        limits: &FunctionLimits<'_>,
-        mut transfer: impl FnMut(&'a IlInstr, &mut S),
-    ) -> Step {
-        if let ControlFlow::Break(stop) = limits.check() {
-            return Step::Stopped(stop);
-        }
+        limits: &TaintLimits<'_>,
+        mut transfer: impl FnMut(&'a IlInstr, &mut S) -> ControlFlow<Stop>,
+    ) -> ControlFlow<Stop, Step> {
+        limits.check()?;
         if let IlInstrKind::Call(call) = &instr.kind
             && matches!(call.callee, CallTarget::Inner { .. })
             && call.dst.is_none()
         {
             // The call before it has already run this function with the values at the time.
-            return Step::Settled;
+            return ControlFlow::Continue(Step::Settled);
         }
         let Some(live) = self.after.get(&instr.id) else {
-            transfer(instr, state);
-            return Step::Settled;
+            transfer(instr, state)?;
+            return ControlFlow::Continue(Step::Settled);
         };
         let watched: BTreeSet<VarBase> = live
             .iter()
@@ -205,7 +201,7 @@ impl<'a> InnerRuns<'a> {
         let overwritten = instr.dst().map(|dst| dst.base);
 
         let before = values(state);
-        transfer(instr, state);
+        transfer(instr, state)?;
         let mut changed: Vec<VarBase> = before
             .iter()
             .filter(|(var, before)| {
@@ -227,11 +223,9 @@ impl<'a> InnerRuns<'a> {
                 }
             }
             let Some(next) = pending.pop_front() else {
-                return result;
+                return ControlFlow::Continue(result);
             };
-            if let ControlFlow::Break(stop) = limits.check() {
-                return Step::Stopped(stop);
-            }
+            limits.check()?;
             changed.clear();
             let count = runs.entry(next).or_default();
             *count += 1;
@@ -241,7 +235,7 @@ impl<'a> InnerRuns<'a> {
             }
             let creation = &self.creations[next];
             let before = values(state);
-            transfer(creation.instr, state);
+            transfer(creation.instr, state)?;
             if let IlInstrKind::Call(call) = &creation.instr.kind
                 && let Some(dst) = &call.dst
             {

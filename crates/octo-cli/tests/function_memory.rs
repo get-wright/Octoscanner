@@ -5,13 +5,8 @@ mod memory_workspace;
 
 use memory_workspace::{InMemoryWatchAdapter, PollAndApply};
 use octo_cli::engine::{EngineConfig, WorkspaceEngine};
-use octo_core::memory::Counted;
 use octo_core::{IncompleteCode, IncompleteDiagnostic, ScanReport};
 use octo_match::RuleSource;
-use std::alloc::System;
-
-#[global_allocator]
-static GLOBAL: Counted<System> = Counted(System);
 
 const RULES: [RuleSource<'_>; 1] = [RuleSource {
     file: "rules.yaml",
@@ -43,7 +38,7 @@ fn places(report: &ScanReport) -> Vec<(&str, u32)> {
 fn ended_early(report: &ScanReport) -> Vec<&str> {
     let notes = report.completeness.diagnostics.iter();
     notes
-        .filter(|note| note.code == IncompleteCode::LocalFixpointBudgetExceeded)
+        .filter(|note| note.code == IncompleteCode::FunctionMemoryBudgetExceeded)
         .map(|note| &*note.file)
         .collect()
 }
@@ -101,7 +96,185 @@ fn the_search_for_lost_taint_has_the_same_limit() {
     let notes = &engine.last_result().report.completeness.diagnostics;
     // The notes of the search have no rule.
     let is_from_search = |note: &IncompleteDiagnostic| {
-        note.code == IncompleteCode::LocalFixpointBudgetExceeded && note.rule.is_none()
+        note.code == IncompleteCode::FunctionMemoryBudgetExceeded && note.rule.is_none()
     };
     assert!(notes.iter().any(is_from_search), "{notes:?}");
+}
+
+/// How the same steps look in one language. `V` and `W` stand for variables and `N` for a number
+/// that no other step has, `MANY` for many sources.
+struct Language {
+    name: &'static str,
+    extension: &'static str,
+    /// An unrelated file.
+    other: &'static str,
+    /// The functions in the first file, which the function in the second one calls.
+    called: &'static str,
+    start: &'static str,
+    steps: &'static [&'static str],
+    end: &'static str,
+}
+
+const LANGUAGES: [Language; 4] = [
+    Language {
+        name: "python",
+        extension: "py",
+        other: "x = 1\n",
+        called: "def add(p):\n    q = p + src()\n    sink(p)\n    return q\n\
+                 def keep(p, q):\n    sink(q)\n    sink(p)\n    sink(p + q)\n    return p\n",
+        start: "from called import add, keep\ndef f(a, b, c, x):\n",
+        steps: &[
+            "    V = src()\n",
+            "    V = [MANY, W]\n",
+            "    if x:\n        V = V + W\n",
+            "    if x:\n        V = V + src()\n",
+            "    while x:\n        V = V + W\n        W = W + src()\n",
+            "    sink(V)\n",
+            "    sink(V + W)\n",
+            "    V = add(W)\n",
+            "    V = keep(V, W)\n",
+            "    def hN():\n        sink(V)\n    hN()\n",
+        ],
+        end: "    return a\n",
+    },
+    Language {
+        name: "go",
+        extension: "go",
+        other: "package m\n",
+        called: "package m\nfunc add(p string) string {\n\tq := p + src()\n\tsink(p)\n\treturn q\n}\n\
+                 func keep(p, q string) string {\n\tsink(q)\n\tsink(p)\n\tsink(p + q)\n\treturn p\n}\n",
+        start: "package m\nfunc f(a, b, c string, x bool) string {\n",
+        steps: &[
+            "\tV = src()\n",
+            "\tV = MANY + W\n",
+            "\tif x {\n\t\tV = V + W\n\t}\n",
+            "\tif x {\n\t\tV = V + src()\n\t}\n",
+            "\tfor x {\n\t\tV = V + W\n\t\tW = W + src()\n\t}\n",
+            "\tsink(V)\n",
+            "\tsink(V + W)\n",
+            "\tV = add(W)\n",
+            "\tV = keep(V, W)\n",
+            "\thN := func() { sink(V) }\n\thN()\n",
+        ],
+        end: "\treturn a\n}\n",
+    },
+    Language {
+        name: "c",
+        extension: "c",
+        other: "int x;\n",
+        called: "long add(long p) { long q = p + src(); sink(p); return q; }\n\
+                 long keep(long p, long q) { sink(q); sink(p); sink(p + q); return p; }\n",
+        start: "long add(long p);\nlong keep(long p, long q);\nlong f(long a, long b, long c, int x) {\n",
+        steps: C_STEPS,
+        end: "  return a;\n}\n",
+    },
+    Language {
+        name: "cpp",
+        extension: "cpp",
+        other: "int x;\n",
+        called: "long add(long p) { long q = p + src(); sink(p); return q; }\n\
+                 long keep(long p, long q) { sink(q); sink(p); sink(p + q); return p; }\n",
+        start: "long add(long p);\nlong keep(long p, long q);\nlong f(long a, long b, long c, int x) {\n  \
+                auto h = [&]() { sink(a); a = a + b; };\n",
+        steps: C_STEPS,
+        end: "  h();\n  return a;\n}\n",
+    },
+];
+
+const C_STEPS: &[&str] = &[
+    "  V = src();\n",
+    "  V = MANY + W;\n",
+    "  if (x) V = V + W;\n",
+    "  if (x) V = V + src();\n",
+    "  while (x) { V = V + W; W = W + src(); }\n",
+    "  sink(V);\n",
+    "  sink(V + W);\n",
+    "  V = add(W);\n",
+    "  V = keep(V, W);\n",
+];
+
+const PROGRAMS: usize = 12;
+const OTHERS: [usize; 3] = [1, 2, 5];
+
+/// Where a function ends must not depend on the number that its file has: an unrelated file would
+/// change the findings, and watch, which gives a new file the next number, would differ from a
+/// cold scan.
+#[test]
+fn a_function_ends_at_the_same_place_with_other_files() {
+    let mut random = 1_u32;
+    let mut below = |limit: usize| {
+        random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (random >> 16) as usize % limit
+    };
+    let mut early = 0;
+    for number in 0..PROGRAMS {
+        let language = &LANGUAGES[number % LANGUAGES.len()];
+        let file = |name: &str| format!("{name}.{}", language.extension);
+        let many = ["src()"; 30].join(if language.name == "python" {
+            ", "
+        } else {
+            " + "
+        });
+        let mut code = language.start.to_string();
+        for step in 0..20 {
+            let (first, second) = (below(3), below(3));
+            let text = language.steps[below(language.steps.len())];
+            let text = text.replace("MANY", &many);
+            let text = text.replace('V', ["a", "b", "c"][first]);
+            let text = text.replace('W', ["a", "b", "c"][second]);
+            code += &text.replace('N', &step.to_string());
+        }
+        // Then in small steps, so that a small difference in what the function holds moves its end.
+        code += &[language.steps[0], language.steps[5]]
+            .concat()
+            .replace('V', "c")
+            .repeat(300);
+        code += language.end;
+        let rules = RULES[0].content.replace("python", language.name);
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: &rules,
+        }];
+        let config = EngineConfig {
+            max_function_memory: 1024 * (50 + below(400)),
+            jobs: 1,
+            ..EngineConfig::default()
+        };
+        let engine = |adapter: &InMemoryWatchAdapter| {
+            WorkspaceEngine::initialize(config.clone(), &rules, adapter).unwrap()
+        };
+        let result = |engine: &WorkspaceEngine| {
+            let report = &engine.last_result().report;
+            let findings = report.findings.iter().map(|finding| format!("{finding:?}"));
+            let notes = &report.completeness.summary.degradation;
+            findings.chain([format!("{notes:?}")]).collect::<Vec<_>>()
+        };
+        let program = [
+            (file("called"), language.called),
+            (file("main"), code.as_str()),
+        ];
+
+        let alone = engine(&InMemoryWatchAdapter::from_files(program.clone()));
+        early += usize::from(!ended_early(&alone.last_result().report).is_empty());
+        let alone = result(&alone);
+        for others in OTHERS {
+            // They come before the program, so its files get other numbers.
+            let others = (0..others).map(|other| (file(&format!("a{other}")), language.other));
+            let files = InMemoryWatchAdapter::from_files(others.chain(program.clone()));
+            assert!(result(&engine(&files)) == alone, "{code}");
+        }
+        // Watch numbers the files as they come: here the second one before the first.
+        let mut files = InMemoryWatchAdapter::from_files([(file("a"), language.other)]);
+        let mut watched = engine(&files);
+        for (name, content) in program
+            .into_iter()
+            .rev()
+            .chain([(file("b"), language.other)])
+        {
+            files.write(name, content);
+            watched.poll_and_apply(&mut files);
+        }
+        assert!(result(&watched) == alone, "{code}");
+    }
+    assert!(early > PROGRAMS / 4, "only {early} functions ended early");
 }

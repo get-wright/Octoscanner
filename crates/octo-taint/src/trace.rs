@@ -38,7 +38,7 @@ impl Trace {
         })))
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |node| node.len)
     }
 
