@@ -784,3 +784,51 @@ static void f(int c) {
 int main() {
     f(0);
 }
+
+=== writes-to-further-places-beyond-what-a-function-follows
+static void f(int c) {
+    char *a0 = "k", *a1 = "k", *a2 = "k", *a3 = "k", *a4 = "k", *a5 = "k", *a6 = "k", *a7 = "k", *a8 = "k", *a9 = "k", *a10 = "k", *a11 = "k", *a12 = "k", *a13 = "k", *a14 = "k", *a15 = "k";
+    char **p = &a0;
+    if (c == 1) p = &a1;
+    if (c == 2) p = &a2;
+    if (c == 3) p = &a3;
+    if (c == 4) p = &a4;
+    if (c == 5) p = &a5;
+    if (c == 6) p = &a6;
+    if (c == 7) p = &a7;
+    if (c == 8) p = &a8;
+    if (c == 9) p = &a9;
+    if (c == 10) p = &a10;
+    if (c == 11) p = &a11;
+    if (c == 12) p = &a12;
+    if (c == 13) p = &a13;
+    if (c == 14) p = &a14;
+    if (c == 15) p = &a15;
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = "k";
+    *p = src();
+    sink(a0); //~ report, gap no-issue: a function follows writes into at most 256 further places
+    sink(a15); //~ report
+}
+int main() {
+    f(0);
+    f(15);
+}

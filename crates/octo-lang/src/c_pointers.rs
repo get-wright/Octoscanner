@@ -38,6 +38,8 @@ pub(crate) fn keep_if_uncertain(
     // The writes whose value is to be held by a variable of its own, each with the places that are
     // to keep what they held as well.
     let mut kept: FxHashMap<IlNodeId, Vec<Lval>> = FxHashMap::default();
+    // How many places besides their own the writes may still reach.
+    let mut further = MOST_FURTHER;
     let function = Function::new(ast, seen);
     for (block, pointers) in cfg.blocks.iter().zip(function.pointers_at_start(cfg)) {
         let Some(mut pointers) = pointers else {
@@ -52,6 +54,8 @@ pub(crate) fn keep_if_uncertain(
                 && (!is_sure(through, &pointers) || through.iter().any(is_element))
             {
                 let mut places = pointers.other_places(through, dst);
+                places.truncate(further);
+                further -= places.len();
                 places.push(dst.clone());
                 kept.insert(instr.id, places);
             }
@@ -73,15 +77,18 @@ fn keep_old_values(
     next_id: &mut u32,
     new_variable: &mut impl FnMut() -> SymbolId,
 ) {
-    let mut is_read = FxHashSet::default();
-    for instr in &block.instrs {
+    // The instruction that reads each value last.
+    let mut last_read = FxHashMap::default();
+    for (at, instr) in block.instrs.iter().enumerate() {
         instr
             .kind
-            .for_each_read(&mut |value, _| is_read.extend(value.origin_ast));
+            .for_each_read(&mut |value, _| last_read.extend(value.origin_ast.map(|id| (id, at))));
     }
+    // The `new` of each write that nothing reads after an instruction, by that instruction.
+    let mut done: FxHashMap<usize, Vec<Lval>> = FxHashMap::default();
     // The places and the `new` of each write so far, by its assignment.
     let mut written: FxHashMap<AstNodeId, (Vec<Lval>, Lval)> = FxHashMap::default();
-    for mut instr in std::mem::take(&mut block.instrs) {
+    for (at, mut instr) in std::mem::take(&mut block.instrs).into_iter().enumerate() {
         let origin = instr.origin;
         let read = |place: &Lval| Rval::new(None, origin, RvalKind::Var(place.clone()));
         let join = |place: &Lval, new: &Lval| {
@@ -107,7 +114,7 @@ fn keep_old_values(
         for value in values {
             for_each_variable(value, &mut read_new);
         }
-        let is_sure_and_read = |id| writes.contains_key(&instr.id) && is_read.contains(&id);
+        let is_sure_and_read = |id| writes.contains_key(&instr.id) && last_read.contains_key(&id);
         if let (IlInstrKind::Assign { dst, .. }, Some(id)) = (&mut instr.kind, instr.origin_ast)
             && (kept.contains_key(&instr.id) || is_sure_and_read(id))
         {
@@ -120,9 +127,14 @@ fn keep_old_values(
                 after.push((new.clone(), read(dst).kind));
                 vec![dst.clone()]
             };
+            let end = last_read.get(&id).map_or(at, |&last| last.max(at));
+            done.entry(end).or_default().push(new.clone());
             written.insert(id, (places, new));
         }
         block.instrs.push(instr);
+        // A `new` that stayed would be held up to the end of the function.
+        let nothing = done.remove(&at).into_iter().flatten();
+        after.extend(nothing.map(|new| (new, RvalKind::Literal)));
         for (dst, value) in after {
             let src = Rval::new(None, origin, value);
             block.instrs.push(IlInstr {
@@ -160,6 +172,10 @@ fn for_each_variable(value: &mut Rval, change: &mut impl FnMut(&mut Rval)) {
 /// the lowering took it to, so that many writes through such a pointer do not take time and memory
 /// that grow with the square.
 const MOST_PLACES: usize = 16;
+
+/// How many further places all the writes of a function reach at most. Each such place collects
+/// what every write gives it, which takes time and memory for each place and write.
+const MOST_FURTHER: usize = 256;
 
 /// Adds `places` to `known`, which grows no further once it holds more than `MOST_PLACES`.
 fn add_places<'a>(known: &mut Vec<Target<'a>>, places: impl IntoIterator<Item = Target<'a>>) {
