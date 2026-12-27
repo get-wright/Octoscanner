@@ -4898,6 +4898,28 @@ rules:
     assert_eq!(unanalyzed(&out, &files), lines("a.py", &[2, 3, 4]));
 }
 
+/// An element that is only read through, as `key[0]` of `key[0].name`, is no value of its own. A
+/// sink that matches it is noted, and the index inside it does not stand for it.
+#[test]
+fn a_sink_on_an_element_that_is_read_through_is_noted() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [python]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - patterns: [{pattern-inside: \"def f($P):\\n  ...\\n\"}, {pattern: $P}]
+    pattern-sinks:
+      - pattern: $T[$I]
+";
+    let files = [("a.py", "def f(key):\n    x = key[0].name\n")];
+    let out = scan(rules, &files, &[]);
+    assert_eq!(out.findings(), lines("a.py", &[]));
+    assert_eq!(unanalyzed(&out, &files), lines("a.py", &[2]));
+}
+
 /// The sink is only what the focus names, not the rest of the function that the match reaches around.
 #[test]
 fn a_focus_in_an_inner_function_does_not_hide_what_is_lost_there() {

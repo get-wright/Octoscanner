@@ -242,8 +242,9 @@ struct RvalSite {
     is_var: bool,
     /// The index that an element is read with.
     is_index: bool,
-    /// That index or a part of it. A match here is noted as not analyzed all the same: the element
-    /// that is read is not tainted by it, and only a sink that is a value sees it.
+    /// That index or a part of it. It stands for a match only where it is the match, and a match
+    /// here is noted as not analyzed all the same: the element that is read is not tainted by it,
+    /// and only a sink that is a value sees it.
     in_index: bool,
     /// The callee of the call that this is the receiver of, or a part of it: `x.run`, in C++ only
     /// `run`.
@@ -845,8 +846,9 @@ fn focused_values<'a>(
     let select = |is_read: &dyn Fn(&RvalSite) -> bool| -> Vec<&'a RvalSite> {
         rval_sites.iter().filter(|value| is_read(value)).collect()
     };
-    let named =
-        select(&|value| value.origin_ast == Some(focus.node) || (!exact && is_inside(value.span)));
+    let named = select(&|value| {
+        value.origin_ast == Some(focus.node) || (!exact && !value.in_index && is_inside(value.span))
+    });
     if !named.is_empty() {
         return named;
     }
@@ -863,7 +865,8 @@ fn focused_values<'a>(
         .map(|instr| instr.id)
         .collect();
     let parts = select(&|value| {
-        is_inside(value.span)
+        !value.in_index
+            && is_inside(value.span)
             && !value.callee.is_some_and(is_inside)
             && !matches!(value.owner, RvalOwner::Instr(id) if inner.contains(&id))
     });
@@ -1161,6 +1164,8 @@ fn select_exact_rval(
     }
     sites
         .iter()
+        // An index inside the match is not the match.
+        .filter(|s| !s.in_index || s.span == target_span)
         .filter(|s| span_contains(target_span, s.span))
         .max_by_key(|s| s.span.len())
 }
