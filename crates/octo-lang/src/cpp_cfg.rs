@@ -53,6 +53,8 @@ pub struct CppProjectTypes {
     not_results: FxHashMap<String, String>,
     /// The classes with an `operator bool`.
     bool_classes: FxHashSet<String>,
+    /// Whether an operator `!` takes the object: it is then a friend or not a member.
+    has_outside_not: bool,
 }
 
 impl CppProjectTypes {
@@ -87,6 +89,7 @@ impl CppProjectTypes {
         self.not_results
             .extend(results.map(|(class, result)| (class.clone(), result.clone())));
         self.bool_classes.extend(other.bool_classes.iter().cloned());
+        self.has_outside_not |= other.has_outside_not;
     }
 
     /// Records what `member` of the class with these names says about `!x` for an `x` of it.
@@ -94,22 +97,19 @@ impl CppProjectTypes {
         // The body of the member may mention either operator.
         let text = ast.node_text(member);
         let head = text.split(['{', ';']).next().unwrap_or(text);
-        let takes_nothing = |after: &str| {
-            let parameters = after.trim_start().strip_prefix('(');
-            parameters.is_some_and(|inside| inside.trim_start().starts_with(')'))
+        let Some((result, operator)) = head.rsplit_once("operator") else {
+            return;
         };
-        if let Some((result, after)) = head.split_once("operator!")
-            && takes_nothing(after)
-        {
+        let takes_nothing =
+            |after| inside_parentheses(after).is_some_and(|inside| inside.starts_with(')'));
+        let operator = operator.trim_start();
+        if operator.strip_prefix('!').is_some_and(takes_nothing) {
             let words = result.split_whitespace().filter(|&word| word != "virtual");
             let result = normalize_cpp_type(&words.collect::<Vec<_>>().join(" "));
             for name in names {
                 self.not_results.insert(name.to_string(), result.clone());
             }
-        } else if head
-            .split_once("operator bool")
-            .is_some_and(|(_, after)| takes_nothing(after))
-        {
+        } else if operator.strip_prefix("bool").is_some_and(takes_nothing) {
             self.bool_classes.extend(names.map(str::to_string));
         }
     }
@@ -134,11 +134,13 @@ impl CppProjectTypes {
             Some(result) => {
                 (is_scalar_type(result) || self.is_known_class(result)).then(|| result.clone())
             }
-            // Without the operator, the object is turned into a `bool` and that is negated.
-            None => lineage
-                .iter()
-                .any(|&class| self.bool_classes.contains(class))
-                .then(|| "bool".to_string()),
+            // Without the operator, the object is turned into a `bool` and that is negated. A
+            // friend or a function that takes the object comes first: which one is not looked up.
+            None => (!self.has_outside_not
+                && lineage
+                    .iter()
+                    .any(|&class| self.bool_classes.contains(class)))
+            .then(|| "bool".to_string()),
         }
     }
 
@@ -274,6 +276,22 @@ impl CppProjectTypes {
     }
 }
 
+/// What follows the `(` of the parameter list that `text` starts with.
+fn inside_parentheses(text: &str) -> Option<&str> {
+    text.trim_start().strip_prefix('(').map(str::trim_start)
+}
+
+/// Whether `text` declares or calls an operator `!` with a parameter.
+fn has_not_with_a_parameter(text: &str) -> bool {
+    let mut operators = text.split("operator").skip(1);
+    operators.any(|operator| {
+        let after = operator.trim_start().strip_prefix('!');
+        after
+            .and_then(inside_parentheses)
+            .is_some_and(|inside| !inside.starts_with(')'))
+    })
+}
+
 /// The entry of `class`, which may be written without its namespace.
 fn entry_of<'a, T>(table: &'a FxHashMap<String, T>, class: &str) -> Option<&'a T> {
     let entry = table.get(class);
@@ -337,6 +355,7 @@ pub fn extract_cpp_known_types(ast: &NormalizedAst) -> CppProjectTypes {
     let ns_stack: Vec<String> = Vec::new();
     let mut cur_ns = ns_stack;
     collect_known_types_walk(ast, ast.root, &mut cur_ns, &mut out);
+    out.has_outside_not = has_not_with_a_parameter(ast.node_text(ast.root));
     out
 }
 
