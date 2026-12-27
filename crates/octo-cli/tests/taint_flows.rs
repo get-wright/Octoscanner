@@ -5231,3 +5231,33 @@ fn a_method_of_an_object_with_many_subclasses_reaches_no_limit() {
         assert!(notes.is_some_and(|notes| !notes.is_empty()), "{call}");
     }
 }
+
+/// `...` after an operator stands for all further operands, so a sink can match a chain at several
+/// links. It is one sink, reported once with the whole chain, and a value in any link is found.
+#[test]
+fn a_sink_that_matches_a_chain_at_several_links_is_reported_once() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [python]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: '\"$S\" + ...'
+";
+    let code = "x = src()\nrun(\"a\" + x + \"b\")\nrun(\"a\" + \"b\" + x)\n";
+    let out = scan(rules, &[("a.py", code)], &[]);
+    let found: Vec<&str> = out.report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let start = f["start_byte"].as_u64().unwrap() as usize;
+            &code[start..f["end_byte"].as_u64().unwrap() as usize]
+        })
+        .collect();
+    assert_eq!(found, ["\"a\" + x + \"b\"", "\"a\" + \"b\" + x"]);
+}

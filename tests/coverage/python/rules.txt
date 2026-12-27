@@ -1389,3 +1389,31 @@ def f(b):
     sink(second(a, b[a]), 1)
 def second(q, r):
     return r
+
+=== rule-chain-behind-an-open-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: '"$S" + ...'
+--- a.py
+def f(a, b):
+    x = src()
+    q("select " + x) #~ report
+    q("select " + x + a) #~ report
+    q("select " + a + x) #~ report
+    q("select " + a + b + x + ";") #~ report
+    q("select " + a + b)
+    q(a + " select " + x)
+
+=== rule-further-operands-between-two
+--- rule
+pattern: a + ... + c
+--- a.py
+def f(a, b, c, d):
+    g(a + b + c) #~ report
+    g(a + d + b + c) #~ report
+    g(a + c)
+    g(a + b)
+    g(b + a + c)

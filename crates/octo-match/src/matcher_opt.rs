@@ -13,8 +13,8 @@ use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
     is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
     is_template_name, keywords_allow, literal_nodes_match, match_span, matched_declarator,
-    metavariable_target, statement_alternatives, string_content_matches, template_base,
-    wildcard_container_matches, written_around_children,
+    metavariable_target, report_chains_once, shorter_chains, statement_alternatives,
+    string_content_matches, template_base, wildcard_container_matches, written_around_children,
 };
 use octo_core::limits::REGEX_BYTES_PER_STATE;
 use octo_core::{
@@ -1099,7 +1099,23 @@ impl<'a> OptRuleMatcher<'a> {
                 }
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
-                self.match_exact_children(pat, pk, sk, 0, cont);
+                let mut matched = false;
+                self.match_exact_children(pat, pk, sk, 0, &mut |this| {
+                    matched = true;
+                    cont(this);
+                });
+                if !matched {
+                    for shorter in shorter_chains(&pat.ast, pat_id, self.ast, src_id) {
+                        let sk = self.ast.child_ids(shorter);
+                        self.match_exact_children(pat, pk, sk, 0, &mut |this| {
+                            matched = true;
+                            cont(this);
+                        });
+                        if matched {
+                            break;
+                        }
+                    }
+                }
             }
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
@@ -1924,6 +1940,7 @@ pub(crate) fn match_file_opt_with_mode(
                 sinks,
                 indirect_hints,
             } => {
+                let from = output.raw_taint_specs.len();
                 for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
                     let surely = clause.kind == TaintClauseKind::Sanitizer;
                     let hits = matcher.eval_formula(&clause.formula, surely);
@@ -1955,6 +1972,7 @@ pub(crate) fn match_file_opt_with_mode(
                         break;
                     }
                 }
+                report_chains_once(ast, &mut output.raw_taint_specs[from..]);
                 if !matcher.timed_out && !matcher.budget_exceeded {
                     for ih in indirect_hints {
                         if ih.language != ast.language {
