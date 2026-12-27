@@ -1357,63 +1357,69 @@ impl<'a> OptRuleMatcher<'a> {
         pk: &[AstNodeId],
         p_pos: usize,
         sk: &[AstNodeId],
-        s_pos: usize,
+        mut s_pos: usize,
         gap: Gap,
         open: bool,
         memo: &mut FxHashSet<ArgMemoKey>,
         cont: &mut dyn FnMut(&mut Self),
     ) {
-        if !self.tick() {
-            return;
-        }
-        if p_pos == pk.len() {
-            if s_pos == sk.len() || open {
-                cont(self);
+        // An element that `...` skips is the next turn of this loop and not a call, since a list
+        // can be as long as its file.
+        loop {
+            if !self.tick() {
+                return;
             }
-            return;
-        }
-
-        // Memoize `(p_pos, s_pos, live_bindings)` to eliminate exponential ellipsis backtracking
-        // while preserving distinct valid binding environments.
-        let key = ArgMemoKey {
-            p_pos: p_pos as u32,
-            s_pos: s_pos as u32,
-            slots: self.scratch.snapshot(),
-        };
-        if !memo.insert(key) {
-            return;
-        }
-
-        let first_p = pk[p_pos];
-        if is_gap(&pat.ast, first_p, gap) {
-            // Match 0 elements.
-            self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, gap, open, memo, cont);
-            // Or consume 1 element and keep ellipsis active.
-            if s_pos < sk.len() && !self.aborted() {
-                self.match_seq_with_ellipsis(pat, pk, p_pos, sk, s_pos + 1, gap, open, memo, cont);
+            if p_pos == pk.len() {
+                if s_pos == sk.len() || open {
+                    cont(self);
+                }
+                return;
             }
-            return;
-        }
 
-        if s_pos == sk.len() {
+            // Memoize `(p_pos, s_pos, live_bindings)` to eliminate exponential ellipsis backtracking
+            // while preserving distinct valid binding environments.
+            let key = ArgMemoKey {
+                p_pos: p_pos as u32,
+                s_pos: s_pos as u32,
+                slots: self.scratch.snapshot(),
+            };
+            if !memo.insert(key) {
+                return;
+            }
+
+            let first_p = pk[p_pos];
+            if is_gap(&pat.ast, first_p, gap) {
+                // Match 0 elements.
+                self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, gap, open, memo, cont);
+                // Or consume 1 element and keep ellipsis active.
+                if s_pos == sk.len() || self.aborted() {
+                    return;
+                }
+                s_pos += 1;
+                continue;
+            }
+
+            if s_pos == sk.len() {
+                return;
+            }
+            let first_s = sk[s_pos];
+            self.match_node(pat, first_p, first_s, &mut |this| {
+                if !this.aborted() {
+                    this.match_seq_with_ellipsis(
+                        pat,
+                        pk,
+                        p_pos + 1,
+                        sk,
+                        s_pos + 1,
+                        gap,
+                        open,
+                        memo,
+                        cont,
+                    );
+                }
+            });
             return;
         }
-        let first_s = sk[s_pos];
-        self.match_node(pat, first_p, first_s, &mut |this| {
-            if !this.aborted() {
-                this.match_seq_with_ellipsis(
-                    pat,
-                    pk,
-                    p_pos + 1,
-                    sk,
-                    s_pos + 1,
-                    gap,
-                    open,
-                    memo,
-                    cont,
-                );
-            }
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1424,117 +1430,134 @@ impl<'a> OptRuleMatcher<'a> {
         p_pos: usize,
         block_id: AstNodeId,
         src_stmts: &[AstNodeId],
-        s_pos: usize,
-        last_end: Option<u32>,
+        mut s_pos: usize,
+        mut last_end: Option<u32>,
         require_exact_end: bool,
         memo: &mut FxHashSet<StmtMemoKey>,
         cont: &mut dyn FnMut(&mut Self, u32),
     ) {
-        if !self.tick() {
-            return;
-        }
-
-        if p_pos == pat_stmts.len() {
-            if require_exact_end && s_pos < src_stmts.len() {
+        // A statement that `...` skips is the next turn of this loop and not a call, since a
+        // function can be as long as its file.
+        loop {
+            if !self.tick() {
                 return;
             }
-            let end = last_end.unwrap_or(0);
-            cont(self, end);
-            return;
-        }
 
-        // Normalize `last_end` to `None` when a non-ellipsis statement follows (since `last_end`
-        // will be overwritten before any result is emitted).
-        let keep_last_end = pat_stmts[p_pos..].iter().all(|&id| {
-            matches!(
-                pat.ast.node(id).kind,
-                AstNodeKind::Hole {
-                    kind: HoleKind::StatementEllipsis,
-                    ..
+            if p_pos == pat_stmts.len() {
+                if require_exact_end && s_pos < src_stmts.len() {
+                    return;
                 }
-            )
-        });
-        let memo_key = StmtMemoKey {
-            block_id: block_id.0,
-            p_pos: p_pos as u32,
-            s_pos: s_pos as u32,
-            last_end: if keep_last_end { last_end } else { None },
-            require_exact_end,
-            slots: self.scratch.snapshot(),
-        };
-        if !memo.insert(memo_key) {
-            return;
-        }
-
-        let first_p = pat_stmts[p_pos];
-        let is_ellipsis = matches!(
-            pat.ast.node(first_p).kind,
-            AstNodeKind::Hole {
-                kind: HoleKind::StatementEllipsis,
-                ..
-            }
-        );
-
-        if is_ellipsis {
-            // Trailing ellipsis matches remaining statements in this block.
-            if p_pos + 1 == pat_stmts.len() {
-                let end = src_stmts[s_pos..]
-                    .last()
-                    .map(|&id| self.ast.node(id).span.end)
-                    .or(last_end)
-                    .unwrap_or(0);
+                let end = last_end.unwrap_or(0);
                 cont(self, end);
                 return;
             }
 
-            // Option 1: match 0 statements here.
-            self.match_stmt_sequence(
-                pat,
-                pat_stmts,
-                p_pos + 1,
-                block_id,
-                src_stmts,
-                s_pos,
-                last_end,
+            // Normalize `last_end` to `None` when a non-ellipsis statement follows (since `last_end`
+            // will be overwritten before any result is emitted).
+            let keep_last_end = pat_stmts[p_pos..].iter().all(|&id| {
+                matches!(
+                    pat.ast.node(id).kind,
+                    AstNodeKind::Hole {
+                        kind: HoleKind::StatementEllipsis,
+                        ..
+                    }
+                )
+            });
+            let memo_key = StmtMemoKey {
+                block_id: block_id.0,
+                p_pos: p_pos as u32,
+                s_pos: s_pos as u32,
+                last_end: if keep_last_end { last_end } else { None },
                 require_exact_end,
-                memo,
-                cont,
+                slots: self.scratch.snapshot(),
+            };
+            if !memo.insert(memo_key) {
+                return;
+            }
+
+            let first_p = pat_stmts[p_pos];
+            let is_ellipsis = matches!(
+                pat.ast.node(first_p).kind,
+                AstNodeKind::Hole {
+                    kind: HoleKind::StatementEllipsis,
+                    ..
+                }
             );
-            if s_pos < src_stmts.len() && !self.aborted() {
-                let stmt_id = src_stmts[s_pos];
-                let stmt_end = self.ast.node(stmt_id).span.end;
-                // Option 2: descend into nested blocks inside `stmt_id` (downward-only!).
-                let mut inner_blocks = Vec::new();
-                self.collect_descendant_blocks(stmt_id, &mut inner_blocks);
-                if self.aborted() {
+
+            if is_ellipsis {
+                // Trailing ellipsis matches remaining statements in this block.
+                if p_pos + 1 == pat_stmts.len() {
+                    let end = src_stmts[s_pos..]
+                        .last()
+                        .map(|&id| self.ast.node(id).span.end)
+                        .or(last_end)
+                        .unwrap_or(0);
+                    cont(self, end);
                     return;
                 }
-                for inner_block in inner_blocks {
+
+                // Option 1: match 0 statements here.
+                self.match_stmt_sequence(
+                    pat,
+                    pat_stmts,
+                    p_pos + 1,
+                    block_id,
+                    src_stmts,
+                    s_pos,
+                    last_end,
+                    require_exact_end,
+                    memo,
+                    cont,
+                );
+                if s_pos < src_stmts.len() && !self.aborted() {
+                    let stmt_id = src_stmts[s_pos];
+                    let stmt_end = self.ast.node(stmt_id).span.end;
+                    // Option 2: descend into nested blocks inside `stmt_id` (downward-only!).
+                    let mut inner_blocks = Vec::new();
+                    self.collect_descendant_blocks(stmt_id, &mut inner_blocks);
                     if self.aborted() {
-                        break;
+                        return;
                     }
-                    let inner_stmts = self.ast.child_ids(inner_block);
-                    if !inner_stmts.is_empty() {
-                        self.match_stmt_sequence(
-                            pat,
-                            pat_stmts,
-                            p_pos,
-                            inner_block,
-                            inner_stmts,
-                            0,
-                            last_end,
-                            require_exact_end,
-                            memo,
-                            cont,
-                        );
+                    for inner_block in inner_blocks {
+                        if self.aborted() {
+                            break;
+                        }
+                        let inner_stmts = self.ast.child_ids(inner_block);
+                        if !inner_stmts.is_empty() {
+                            self.match_stmt_sequence(
+                                pat,
+                                pat_stmts,
+                                p_pos,
+                                inner_block,
+                                inner_stmts,
+                                0,
+                                last_end,
+                                require_exact_end,
+                                memo,
+                                cont,
+                            );
+                        }
+                    }
+                    // Option 3: skip `stmt_id` and stay at this block level.
+                    if !self.aborted() {
+                        (s_pos, last_end) = (s_pos + 1, Some(stmt_end));
+                        continue;
                     }
                 }
-                // Option 3: skip `stmt_id` and stay at this block level.
-                if !self.aborted() {
-                    self.match_stmt_sequence(
+                return;
+            }
+
+            if s_pos >= src_stmts.len() {
+                return;
+            }
+            let stmt_id = src_stmts[s_pos];
+            let stmt_end = self.ast.node(stmt_id).span.end;
+            let mut next = |this: &mut Self| {
+                if !this.aborted() {
+                    this.match_stmt_sequence(
                         pat,
                         pat_stmts,
-                        p_pos,
+                        p_pos + 1,
                         block_id,
                         src_stmts,
                         s_pos + 1,
@@ -1544,34 +1567,12 @@ impl<'a> OptRuleMatcher<'a> {
                         cont,
                     );
                 }
+            };
+            self.match_node(pat, first_p, stmt_id, &mut next);
+            for (p, s) in statement_alternatives(&pat.ast, first_p, self.ast, stmt_id) {
+                self.match_node(pat, p, s, &mut next);
             }
             return;
-        }
-
-        if s_pos >= src_stmts.len() {
-            return;
-        }
-        let stmt_id = src_stmts[s_pos];
-        let stmt_end = self.ast.node(stmt_id).span.end;
-        let mut next = |this: &mut Self| {
-            if !this.aborted() {
-                this.match_stmt_sequence(
-                    pat,
-                    pat_stmts,
-                    p_pos + 1,
-                    block_id,
-                    src_stmts,
-                    s_pos + 1,
-                    Some(stmt_end),
-                    require_exact_end,
-                    memo,
-                    cont,
-                );
-            }
-        };
-        self.match_node(pat, first_p, stmt_id, &mut next);
-        for (p, s) in statement_alternatives(&pat.ast, first_p, self.ast, stmt_id) {
-            self.match_node(pat, p, s, &mut next);
         }
     }
 
