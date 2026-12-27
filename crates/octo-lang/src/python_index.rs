@@ -2190,6 +2190,12 @@ impl Objects<'_> {
         leads
     }
 
+    /// Whether `class` or one of its bases has a `def` of that name.
+    fn has_def(&self, class: ClassId, name: &str) -> bool {
+        let mut classes = self.method_orders[&class].orders.iter().flatten();
+        classes.any(|class| self.classes[class.0].methods.contains_key(name))
+    }
+
     /// Whether what an object of `class` has by that name is a method. A value of which nothing is
     /// known may well be the method of a base class, as in `show = wrap(Base.show)`.
     fn is_method(&self, class: ClassId, name: &str) -> bool {
@@ -2595,14 +2601,14 @@ fn entity_to_call_resolution(
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
-            // What `Name.method = function` assigns elsewhere is not followed. So a lambda and
-            // `classmethod(f)` of a class body may also run something that is not known.
+            // What `Name.method = function` assigns elsewhere is not followed. Where a lambda or
+            // `classmethod(f)` is all that the classes have, the call may run something else.
             let is_value = |&(method, is_class_method): &(FuncId, bool)| {
                 let names = ctx.objects.member_names;
                 let is_decorated = names.class_methods.contains(&method);
                 names.lambdas.contains(&method) || is_class_method && !is_decorated
             };
-            let may_be_other = methods.iter().any(is_value);
+            let may_be_other = methods.iter().any(is_value) && !ctx.objects.has_def(*class, name);
             let with_self_arg = |(method, is_class_method)| match is_class_method {
                 true => (method, SelfArg::Held),
                 false => (method, SelfArg::None),
