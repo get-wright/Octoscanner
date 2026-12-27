@@ -624,10 +624,37 @@ impl Resolver<'_> {
             && f.class_name
                 .as_deref()
                 .is_some_and(|cls| self.classes.may_have_member(cls, short));
-        let found = self.find_targets(site, &candidates, &names, may_be_member, &call.arg_types);
+        let mut found =
+            self.find_targets(site, &candidates, &names, may_be_member, &call.arg_types);
+        if is_known_library_call(call) && self.may_mean_library(site, &found) {
+            found.certainty = Certainty::MayBeOther;
+        }
         found
             .in_reach
             .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certainty))
+    }
+
+    /// Whether a plain call by the name of a library function may mean that one, whatever was
+    /// `found` in the project.
+    fn may_mean_library(&self, site: &Site<'_>, found: &Found) -> bool {
+        // No global function of the file or its headers: what there is may be a stub, or belong
+        // to another program of the scan.
+        let is_elsewhere = |func: &FuncId| {
+            let of = &self.indexed_funcs[func.0 as usize];
+            let is_global = of.f.class_name.is_none() && of.f.namespace.is_empty();
+            is_global && of.file != site.summary.file_id
+        };
+        let all_elsewhere = !found.targets.is_empty() && found.targets.iter().all(is_elsewhere);
+        // A `using` passes a function on under a further name. If one of the names is the
+        // library's, `::f` or `std::f`, what it declares there may be meant instead of a function
+        // of the project that does not fit exactly.
+        let is_library_name = |name: &String| {
+            let path = name.strip_prefix("::");
+            path.is_some_and(|path| !without_std_prefix(path).contains("::"))
+        };
+        let names = &site.call.callee_names;
+        let is_passed_on = names.len() > 1 && names.iter().any(is_library_name);
+        all_elsewhere || is_passed_on && found.fit != Fit::Exact
     }
 
     /// The resolution of `call`, which may mean functions of the project: to `targets`, cut to as

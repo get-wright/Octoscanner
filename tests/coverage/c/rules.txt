@@ -484,6 +484,78 @@ void f(char *line) {
     sink(count); //~ report
 }
 
+=== rule-taint-library-function-with-a-stub-in-another-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+void g(void) {
+    char b[64];
+    char *end = strcat(b, src());
+    sink(end); //~ report
+}
+void h(void) {
+    char b[64];
+    memcpy(b, src(), 64);
+    sink(b); //~ report
+}
+--- tests/stub.c
+char *strcpy(char *to, const char *from) { return to; }
+char *strcat(char *to, const char *from) { return 0; }
+--- other/copy.c
+void *memcpy(void *to, const void *from, unsigned long n) {
+    sink(from); //~ report
+    return to;
+}
+
+=== rule-taint-library-function-that-a-declaration-and-another-file-give
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+#include "copy.h"
+void f(void) {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+--- copy.h
+char *strcpy(char *to, const char *from);
+--- copy.c
+#include "copy.h"
+char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-function-that-the-file-or-its-header-defines
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+#include "copy.h"
+char *strcat(char *to, const char *from) { return to; }
+void f(void) {
+    char b[64];
+    b[0] = 0;
+    strcpy(b, src());
+    strcat(b, src());
+    sink(b);
+}
+--- copy.h
+char *strcpy(char *to, const char *from) { return to; }
+
 === rule-taint-source-without-side-effect-is-clean-after
 --- rule
 mode: taint

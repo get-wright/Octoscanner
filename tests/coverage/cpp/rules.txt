@@ -344,7 +344,7 @@ void plain(int n) {
     char *p = src();
     strlen(p);
     sprintf(p, "x");
-    sink(p - 3); //~ report, gap #147
+    sink(p - 3); //~ report
     char *q = src();
     strcpy(q, n);
     sink(q - n); //~ report
@@ -353,7 +353,7 @@ void global(int n) {
     char *p = src();
     ::strlen(p);
     sprintf(p, "x");
-    sink(p - 3); //~ report, gap #147
+    sink(p - 3); //~ report
     char *q = src();
     ::strcpy(q, n);
     sink(q - n); //~ report
@@ -362,14 +362,91 @@ void parameter(void (*printf)(char *&)) {
     char *p = src();
     printf(p);
     std::sprintf(p, "x");
-    sink(p - 3); //~ report, gap #147
+    sink(p - 3); //~ report
 }
 void variable() {
     void (*printf)(char *&) = advance;
     char *p = src();
     printf(p);
     sprintf(p, "x");
-    sink(p - 3); //~ report, gap #147
+    sink(p - 3); //~ report
+}
+
+=== rule-taint-library-function-with-a-stub-in-another-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+void f() {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+void g() {
+    char b[64];
+    ::strcpy(b, src());
+    sink(b); //~ report
+}
+void h() {
+    char b[64];
+    std::strcpy(b, src());
+    sink(b); //~ report
+}
+--- tests/stub.cc
+extern "C" char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-function-that-the-file-or-its-header-defines
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include "copy.h"
+char *strcat(char *to, const char *from) { return to; }
+void f() {
+    char b[64] = "";
+    strcpy(b, src());
+    ::strcpy(b, src());
+    strcat(b, src());
+    ::strcat(b, src());
+    sink(b);
+}
+--- copy.h
+inline char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-variable-with-the-name-of-a-library-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void advance(char *&p) { p += 3; }
+void (*puts)(char *&) = advance;
+void global() {
+    char *p = src();
+    puts(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report
+}
+void by_value(void (*printf)(char *)) {
+    char *p = src();
+    printf(p);
+    std::sprintf(p, "x");
+    sink(p);
+}
+void spelled() {
+    char b[64];
+    ::sprintf(b, "%s", src());
+    ::sprintf(b, "x");
+    sink(b);
 }
 
 === rule-taint-source-fills-its-argument

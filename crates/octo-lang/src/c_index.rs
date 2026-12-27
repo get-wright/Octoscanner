@@ -1295,19 +1295,27 @@ pub fn build_c_program_model_from_summaries(
             targets.sort_unstable();
             targets.dedup();
 
-            if ambiguous_external_names.contains(name) {
+            let is_ambiguous = ambiguous_external_names.contains(name);
+            if is_ambiguous {
                 incomplete.insert(IncompleteSiteKey::new(
                     call_origin.file,
                     call_origin.range,
                     IncompleteCode::AmbiguousExternalDefinition,
                     None,
                 ));
-                return Some(CallResolution::PolymorphicMayTaint(targets));
             }
-            return Some(if targets.len() == 1 {
-                CallResolution::Resolved(targets)
-            } else {
+            // Neither the file nor a header of it defines this library function. The definition
+            // may be a stub, or belong to another program of the scan.
+            let is_of_unit = ext_defs.iter().any(|&(unit, ..)| unit == tu_file);
+            return Some(if !is_of_unit && is_known_c_stdlib_fn(name) {
+                CallResolution::Guessed {
+                    targets,
+                    certain: false,
+                }
+            } else if is_ambiguous || targets.len() > 1 {
                 CallResolution::PolymorphicMayTaint(targets)
+            } else {
+                CallResolution::Resolved(targets)
             });
         }
 
@@ -1465,7 +1473,11 @@ pub fn build_c_program_model_from_summaries(
                         &mut incomplete_set,
                     )
                 {
-                    if let CallResolution::PolymorphicMayTaint(ref mut ts) = resolution
+                    if let CallResolution::PolymorphicMayTaint(ref mut ts)
+                    | CallResolution::Guessed {
+                        targets: ref mut ts,
+                        ..
+                    } = resolution
                         && ts.len() > max_poly
                     {
                         ts.truncate(max_poly);

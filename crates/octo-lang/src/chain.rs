@@ -43,13 +43,14 @@ pub(crate) fn record_cfg_facts(
     let left_behind = link_inner_functions(cfgs, ast, symbols);
     add_left_behind(cfgs, &left_behind);
     record_unfollowed(cfgs);
+    let by_reference = takes_pointer_by_reference(ast);
     for cfg in cfgs {
         cfg.param_spans = cfg
             .params
             .iter()
             .map(|&param| symbols.symbol(param).def_span)
             .collect();
-        cfg.whole_args = whole_args(cfg, ast, symbols);
+        cfg.whole_args = whole_args(cfg, ast, symbols, &by_reference);
         let mut reads: Vec<AstNodeId> = Vec::new();
         cfg.for_each_read(|rv, _| reads.extend(rv.origin_ast));
         for mut node in reads {
@@ -63,6 +64,35 @@ pub(crate) fn record_cfg_facts(
             }
         }
     }
+}
+
+/// The names that some declaration in the file gives a parameter like `char *&`: a function, or a
+/// pointer to one, that can move a pointer it gets.
+fn takes_pointer_by_reference(ast: &NormalizedAst) -> FxHashSet<&str> {
+    let mut names = FxHashSet::default();
+    if ast.language != LanguageId::Cpp {
+        return names;
+    }
+    let is_reference = |param: &AstNodeId| {
+        let words: String = ast.node_text(*param).split_whitespace().collect();
+        words.contains("*&")
+    };
+    for id in subtree(ast, ast.root) {
+        if ast.node(id).detail != AstNodeDetail::Container(ContainerKind::DeclFn) {
+            continue;
+        }
+        let kids = ast.child_ids(id);
+        let params = kids
+            .iter()
+            .find(|&&kid| ast.node(kid).kind == AstNodeKind::Parameters);
+        if let Some(&params) = params
+            && ast.child_ids(params).iter().any(is_reference)
+            && let Some(name) = kids.first().and_then(|&name| declared_name(ast, name))
+        {
+            names.insert(name);
+        }
+    }
+    names
 }
 
 /// What [`FunctionCfg::whole_args`] holds.
@@ -81,6 +111,7 @@ fn whole_args(
     cfg: &FunctionCfg,
     ast: &NormalizedAst,
     symbols: &FileSymbols,
+    by_reference: &FxHashSet<&str>,
 ) -> FxHashSet<AstNodeId> {
     let mut whole = FxHashSet::default();
     let Some(root) = cfg.origin_ast else {
@@ -137,7 +168,11 @@ fn whole_args(
             }
             (AstNodeKind::Call, &[callee, ref args @ ..]) => {
                 let callee = ast.node_text(callee);
-                if !is_known_c_stdlib_fn(callee) {
+                // A library function takes its pointers by value. Another function of its name,
+                // or a variable, may not; `std::` never names one of those.
+                let is_other = !callee.trim_start_matches("::").starts_with("std::")
+                    && by_reference.contains(callee.trim_start_matches("::"));
+                if is_other || !is_known_c_stdlib_fn(callee) {
                     args.iter().copied().for_each(moves);
                 }
             }

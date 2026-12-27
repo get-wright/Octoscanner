@@ -2975,13 +2975,14 @@ fn an_edited_pointer_matches_cold_scan() {
 #[test]
 fn an_edited_function_with_a_library_name_matches_cold_scan() {
     let main = "void f() {\n    char b[9];\n    strcpy(b, src());\n    sink(b);\n}\n";
-    let own = "char *strcpy(char *a, char *b) { return a; }";
+    let own = "char *strcpy(char *a, char *b) { sink(b); return a; }";
     let hidden = "static char *strcpy(char *a, char *b) { return a; }";
     let unfit = "void strcpy(int a, int b) {}";
     // Either function may be meant.
     let converting = "void strcpy(const std::string &a, const std::string &b) {}";
     let edits = [
-        (own, 0, 0),
+        // Another file defines it: either may be meant, so there is what both do.
+        (own, 2, 0),
         (hidden, 1, 0),
         (unfit, 1, 1),
         (converting, 1, 0),
