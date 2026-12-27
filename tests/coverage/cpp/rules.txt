@@ -951,3 +951,17 @@ void f(int a, int b, int c, int d) {
     g(a + b);
     g(b + a + c);
 }
+
+=== rule-bound-metavariable-before-an-open-operator
+--- rule
+pattern: pair($X, $X + ...)
+--- a.cpp
+void f(int a, int b, int c, int d) {
+    pair(a, a + b + c); //~ report
+    pair(a + b, a + b + c); //~ report
+    pair(a + b, a + b + c + d); //~ report
+    pair(a + b + c, a + b + c + d); //~ report
+    pair(a + c, a + b + c + d);
+    pair(b, a + b + c);
+    pair(a + b + c + d, a + b + c);
+}

@@ -352,6 +352,10 @@ pub struct FunctionCfg {
     /// The indexes of the elements that are read or written, by the node of the element: `i` of
     /// `t[i]`. An element is not tainted by its index, but a sink that reads it sees the index.
     pub indexes: FxHashMap<AstNodeId, Vec<Rval>>,
+    /// The temporaries that hold a value for later, such as an argument of a Go `defer`. They are
+    /// read without the indexes of the element that they were copied from: an index counts where the
+    /// element is read, with its value there.
+    pub staged: FxHashSet<TempId>,
     /// The chain nodes in [`Self::chain_bases`] whose value may have changed since the base was
     /// evaluated: a sanitizer that matches the base does not clean them.
     pub changed_since_base: FxHashSet<AstNodeId>,
@@ -473,7 +477,10 @@ impl FunctionCfg {
 
     /// The indexes on the way to what `read` reads: `i` and `j` of `t[i].a[j]`.
     pub fn indexes_of(&self, read: &Rval) -> impl Iterator<Item = &Rval> {
-        let chain = std::iter::successors(read.origin_ast, |id| Some(self.chain_bases.get(id)?.0));
+        let is_staged = matches!(&read.kind, RvalKind::Var(Lval { base: VarBase::Temp(temp), offsets, .. })
+            if offsets.is_empty() && self.staged.contains(temp));
+        let from = read.origin_ast.filter(|_| !is_staged);
+        let chain = std::iter::successors(from, |id| Some(self.chain_bases.get(id)?.0));
         chain.filter_map(|node| self.indexes.get(&node)).flatten()
     }
 
@@ -695,6 +702,7 @@ impl FileCfgs {
                 (cfg.whole_args.capacity())
                     .saturating_add(cfg.address_args.capacity())
                     .saturating_add(cfg.changed_since_base.capacity())
+                    .saturating_add(cfg.staged.capacity())
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
             let names = cfg.second_names.values().chain(cfg.pointees.values());

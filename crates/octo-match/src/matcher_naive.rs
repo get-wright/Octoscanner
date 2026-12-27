@@ -6,11 +6,11 @@ use crate::names::{
     same_import, text_matches,
 };
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
-    keywords_allow, literal_nodes_match, match_span, matched_declarator, metavariable_target,
-    report_chains_once, shorter_chains, statement_alternatives, string_content_matches,
-    wildcard_container_matches, written_around_children,
+    Gap, Shape, Step, align, align_loose, drop_shorter_sinks, has_statement_gap, hole_names,
+    identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
+    is_placeholder, is_searched, keywords_allow, literal_nodes_match, match_span,
+    matched_declarator, metavariable_target, shorter_chains, statement_alternatives,
+    string_content_matches, wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -1105,7 +1105,7 @@ pub(crate) fn match_file_naive_with_control(
                         break;
                     }
                 }
-                report_chains_once(ast, &mut output.raw_taint_specs[from..]);
+                drop_shorter_sinks(ast, &mut output.raw_taint_specs, from);
             }
         }
         if matcher.timed_out {

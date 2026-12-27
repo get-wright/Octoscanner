@@ -712,6 +712,8 @@ struct CfgBuilder<'a, 'r> {
     unreached: Vec<ByteSpan>,
     /// What becomes [`FunctionCfg::indexes`].
     indexes: FxHashMap<AstNodeId, Vec<Rval>>,
+    /// What becomes [`FunctionCfg::staged`].
+    staged: FxHashSet<TempId>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -778,6 +780,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             written_deeper: Default::default(),
             unreached: Vec::new(),
             indexes: Default::default(),
+            staged: Default::default(),
         }
     }
 
@@ -1311,6 +1314,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: self.addresses,
             indexes: self.indexes,
+            staged: self.staged,
             changed_since_base: self.changed_since_address,
             second_names: self.second_names,
             pointees: self.pointees,
@@ -2338,6 +2342,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let orig_ast = rv.origin_ast;
         let orig_span = rv.origin;
         let tmp = self.fresh_temp();
+        self.staged.insert(tmp);
         let tmp_lval = Lval::temp(tmp, orig_ast, orig_span);
         self.emit(
             orig_ast,

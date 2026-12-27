@@ -1449,3 +1449,94 @@ def f(a, b, c, d):
     g(a + c)
     g(a + b)
     g(b + a + c)
+
+=== rule-index-of-a-value-without-a-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(u, w):
+    i = src()
+    sink(1, [10, 20][i]) #~ report
+    sink(1, (10, 20)[i]) #~ report
+    sink(1, {1: 2}[i]) #~ report
+    sink(1, "abc"[i]) #~ report
+    sink(1, (u or w)[i]) #~ report
+    sink(1, (u + w)[i]) #~ report
+    sink(1, [10, 20][0])
+    sink(1, [10, 20][i:])
+    a, b = [u, src()][0]
+    sink(1, a) #~ report
+    # a condition gives the value nothing, and its indexes are not checked
+    sink(1, 1 if u[i] else 2)
+    sink(1, w if not u[i] else 2)
+
+=== rule-bound-metavariable-before-an-open-operator
+--- rule
+pattern: pair($X, $X + ...)
+--- a.py
+def f(a, b, c, d):
+    pair(a, a + b + c) #~ report
+    pair(a + b, a + b + c) #~ report
+    pair(a + b, a + b + c + d) #~ report
+    pair(a + b + c, a + b + c + d) #~ report
+    pair(a + c, a + b + c + d)
+    pair(b, a + b + c)
+    pair(a + b + c + d, a + b + c)
+
+=== rule-chain-cleaned-as-a-whole
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: '"..." + ...'
+pattern-sanitizers:
+  - pattern: $P + ";"
+    exact: true
+--- a.py
+def f(a):
+    x = src()
+    q("s" + x + ";")
+    q("s" + x + a + ";")
+    q("s" + x + a) #~ report
+    q("s" + x) #~ report
+
+=== rule-bound-of-a-slice-computed-by-a-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(b):
+    a = src()
+    sink(1, b[str(a):]) #~ report, gap no-issue: a bound of a slice is not kept as an index
+    sink(1, b[len(a):3]) #~ report, gap no-issue: a bound of a slice is not kept as an index
+
+=== rule-chain-sinks-of-which-one-is-not-exact
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $F($X) + $Y
+    exact: false
+  - pattern: $A + $B + ...
+--- a.py
+def one(v):
+    return "1"
+
+def g(y, z):
+    q(one(src()) + y + z) #~ report
+
+def h(y, z):
+    q(one(src()) + y) #~ report

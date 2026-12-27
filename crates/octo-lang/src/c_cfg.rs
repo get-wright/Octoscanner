@@ -698,6 +698,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             indirect_call_targets: self.indirect_call_targets,
             chain_bases: Default::default(),
             indexes: self.indexes,
+            staged: Default::default(),
             changed_since_base: Default::default(),
             second_names: Default::default(),
             pointees: Default::default(),

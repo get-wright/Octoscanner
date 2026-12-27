@@ -242,9 +242,8 @@ struct RvalSite {
     is_var: bool,
     /// The index that an element is read with.
     is_index: bool,
-    /// That index or a part of it. It stands for a match only where it is the match, and a match
-    /// here is noted as not analyzed all the same: the element that is read is not tainted by it,
-    /// and only a sink that is a value sees it.
+    /// That index or a part of it. It stands for a focus only where it is the focus. A source
+    /// here is noted as not analyzed: the element that is read is not tainted by its index.
     in_index: bool,
     /// The callee of the call that this is the receiver of, or a part of it: `x.run`, in C++ only
     /// `run`.
@@ -702,9 +701,10 @@ fn is_in_function(cfg: &FunctionCfg, cfg_span: ByteSpan, spec: &RawSpecMatch) ->
 struct SinkPlaces {
     /// The instructions and terminators that the sink matches, or that take the value it matches.
     matched: Vec<RvalOwner>,
-    /// Where a value is checked, and which one: everything that is taken there, or the focus. Where
-    /// the focus is no value that the analysis sees, as the name of a method or what is assigned to,
-    /// there are none, unless the focus is all of the match or the instruction is not followed.
+    /// Where a value is checked, and which one. Without a focus, everything that a matched place
+    /// takes. With one, the values at the focus. The program may have none there, as at the name of
+    /// a method or at what is assigned to. Then the matched places are checked as a whole if the
+    /// focus is all of the match or the place is not followed, and nothing is checked otherwise.
     checked: Vec<(RvalOwner, Option<FocusTarget>)>,
     /// The indexes in a sink that is a value, which are checked as well.
     indexes: Vec<(RvalOwner, Option<FocusTarget>)>,
@@ -730,11 +730,7 @@ fn sink_places(
         };
     };
     let values = focused_values(cfg, ast, rval_sites, focus, spec.exact);
-    let target = |value: &RvalSite| FocusTarget {
-        node: value.origin_ast.unwrap_or(focus.node),
-        span: value.origin_range,
-    };
-    let mut checked: Vec<_> = values.iter().map(|v| (v.owner, Some(target(v)))).collect();
+    let mut checked: Vec<_> = values.iter().map(|v| value_check(v, focus)).collect();
     // What an expression that is not followed, as `co_await a`, is made of is in its instruction.
     let is_unfollowed = sites
         .iter()
@@ -750,21 +746,62 @@ fn sink_places(
         let is_checked = |owner: &&RvalOwner| is_whole_match || is_opaque(owner);
         checked.extend(matched.iter().filter(is_checked).map(whole));
     }
-    // An element is not tainted by its index, but a sink that is a value sees the indexes in it.
-    let is_clean = |span| {
-        let mut sanitizers = specs
-            .iter()
-            .filter(|s| s.role == TaintClauseKind::Sanitizer);
-        sanitizers.any(|s| span_contains(s.match_span, span))
-    };
-    let indexes = rval_sites.iter().filter(|value| {
-        value.is_index && span_contains(focus.span, value.span) && !is_clean(value.span)
-    });
     SinkPlaces {
-        indexes: indexes.map(|v| (v.owner, Some(target(v)))).collect(),
+        indexes: checked_indexes(cfg, ast, rval_sites, specs, spec.rule_id, focus),
         matched,
         checked,
     }
+}
+
+/// The check of `value`, found at `focus`.
+fn value_check(value: &RvalSite, focus: FocusTarget) -> (RvalOwner, Option<FocusTarget>) {
+    let target = FocusTarget {
+        node: value.origin_ast.unwrap_or(focus.node),
+        span: value.origin_range,
+    };
+    (value.owner, Some(target))
+}
+
+/// An element is not tainted by its index, but a sink that is a value sees the indexes in it.
+fn checked_indexes(
+    cfg: &FunctionCfg,
+    ast: Option<&NormalizedAst>,
+    rval_sites: &[RvalSite],
+    specs: &[RawSpecMatch],
+    rule_id: RuleId,
+    focus: FocusTarget,
+) -> Vec<(RvalOwner, Option<FocusTarget>)> {
+    // Only a sanitizer of the same rule cleans, in the range that it cleans. An exact one cleans
+    // what it returns, which does not reach into a sink that stands inside its arguments.
+    let is_clean = |span| {
+        let mut sanitizers = specs
+            .iter()
+            .filter(|s| s.rule_id == rule_id && s.role == TaintClauseKind::Sanitizer);
+        sanitizers.any(|s| {
+            let cleaned = bound_part(s).1;
+            span_contains(cleaned, span)
+                && (!s.exact || cleaned == span || span_contains(focus.span, cleaned))
+        })
+    };
+    // A condition within the focus, as in `1 if b[i] else 2`, gives the value nothing.
+    let conditions: Vec<ByteSpan> = cfg
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
+            Terminator::Branch { cond, .. } => {
+                Some(ast_span_of(ast, cond.origin_ast, cond.origin.range))
+            }
+            _ => None,
+        })
+        .filter(|&cond| cond != focus.span && span_contains(focus.span, cond))
+        .collect();
+    let indexes = rval_sites.iter().filter(|value| {
+        value.is_index
+            && span_contains(focus.span, value.span)
+            && !conditions.iter().any(|&c| span_contains(c, value.span))
+            && !is_clean(value.span)
+    });
+    indexes.map(|v| value_check(v, focus)).collect()
 }
 
 /// The match as a focus, where the program reads it as a value and no instruction computes it:

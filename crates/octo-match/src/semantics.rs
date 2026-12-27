@@ -8,7 +8,7 @@ use octo_core::{
     LanguageId, LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind,
     RawSpecMatch, TaintClauseKind, TypeForm, literal_matches, string_literal_parts,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 
 /// Whether the literal at `pat_id` matches the literal at `src_id`.
@@ -910,95 +910,74 @@ pub(crate) fn is_ellipsis_literal(pattern: &NormalizedAst, id: AstNodeId) -> boo
     pattern.node(id).detail == AstNodeDetail::Literal(LiteralKind::Ellipsis)
 }
 
-/// The nodes below `src_id` that a pattern `L op ...` may match as well: in both tools the `...`
-/// stands for all further operands, so in `a + b + c` the pattern `a + ...` matches the whole.
-/// These are the links of the chain down its left side. A link whose left operand is one more link
-/// is left out unless `L` is itself an operation, so that a long chain takes few tries.
-pub(crate) fn shorter_chains(
-    pattern: &NormalizedAst,
-    pat_id: AstNodeId,
-    source: &NormalizedAst,
-    src_id: AstNodeId,
-) -> Vec<AstNodeId> {
-    let is_operation = |id: AstNodeId| {
-        matches!(
-            pattern.node(id).kind,
-            AstNodeKind::BinaryOp | AstNodeKind::BoolOp
-        )
-    };
-    let mut shorter = Vec::new();
-    if !is_operation(pat_id) {
-        return shorter;
-    }
-    let &[first, .., last] = pattern.child_ids(pat_id) else {
-        return shorter;
-    };
-    let ellipsis_hole = matches!(
-        pattern.node(last).kind,
-        AstNodeKind::Hole {
-            kind: HoleKind::Ellipsis,
-            ..
-        }
-    );
-    if !ellipsis_hole && !is_ellipsis_literal(pattern, last) {
-        return shorter;
-    }
-    let is_link = |id: AstNodeId| {
-        source.node(id).kind == pattern.node(pat_id).kind
-            && source.op_text(id) == pattern.op_text(pat_id)
-    };
-    let left_of = |id: AstNodeId| source.child_ids(id).first().copied();
-    let mut next = left_of(src_id);
-    while let Some(link) = next.filter(|&id| is_link(id)) {
-        next = left_of(link);
-        if is_operation(first) || next.is_none_or(|left| !is_link(left)) {
-            shorter.push(link);
-        }
-    }
-    shorter
+/// Whether `left` is one more link of the chain of one operator that `chain` is, as `a + b` is of
+/// `a + b + c`.
+fn is_link(ast: &NormalizedAst, chain: AstNodeId, left: AstNodeId) -> bool {
+    let kind = ast.node(chain).kind;
+    matches!(kind, AstNodeKind::BinaryOp | AstNodeKind::BoolOp)
+        && ast.node(left).kind == kind
+        && ast.op_text(left) == ast.op_text(chain)
 }
 
-/// A `...` can match a chain of one operator, as `a + b + c`, at more than one link. Both tools
-/// report a sink of that kind once, as the longest match. So each sink among the matches of one rule
-/// that lies in a longer one gets the report span of that one. Every link is still checked.
-pub(crate) fn report_chains_once(ast: &NormalizedAst, specs: &mut [RawSpecMatch]) {
-    let is_link = |chain: AstNodeId, left: AstNodeId| {
-        matches!(
-            ast.node(chain).kind,
-            AstNodeKind::BinaryOp | AstNodeKind::BoolOp
-        ) && ast.node(left).kind == ast.node(chain).kind
-            && ast.op_text(left) == ast.op_text(chain)
+/// The nodes below `src_id` that a pattern `L op ...` may match as well: in both tools the `...`
+/// stands for all further operands, so in `a + b + c` the pattern `a + ...` matches the whole.
+/// These are the links of the chain down its left side. Where `L` is neither an operation nor a
+/// metavariable, which can hold one, it matches no link, so only the lowest one is worth a try:
+/// each try counts against the match budget.
+pub(crate) fn shorter_chains<'a>(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> impl Iterator<Item = AstNodeId> + 'a {
+    let operands = pattern.child_ids(pat_id);
+    let is_open = operands.last().is_some_and(|&last| {
+        is_ellipsis_literal(pattern, last)
+            || matches!(
+                pattern.node(last).kind,
+                AstNodeKind::Hole {
+                    kind: HoleKind::Ellipsis,
+                    ..
+                }
+            )
+    });
+    let may_match_a_link = operands.first().is_some_and(|&first| {
+        is_metavariable_hole(pattern, first)
+            || matches!(
+                pattern.node(first).kind,
+                AstNodeKind::BinaryOp | AstNodeKind::BoolOp
+            )
+    });
+    let left = move |&id: &AstNodeId| {
+        let left = source.child_ids(id).first().copied();
+        left.filter(|&left| is_link(source, id, left))
     };
+    let first = left(&src_id).filter(|_| is_open);
+    std::iter::successors(first, left).filter(move |id| may_match_a_link || left(id).is_none())
+}
+
+/// A sink can match a chain of one operator, as `a + b + c`, at more than one link. Both tools take
+/// only the longest match as the sink, so the sinks of one rule, `specs[from..]`, that lie in a
+/// longer one are dropped. The longer one checks all that they would if both are exact, or
+/// neither: an exact one sees less than a shorter one that is not.
+pub(crate) fn drop_shorter_sinks(ast: &NormalizedAst, specs: &mut Vec<RawSpecMatch>, from: usize) {
     let is_sink = |s: &RawSpecMatch| s.role == TaintClauseKind::Sink && s.focus.is_none();
-    let mut sinks: Vec<(usize, AstNodeId, ByteSpan)> = specs
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| is_sink(s))
-        .map(|(at, s)| (at, s.ast_node, s.match_span))
-        .collect();
-    sinks.sort_by_key(|&(_, _, span)| std::cmp::Reverse(span.end));
-    let matched: FxHashSet<AstNodeId> = sinks.iter().map(|&(_, node, _)| node).collect();
-    let mut longer: FxHashMap<AstNodeId, ByteSpan> = FxHashMap::default();
-    for &(at, node, _) in &sinks {
-        if longer.contains_key(&node) {
-            continue;
-        }
-        let report_span = specs[at].report_span;
-        let mut chain = node;
+    let sinks = specs[from..].iter().filter(|s| is_sink(s));
+    let mut shorter: FxHashSet<(AstNodeId, bool)> = FxHashSet::default();
+    for sink in sinks {
+        let mut chain = sink.ast_node;
         while let Some(&left) = ast.child_ids(chain).first()
-            && is_link(chain, left)
+            && is_link(ast, chain, left)
+            && shorter.insert((left, sink.exact))
         {
-            if matched.contains(&left) {
-                longer.insert(left, report_span);
-            }
             chain = left;
         }
     }
-    for spec in specs.iter_mut().filter(|s| is_sink(s)) {
-        if let Some(&span) = longer.get(&spec.ast_node) {
-            spec.report_span = span;
-        }
-    }
+    let mut at = 0;
+    specs.retain(|spec| {
+        at += 1;
+        at <= from || !(is_sink(spec) && shorter.contains(&(spec.ast_node, spec.exact)))
+    });
 }
 
 fn is_metavariable_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {

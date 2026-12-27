@@ -1706,3 +1706,39 @@ func f(a, b, c, d int) {
 	g(a + b)
 	g(b + a + c)
 }
+
+=== rule-index-of-a-deferred-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern-inside: sink($X, $Y)
+          - pattern-inside: two($Y)
+      - pattern: $Y
+--- a.go
+package m
+
+func later() {
+	i := 0
+	defer sink(1, table[i])
+	i = src()
+	_ = i
+}
+
+func now() {
+	i := src()
+	defer sink(1, table[i]) //~ report
+	i = 0
+	_ = i
+}
+
+func both() {
+	i := 0
+	var x int
+	i, x = src(), table[i]
+	two(x)
+	_ = i
+}

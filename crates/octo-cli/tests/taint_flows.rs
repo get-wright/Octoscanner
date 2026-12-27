@@ -5260,4 +5260,59 @@ rules:
         })
         .collect();
     assert_eq!(found, ["\"a\" + x + \"b\"", "\"a\" + \"b\" + x"]);
+
+    // Two sources in two links are both on the way to the one report.
+    let code = "x = src()\ny = src()\nrun(\"a\" + x + y)\n";
+    let out = scan(rules, &[("a.py", code)], &[]);
+    let found = out.report["findings"].as_array().unwrap();
+    let sources: BTreeSet<u64> = found
+        .iter()
+        .flat_map(|f| f["trace"].as_array().unwrap())
+        .filter(|step| step["kind"] == "source")
+        .map(|step| step["start_line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sources, BTreeSet::from([1, 2]), "{found:?}");
+}
+
+/// Only a sanitizer of the same rule cleans an index, and only in the range that it cleans. An
+/// exact sanitizer cleans what it returns, not what a sink sees inside its arguments (ADR 0001).
+#[test]
+fn an_index_is_cleaned_by_a_sanitizer_of_its_own_rule() {
+    let rule = |id: &str, sink: &str, sanitizer: &str| {
+        format!(
+            "  - id: {id}\n    languages: [python]\n    mode: taint\n    message: m\n    \
+             severity: ERROR\n    pattern-sources:\n      - pattern: src()\n    \
+             pattern-sinks:\n      - patterns:\n          - pattern: {sink}\n          \
+             - focus-metavariable: $Y\n{sanitizer}"
+        )
+    };
+    let sanitizer = |body: &str| format!("    pattern-sanitizers:\n      - {body}\n");
+    let code = "i = src()\nsink(1, clean(t[i]))\nsink(1, clean(x, t[i]))\nsink(1, t[clean(i)])\n";
+    let cases = [
+        (String::new(), &[2, 3, 4][..]),
+        (sanitizer("pattern: clean(...)"), &[]),
+        (sanitizer("{pattern: clean(...), exact: true}"), &[]),
+        (
+            sanitizer("patterns: [{pattern: 'clean($A, ...)'}, {focus-metavariable: $A}]"),
+            &[3],
+        ),
+    ];
+    for (body, found) in &cases {
+        let rules = format!("rules:\n{}", rule("flow", "sink($X, $Y)", body));
+        let out = scan(&rules, &[("a.py", code)], &[]);
+        assert_eq!(out.findings(), lines("a.py", found), "{body}");
+        // A second rule with another sanitizer changes nothing.
+        let other = rule("other", "other($Y)", &sanitizer("pattern: clean(...)"));
+        let out = scan(&format!("{rules}{other}"), &[("a.py", code)], &[]);
+        assert_eq!(
+            out.findings(),
+            lines("a.py", found),
+            "{body} with another rule"
+        );
+    }
+    // The sink stands inside the sanitizer's argument, so what it returns does not matter.
+    let exact = sanitizer("{pattern: clean(...), exact: true}");
+    let rules = format!("rules:\n{}", rule("flow", "clean($Y)", &exact));
+    let out = scan(&rules, &[("a.py", "i = src()\nclean(t[i])\n")], &[]);
+    assert_eq!(out.findings(), lines("a.py", &[2]));
 }

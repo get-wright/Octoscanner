@@ -3409,6 +3409,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             indirect_call_targets: BTreeMap::new(),
             chain_bases: Default::default(),
             indexes: self.indexes,
+            staged: Default::default(),
             changed_since_base: Default::default(),
             second_names: Default::default(),
             pointees: Default::default(),

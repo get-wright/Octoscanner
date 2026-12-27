@@ -130,6 +130,7 @@ impl SlowLoop {
             unreached: Vec::new(),
             chain_bases: Default::default(),
             indexes: Default::default(),
+            staged: Default::default(),
             changed_since_base: Default::default(),
             second_names: Default::default(),
             pointees: Default::default(),

@@ -907,6 +907,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: Default::default(),
             indexes: self.indexes,
+            staged: Default::default(),
             changed_since_base: Default::default(),
             second_names: Default::default(),
             pointees: Default::default(),
@@ -1951,6 +1952,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         lval.origin_ast = Some(id);
                         lval.origin = origin;
                         Rval::new(Some(id), origin, RvalKind::Var(lval))
+                    }
+                    // A base that no variable holds, as in `[1, 2][i]`: the value is still the
+                    // base's, under the element's own node, which is where its index is kept.
+                    _ if self.indexes.contains_key(&id) => {
+                        Rval::new(Some(id), origin, RvalKind::Container(vec![base_rv]))
                     }
                     _ => base_rv,
                 }
