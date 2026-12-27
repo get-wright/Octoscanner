@@ -631,7 +631,7 @@ int main(int argc, char **argv) {
     sink(a[0]); //~ clean, gap no-issue: a write to an element of an array does not clean it
 }
 
-=== write-through-one-of-two-reaches-only-one
+=== write-through-one-of-two-reaches-both
 static void value(void) {
     char *x = "k", *y = "k", *z = src(), *w = x;
     char **p = &x, **q = &y;
@@ -639,7 +639,7 @@ static void value(void) {
     if (w[0] == 'n') p = &x;
     *p = src();
     if (w) q = &z;
-    sink(*q = y); //~ report, gap no-issue: a write through a pointer to one of two variables reaches only one
+    sink(*q = y); //~ report
 }
 static void after_the_address(void) {
     char *x = src(), *y = "k";
@@ -648,7 +648,7 @@ static void after_the_address(void) {
     *p = "k";
     if (y[0] == 'n') p = &y;
     *p = src();
-    sink(x); //~ report, gap no-issue: a write through a pointer to one of two variables reaches only one
+    sink(x); //~ report
 }
 int main(void) {
     value();
@@ -670,4 +670,117 @@ int main(int argc, char **argv) {
     }
     sink(a); //~ report
     *other = "k";
+}
+
+=== own-function-that-writes-through-another-argument-of-the-call
+struct S { char *path; int n; };
+static void fill(struct S *d, int n) { d->path = src(); }
+static void f(int c) {
+    struct S s = {"k", 0};
+    int local;
+    int *out = &local;
+    if (c) out = &s.n;
+    fill(&s, *out = 3);
+    sink(s.path); //~ report
+}
+int main() {
+    f(0);
+    f(1);
+}
+
+=== pointer-written-through-a-pointer-to-pointers
+static void f(int c) {
+    char *x = "k", *y = src();
+    char **p = &x, **q = &y;
+    char ***pp = &q;
+    if (c) pp = &p;
+    *pp = p;
+    *q = "ok";
+    sink(y); //~ report
+}
+int main() {
+    f(0);
+    f(1);
+}
+
+=== pointer-that-gets-what-another-leads-to
+static void f(int c) {
+    void *a = "k";
+    void *x = &a;
+    void **q = &x;
+    void **p;
+    if (c == 5) {
+        q = 0;
+        return;
+    }
+    p = *q;
+    if (c == 0) p = &x;
+    x = src();
+    *p = "ok";
+    sink(x); //~ report
+}
+int main() {
+    f(1);
+}
+
+=== two-writes-in-one-call-through-a-sure-pointer
+static void h(char *u, char *v) {
+    sink(u); //~ report
+    sink(v);
+}
+static void into_a_buffer(void) {
+    char b[8] = "k", *x = "k";
+    char **p = &x;
+    strcpy(*p = b, src());
+    sink(x); //~ report
+}
+int main() {
+    char *y = "k";
+    char **q = &y;
+    q = &*q;
+    h((*q = src()), (*q = "k"));
+    into_a_buffer();
+}
+
+=== write-through-a-pointer-with-more-places-than-are-followed
+static void f(int c) {
+    char *a0 = "k", *a1 = "k", *a2 = "k", *a3 = "k", *a4 = "k", *a5 = "k", *a6 = "k", *a7 = "k", *a8 = "k", *a9 = "k", *a10 = "k", *a11 = "k", *a12 = "k", *a13 = "k", *a14 = "k", *a15 = "k", *a16 = "k";
+    char **p = &a0;
+    if (c == 1) p = &a1;
+    if (c == 2) p = &a2;
+    if (c == 3) p = &a3;
+    if (c == 4) p = &a4;
+    if (c == 5) p = &a5;
+    if (c == 6) p = &a6;
+    if (c == 7) p = &a7;
+    if (c == 8) p = &a8;
+    if (c == 9) p = &a9;
+    if (c == 10) p = &a10;
+    if (c == 11) p = &a11;
+    if (c == 12) p = &a12;
+    if (c == 13) p = &a13;
+    if (c == 14) p = &a14;
+    if (c == 15) p = &a15;
+    if (c == 16) p = &a16;
+    *p = src();
+    sink(a0); //~ report, gap no-issue: a write through a pointer that may point to more than 16 places reaches one of them
+    sink(a16); //~ report
+}
+int main() {
+    f(0);
+    f(16);
+}
+
+=== value-read-through-one-of-two-and-written-over
+static void f(int c) {
+    char *x = "k", *y = src();
+    char **p, **q = &y;
+    char ***pp = &p;
+    *pp = &*q;
+    if (c) q = &x;
+    **pp = *q;
+    sink(y); //~ report, gap no-issue: a read through a pointer to one of two variables reads only one
+}
+int main() {
+    f(0);
 }

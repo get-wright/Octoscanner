@@ -35,7 +35,9 @@ pub(crate) fn keep_if_uncertain(
     if seen.writes.is_empty() {
         return;
     }
-    let mut uncertain = FxHashSet::default();
+    // The writes whose value is to be held by a variable of its own, each with the places that are
+    // to keep what they held as well.
+    let mut kept: FxHashMap<IlNodeId, Vec<Lval>> = FxHashMap::default();
     let function = Function::new(ast, seen);
     for (block, pointers) in cfg.blocks.iter().zip(function.pointers_at_start(cfg)) {
         let Some(mut pointers) = pointers else {
@@ -46,66 +48,90 @@ pub(crate) fn keep_if_uncertain(
             let is_element =
                 |(_, place): &(_, Lval)| place.offsets.contains(&LvalOffset::DynamicIndex);
             let through = seen.writes.get(&instr.id);
-            if through.is_some_and(|it| !is_sure(it, &pointers) || it.iter().any(is_element)) {
-                uncertain.insert(instr.id);
+            if let (Some(through), IlInstrKind::Assign { dst, .. }) = (through, &instr.kind)
+                && (!is_sure(through, &pointers) || through.iter().any(is_element))
+            {
+                let mut places = pointers.other_places(through, dst);
+                places.push(dst.clone());
+                kept.insert(instr.id, places);
             }
             function.follow(instr, &mut pointers);
         }
     }
     for block in &mut cfg.blocks {
-        keep_old_values(block, &uncertain, next_id, new_variable);
+        keep_old_values(block, &kept, &seen.writes, next_id, new_variable);
     }
 }
 
-/// Turns each write `x = v` in `uncertain` into `new = v; x = x|new`. So `x` keeps what it held,
-/// and the value of the assignment is `new`, which holds `v` alone.
+/// Turns each write `x = v` in `kept` into `new = v`, followed by `x = x|new` for each of its places.
+/// A sure one of `writes` whose value is read stays, followed by `new = x`: something else may be
+/// written to `x` before that. So the value of each of these assignments is `new`.
 fn keep_old_values(
     block: &mut BasicBlock,
-    uncertain: &FxHashSet<IlNodeId>,
+    kept: &FxHashMap<IlNodeId, Vec<Lval>>,
+    writes: &FollowedWrites,
     next_id: &mut u32,
     new_variable: &mut impl FnMut() -> SymbolId,
 ) {
-    // The `x` and the `new` of each write so far, by its assignment.
-    let mut written: FxHashMap<AstNodeId, (Lval, Lval)> = FxHashMap::default();
+    let mut is_read = FxHashSet::default();
+    for instr in &block.instrs {
+        instr
+            .kind
+            .for_each_read(&mut |value, _| is_read.extend(value.origin_ast));
+    }
+    // The places and the `new` of each write so far, by its assignment.
+    let mut written: FxHashMap<AstNodeId, (Vec<Lval>, Lval)> = FxHashMap::default();
     for mut instr in std::mem::take(&mut block.instrs) {
-        // The writes whose `x` gets its `new` after this instruction.
-        let mut to_join = Vec::new();
+        let origin = instr.origin;
+        let read = |place: &Lval| Rval::new(None, origin, RvalKind::Var(place.clone()));
+        let join = |place: &Lval, new: &Lval| {
+            let both = RvalKind::Binary(Box::new(read(place)), Box::new(read(new)));
+            (place.clone(), both)
+        };
+        // What is assigned after this instruction.
+        let mut after = Vec::new();
         let (values, is_call) = match &mut instr.kind {
             IlInstrKind::Assign { src, .. } => (std::slice::from_mut(src), false),
             IlInstrKind::Call(call) => (&mut call.args[..], true),
             IlInstrKind::Opaque { inputs, .. } => (&mut inputs[..], false),
         };
-        let mut read_new = |read: &mut Rval| {
-            if let Some(write) = read.origin_ast.and_then(|id| written.get(&id)) {
-                read.kind = RvalKind::Var(write.1.clone());
-                // A call may write to what it gets, and `x` gets that too.
-                to_join.extend(is_call.then(|| write.clone()));
+        let mut read_new = |value: &mut Rval| {
+            if let Some((places, new)) = value.origin_ast.and_then(|id| written.get(&id)) {
+                value.kind = RvalKind::Var(new.clone());
+                // A call may write to what it gets, and each place gets that too.
+                if is_call {
+                    after.extend(places.iter().map(|place| join(place, new)));
+                }
             }
         };
         for value in values {
             for_each_variable(value, &mut read_new);
         }
-        let origin = instr.origin;
-        if uncertain.contains(&instr.id)
-            && let (IlInstrKind::Assign { dst, .. }, Some(id)) = (&mut instr.kind, instr.origin_ast)
+        let is_sure_and_read = |id| writes.contains_key(&instr.id) && is_read.contains(&id);
+        if let (IlInstrKind::Assign { dst, .. }, Some(id)) = (&mut instr.kind, instr.origin_ast)
+            && (kept.contains_key(&instr.id) || is_sure_and_read(id))
         {
             let new = Lval::local(new_variable(), None, origin);
-            let target = std::mem::replace(dst, new.clone());
-            written.insert(id, (target.clone(), new.clone()));
-            to_join.push((target, new));
+            let places = if let Some(places) = kept.get(&instr.id) {
+                *dst = new.clone();
+                after.extend(places.iter().map(|place| join(place, &new)));
+                places.clone()
+            } else {
+                after.push((new.clone(), read(dst).kind));
+                vec![dst.clone()]
+            };
+            written.insert(id, (places, new));
         }
         block.instrs.push(instr);
-        for (target, new) in to_join {
-            let read = |place: Lval| Box::new(Rval::new(None, origin, RvalKind::Var(place)));
-            let both = RvalKind::Binary(read(target.clone()), read(new));
-            let src = Rval::new(None, origin, both);
+        for (dst, value) in after {
+            let src = Rval::new(None, origin, value);
             block.instrs.push(IlInstr {
                 id: IlNodeId(*next_id),
                 origin_ast: None,
                 origin,
                 is_statement_step: false,
                 is_synthetic: true,
-                kind: IlInstrKind::Assign { dst: target, src },
+                kind: IlInstrKind::Assign { dst, src },
             });
             *next_id += 1;
         }
@@ -130,7 +156,21 @@ fn for_each_variable(value: &mut Rval, change: &mut impl FnMut(&mut Rval)) {
     }
 }
 
-/// The place that a pointer surely points to.
+/// How many places a write through a pointer reaches at most. With more, it reaches the one that
+/// the lowering took it to, so that many writes through such a pointer do not take time and memory
+/// that grow with the square.
+const MOST_PLACES: usize = 16;
+
+/// Adds `places` to `known`, which grows no further once it holds more than `MOST_PLACES`.
+fn add_places<'a>(known: &mut Vec<Target<'a>>, places: impl IntoIterator<Item = Target<'a>>) {
+    for place in places {
+        if known.len() <= MOST_PLACES && !known.contains(&place) {
+            known.push(place);
+        }
+    }
+}
+
+/// The place that a pointer points to.
 #[derive(Clone, PartialEq)]
 struct Target<'a> {
     base: VarBase,
@@ -190,6 +230,8 @@ fn is_pointer_step(ast: &NormalizedAst, id: AstNodeId) -> bool {
 #[derive(Clone, Default, PartialEq)]
 struct Pointers<'a> {
     targets: BTreeMap<VarBase, Target<'a>>,
+    /// The places that each pointer may point to on some way, up to one more than `MOST_PLACES`.
+    may: BTreeMap<VarBase, Vec<Target<'a>>>,
     /// The variables that other code may have the address of.
     exposed: BTreeSet<VarBase>,
 }
@@ -263,6 +305,10 @@ impl<'a> Function<'a> {
         // `p = q` and `p = &*q` go where `q` goes, if that is known.
         let copied = self.seen.copies.get(&instr.id);
         let of_q = copied.and_then(|q| pointers.targets.get(q).cloned());
+        let may_of_src: Vec<_> = match copied {
+            Some(q) => pointers.may.get(q).cloned().unwrap_or_default(),
+            None => Target::of(ast, src).into_iter().collect(),
+        };
         let assigned = instr.origin_ast.and_then(|id| ast.child_ids(id).first());
         let is_through_pointer = assigned.is_some_and(|&it| leads_through_pointer(ast, it));
         let through = self.seen.writes.get(&instr.id);
@@ -272,6 +318,14 @@ impl<'a> Function<'a> {
             let is_assigned = *pointer == dst.base && dst.offsets.is_empty();
             !is_assigned && !target.is_moved_with(dst)
         });
+        if dst.offsets.is_empty() && self.pointers.contains(&dst.base) {
+            let places = pointers.may.entry(dst.base).or_default();
+            // A write that may miss the pointer leaves it where it may have pointed.
+            if !may_go_elsewhere {
+                places.clear();
+            }
+            add_places(places, may_of_src);
+        }
         if may_go_elsewhere {
             pointers.forget_unseen();
         } else if instr.origin_ast.is_some_and(|id| is_static(ast, id)) {
@@ -294,9 +348,35 @@ fn is_static(ast: &NormalizedAst, id: AstNodeId) -> bool {
 }
 
 impl Pointers<'_> {
+    /// The places besides `dst` that a write to it through the pointer of `through` may reach.
+    fn other_places(&self, through: &[(VarBase, Lval)], dst: &Lval) -> Vec<Lval> {
+        let [(pointer, place)] = through else {
+            return Vec::new();
+        };
+        let places = self.may.get(pointer).map_or(&[][..], Vec::as_slice);
+        // Not for a field of what the pointer points to, nor if not every place is known.
+        let is_place = (dst.base, &dst.offsets) == (place.base, &place.offsets);
+        if !is_place || places.len() > MOST_PLACES {
+            return Vec::new();
+        }
+        let is_dst = |it: &&Target| (it.base, it.offsets) == (dst.base, &dst.offsets[..]);
+        let others = places.iter().filter(|it| !is_dst(it));
+        let other = |it: &Target| Lval {
+            base: it.base,
+            offsets: it.offsets.to_vec(),
+            ..dst.clone()
+        };
+        others.map(other).collect()
+    }
+
     /// What is known where a way with `self` and a way with `other` meet.
     fn meet(&self, other: &Self) -> Self {
         let mut both = self.clone();
+        // In the order of `other`, so that nothing new leaves what is known there as it was.
+        both.may.clone_from(&other.may);
+        for (&pointer, places) in &self.may {
+            add_places(both.may.entry(pointer).or_default(), places.iter().cloned());
+        }
         both.targets
             .retain(|pointer, target| other.targets.get(pointer) == Some(target));
         both.exposed.extend(&other.exposed);
