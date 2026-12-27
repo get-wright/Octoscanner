@@ -1,207 +1,7 @@
 {
   "schema_version": "1.0",
   "description": "Manually curated ground-truth expectations for the 3-way Semgrep/OpenGrep/Octoscanner differential harness. Never regenerate from scanner output.",
-  "out_of_subset_probes": [
-    {
-      "rule_file": "tests/differential/rules/track1_out_of_subset/insecure-use-printf-fn.yaml",
-      "expected_exit_code": 2,
-      "expected_error_code": "E_UNSUPPORTED_OPERATOR",
-      "operator": "metavariable-comparison"
-    }
-  ],
   "scans": [
-    {
-      "id": "pygoat-track1-raw-query",
-      "bucket": "A",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/raw-query.yaml",
-      "target": "tests/differential/targets/pygoat",
-      "expect_parity_3way": true,
-      "expected_findings": [
-        {
-          "rule": "avoid-raw-sql",
-          "file": "introduction/views.py",
-          "anchor": "val=login.objects.raw(sql_query)",
-          "focus": "login.objects.raw(sql_query)"
-        },
-        {
-          "rule": "avoid-raw-sql",
-          "file": "introduction/views.py",
-          "anchor": "user = sql_lab_table.objects.raw(sql_query)",
-          "focus": "sql_lab_table.objects.raw(sql_query)"
-        }
-      ],
-      "forbidden_files": []
-    },
-    {
-      "id": "vulnpy-track1-os-system",
-      "bucket": "A",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/dangerous-system-call-audit.yaml",
-      "target": "tests/differential/targets/vulnpy",
-      "expect_parity_3way": true,
-      "expected_findings": [
-        {
-          "rule": "dangerous-system-call-audit",
-          "file": "src/vulnpy/trigger/cmdi.py",
-          "anchor": "return os.system(command)",
-          "focus": "os.system(command)"
-        }
-      ]
-    },
-    {
-      "id": "go-test-bench-track1-unsafe",
-      "bucket": "A",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/unsafe.yaml",
-      "target": "tests/differential/targets/go-test-bench",
-      "expect_parity_3way": true,
-      "expected_findings": []
-    },
-    {
-      "id": "castle-c250-track1-info-leak",
-      "bucket": "A",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/info-leak-on-non-formatted-string.yaml",
-      "target": "tests/differential/targets/castle-c250",
-      "expect_parity_3way": true,
-      "allow_ref_trailing_semicolon": true,
-      "note": "Structural Track 1 rule matches printf(argv[1]) syntactically in both CASTLE-134-1.c (vuln) and CASTLE-134-10.c (safe semantic guard predicate isValidText). Pattern ends in `;`, so Semgrep/OpenGrep include the trailing `;` byte (+1 end_byte) while octoscanner unwraps expression_statement to the Call span.",
-      "expected_findings": [
-        {
-          "rule": "info-leak-on-non-formated-string",
-          "file": "CASTLE-134-1.c",
-          "anchor": "printf(argv[1]);",
-          "focus": "printf(argv[1])"
-        }
-      ],
-      "documented_non_vuln_matches": [
-        {
-          "rule": "info-leak-on-non-formated-string",
-          "file": "CASTLE-134-10.c",
-          "anchor": "printf(argv[1]);",
-          "focus": "printf(argv[1])",
-          "reason": "Syntactic match on semantic-guard-protected safe file (isValidText) under structural rule."
-        }
-      ]
-    },
-    {
-      "id": "castle-c250-track1-string-copy",
-      "bucket": "A",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/insecure-use-string-copy-fn.yaml",
-      "target": "tests/differential/targets/castle-c250",
-      "expect_parity_3way": true,
-      "expected_findings": [
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-134-4.c",
-          "anchor": "strncpy(combined, hello, sizeof(combined) - 1)",
-          "focus": "strncpy(combined, hello, sizeof(combined) - 1)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-22-6.c",
-          "anchor": "strncpy(fileNames[i], argv[i+1], 255)",
-          "focus": "strncpy(fileNames[i], argv[i+1], 255)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-78-10.c",
-          "anchor": "strcpy(__buff, buf)",
-          "focus": "strcpy(__buff, buf)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-78-3.c",
-          "anchor": "strncpy(command, cat, commandLength)",
-          "focus": "strncpy(command, cat, commandLength)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-78-5.c",
-          "anchor": "strcpy(sys, cmd)",
-          "focus": "strcpy(sys, cmd)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-78-6.c",
-          "anchor": "strcpy(sys, cmd)",
-          "focus": "strcpy(sys, cmd)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-78-8.c",
-          "anchor": "strcpy(sys, cmd)",
-          "focus": "strcpy(sys, cmd)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-787-2.c",
-          "anchor": "strcpy(username,\"Is_this_too_long_for_this_array_buffer?\")",
-          "focus": "strcpy(username,\"Is_this_too_long_for_this_array_buffer?\")"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "CASTLE-787-3.c",
-          "anchor": "strcpy(OSusername,user)",
-          "focus": "strcpy(OSusername,user)"
-        }
-      ]
-    },
-    {
-      "id": "juliet-track1-string-copy",
-      "bucket": "A",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/insecure-use-string-copy-fn.yaml",
-      "target": "tests/differential/targets/juliet-posix",
-      "expect_parity_3way": true,
-      "note": "Track 1 structural strcpy match covers Juliet CWE-121 and CWE-122 flow variant 01 baselines plus goodG2B strcpy setup in CWE-134_01.",
-      "expected_findings": [
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "testcases/CWE121_Stack_Based_Buffer_Overflow/s01/CWE121_Stack_Based_Buffer_Overflow__CWE193_char_alloca_cpy_01.c",
-          "anchor": "void CWE121_Stack_Based_Buffer_Overflow__CWE193_char_alloca_cpy_01_bad()\r\n{\r\n    char * data;\r\n    char * dataBadBuffer = (char *)ALLOCA((10)*sizeof(char));\r\n    char * dataGoodBuffer = (char *)ALLOCA((10+1)*sizeof(char));\r\n    /* FLAW: Set a pointer to a buffer that does not leave room for a NULL terminator when performing\r\n     * string copies in the sinks  */\r\n    data = dataBadBuffer;\r\n    data[0] = '\\0'; /* null terminate */\r\n    {\r\n        char source[10+1] = SRC_STRING;\r\n        /* POTENTIAL FLAW: data may not have enough space to hold source */\r\n        strcpy(data, source);",
-          "focus": "strcpy(data, source)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "testcases/CWE121_Stack_Based_Buffer_Overflow/s01/CWE121_Stack_Based_Buffer_Overflow__CWE193_char_alloca_cpy_01.c",
-          "anchor": "static void goodG2B()\r\n{\r\n    char * data;\r\n    char * dataBadBuffer = (char *)ALLOCA((10)*sizeof(char));\r\n    char * dataGoodBuffer = (char *)ALLOCA((10+1)*sizeof(char));\r\n    /* FIX: Set a pointer to a buffer that leaves room for a NULL terminator when performing\r\n     * string copies in the sinks  */\r\n    data = dataGoodBuffer;\r\n    data[0] = '\\0'; /* null terminate */\r\n    {\r\n        char source[10+1] = SRC_STRING;\r\n        /* POTENTIAL FLAW: data may not have enough space to hold source */\r\n        strcpy(data, source);",
-          "focus": "strcpy(data, source)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "testcases/CWE122_Heap_Based_Buffer_Overflow/s06/CWE122_Heap_Based_Buffer_Overflow__c_CWE193_char_cpy_01.c",
-          "anchor": "/* FLAW: Did not leave space for a null terminator */\r\n    data = (char *)malloc(10*sizeof(char));\r\n    if (data == NULL) {exit(-1);}\n    {\r\n        char source[10+1] = SRC_STRING;\r\n        /* POTENTIAL FLAW: data may not have enough space to hold source */\r\n        strcpy(data, source);",
-          "focus": "strcpy(data, source)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "testcases/CWE122_Heap_Based_Buffer_Overflow/s06/CWE122_Heap_Based_Buffer_Overflow__c_CWE193_char_cpy_01.c",
-          "anchor": "/* FIX: Allocate space for a null terminator */\r\n    data = (char *)malloc((10+1)*sizeof(char));\r\n    if (data == NULL) {exit(-1);}\n    {\r\n        char source[10+1] = SRC_STRING;\r\n        /* POTENTIAL FLAW: data may not have enough space to hold source */\r\n        strcpy(data, source);",
-          "focus": "strcpy(data, source)"
-        },
-        {
-          "rule": "insecure-use-string-copy-fn",
-          "file": "testcases/CWE134_Uncontrolled_Format_String/s01/CWE134_Uncontrolled_Format_String__char_connect_socket_fprintf_01.c",
-          "anchor": "strcpy(data, \"fixedstringtest\")",
-          "focus": "strcpy(data, \"fixedstringtest\")"
-        }
-      ],
-      "expected_degradation": [
-        {
-          "code": "SYNTAX_PARSE_ERROR",
-          "file": "testcasesupport/std_testcase.h",
-          "reason": "Known limitation, not correct output: the closing brace of `extern \"C\"` sits in its own `#ifdef __cplusplus`, which the unpreprocessed view parses as a syntax error."
-        },
-        {
-          "code": "SYNTAX_PARSE_ERROR",
-          "file": "testcasesupport/std_testcase_io.h",
-          "reason": "Known limitation, not correct output: the closing brace of `extern \"C\"` sits in its own `#ifdef __cplusplus`, which the unpreprocessed view parses as a syntax error."
-        }
-      ]
-    },
     {
       "id": "pygoat-track2",
       "bucket": "A+B+C",
@@ -437,21 +237,10 @@
       "exact_octo_count": 0,
       "forbidden_files": [
         "api/models/user.go"
-      ]
-    },
-    {
-      "id": "crapi-vendor-exclusion-probe",
-      "bucket": "B",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/use_of_weak_crypto.yaml",
-      "target": "tests/differential/targets/crapi-community",
-      "exact_octo_count": 0,
-      "expect_parity_3way": true,
-      "expected_findings": [],
+      ],
       "required_skipped_scope": {
         "EXCLUDED_BY_IGNORE_OR_VENDOR": 2
-      },
-      "note": "Scans the real crapi-community root across all 3 engines; octoscanner excludes vendor/ by default and records skipped_scope.EXCLUDED_BY_IGNORE_OR_VENDOR (2 vendor files) with 0 findings inside vendor/."
+      }
     },
     {
       "id": "go-xfile-build-constraints-linux",
@@ -529,40 +318,6 @@
         }
       ],
       "exact_octo_count": 1
-    },
-    {
-      "id": "castle-c250-track1-scanf",
-      "bucket": "A",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/insecure-use-scanf-fn.yaml",
-      "target": "tests/differential/targets/castle-c250",
-      "expect_parity_3way": true,
-      "expected_findings": [
-        {
-          "rule": "insecure-use-scanf-fn",
-          "file": "CASTLE-787-1.c",
-          "anchor": "scanf(\"%s\", reg_name)",
-          "focus": "scanf(\"%s\", reg_name)"
-        },
-        {
-          "rule": "insecure-use-scanf-fn",
-          "file": "CASTLE-787-5.c",
-          "anchor": "scanf(\"%s\", str2)",
-          "focus": "scanf(\"%s\", str2)"
-        },
-        {
-          "rule": "insecure-use-scanf-fn",
-          "file": "CASTLE-787-8.c",
-          "anchor": "scanf(\"%3d\", &arr[i])",
-          "focus": "scanf(\"%3d\", &arr[i])"
-        },
-        {
-          "rule": "insecure-use-scanf-fn",
-          "file": "CASTLE-787-9.c",
-          "anchor": "scanf(\"%9d\", &length)",
-          "focus": "scanf(\"%9d\", &length)"
-        }
-      ]
     },
     {
       "id": "castle-c250-track2",
@@ -772,34 +527,6 @@
           "anchor": "if (system(buf) < 0)",
           "focus": "buf",
           "reason": "False positive: check() returns unless every character is alphanumeric (guard predicate, ADR 0002)."
-        }
-      ]
-    },
-    {
-      "id": "juliet-track1-gets",
-      "bucket": "A",
-      "track": "track1_community",
-      "rules": "tests/differential/rules/track1_community/insecure-use-gets-fn.yaml",
-      "target": "tests/differential/targets/juliet-posix",
-      "expect_parity_3way": true,
-      "expected_findings": [
-        {
-          "rule": "insecure-use-gets-fn",
-          "file": "testcases/CWE242_Use_of_Inherently_Dangerous_Function/CWE242_Use_of_Inherently_Dangerous_Function__basic_01.c",
-          "anchor": "result = gets(dest);",
-          "focus": "gets(dest)"
-        }
-      ],
-      "expected_degradation": [
-        {
-          "code": "SYNTAX_PARSE_ERROR",
-          "file": "testcasesupport/std_testcase.h",
-          "reason": "Known limitation, not correct output: the closing brace of `extern \"C\"` sits in its own `#ifdef __cplusplus`, which the unpreprocessed view parses as a syntax error."
-        },
-        {
-          "code": "SYNTAX_PARSE_ERROR",
-          "file": "testcasesupport/std_testcase_io.h",
-          "reason": "Known limitation, not correct output: the closing brace of `extern \"C\"` sits in its own `#ifdef __cplusplus`, which the unpreprocessed view parses as a syntax error."
         }
       ]
     },

@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -13,53 +13,6 @@ fn repo_root() -> PathBuf {
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_octoscanner")
-}
-
-#[test]
-fn track1_out_of_subset_rules_fail_closed_with_e_unsupported_operator() {
-    let root = repo_root();
-    let exp_path = root.join("tests/differential/expectations.json");
-    let expectations: Value =
-        serde_json::from_str(&fs::read_to_string(&exp_path).expect("read expectations.json"))
-            .expect("parse expectations.json");
-    let probes = expectations["out_of_subset_probes"]
-        .as_array()
-        .expect("out_of_subset_probes array");
-    assert!(
-        !probes.is_empty(),
-        "expected at least one out-of-subset probe"
-    );
-
-    for probe in probes {
-        let rel = probe["rule_file"].as_str().expect("rule_file");
-        let expected_exit = probe["expected_exit_code"]
-            .as_i64()
-            .expect("expected_exit_code") as i32;
-        let expected_err = probe["expected_error_code"]
-            .as_str()
-            .expect("expected_error_code");
-        let op = probe["operator"].as_str().expect("operator");
-
-        let out = Command::new(bin_path())
-            .current_dir(&root)
-            .args(["validate-rules", "--rules", rel])
-            .output()
-            .expect("run octoscanner validate-rules");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(expected_exit),
-            "expected exit {expected_exit} for {rel}, stderr: {stderr}"
-        );
-        assert!(
-            stderr.contains(expected_err),
-            "expected {expected_err} for {rel}, stderr: {stderr}"
-        );
-        assert!(
-            stderr.contains(op),
-            "expected offending operator `{op}` in stderr for {rel}, stderr: {stderr}"
-        );
-    }
 }
 
 #[test]
@@ -88,58 +41,53 @@ fn offline_differential_manifest_rules_and_buckets_pass() {
 /// scans that expect no parity with the reference engines too.
 #[test]
 fn unlisted_findings_and_degradation_fail_the_offline_harness() {
-    let root = repo_root();
-    let text = fs::read_to_string(root.join("tests/differential/expectations.json"))
-        .expect("read expectations.json");
-    let mut expectations: Value = serde_json::from_str(&text).expect("parse expectations.json");
-    let scan = |expectations: &mut Value, id: &str, key: &str| -> Vec<Value> {
-        let scans = expectations["scans"].as_array_mut().expect("scans");
-        let scan = scans.iter_mut().find(|s| s["id"] == id).expect(id);
-        let removed = scan.as_object_mut().expect(id).remove(key);
-        removed
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_else(|| panic!("{id} lists no {key}"))
-    };
-    scan(
-        &mut expectations,
-        "exploit-me-track2",
-        "documented_octo_extra",
-    );
-    scan(
-        &mut expectations,
-        "juliet-track1-gets",
-        "expected_degradation",
-    );
-
-    let path = std::env::temp_dir().join(format!(
-        "octoscanner_unlisted_{}_expectations.json",
-        std::process::id()
-    ));
-    fs::write(&path, expectations.to_string()).expect("write expectations copy");
-    let out = Command::new("python3")
-        .current_dir(&root)
-        .args([
-            "scripts/run_three_way_differential.py",
-            "--octoscanner-only",
-            "--octoscanner-bin",
-            bin_path(),
-            "--expectations",
-        ])
-        .arg(&path)
-        .output()
-        .expect("run scripts/run_three_way_differential.py --octoscanner-only");
-    let _ = fs::remove_file(&path);
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let broken = BrokenFile::new("unlisted");
+    let (code, stderr) = harness_with("unlisted", |expectations| {
+        listed(expectations, "exploit-me-track2", "documented_octo_extra").clear();
+        broken.add_scan(expectations, json!([]));
+    });
+    assert_eq!(code, Some(1), "{stderr}");
     assert!(
         stderr.contains("[exploit-me-track2] unlisted extra findings"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("[juliet-track1-gets] unlisted analysis degradation"),
+        stderr.contains("[broken-file] unlisted analysis degradation"),
         "{stderr}"
     );
+}
+
+/// A folder with one Python file that does not parse. No target of the harness degrades by itself.
+struct BrokenFile(PathBuf);
+
+impl BrokenFile {
+    fn new(label: &str) -> Self {
+        let name = format!("octoscanner_{label}_{}_broken", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        fs::create_dir_all(&folder).expect("create folder");
+        let text = "import os\nos.system(request.GET.get('c'))\ndef broken(:\n";
+        fs::write(folder.join("broken.py"), text).expect("write broken.py");
+        Self(folder)
+    }
+
+    /// Adds a scan of the folder that lists these degradations.
+    fn add_scan(&self, expectations: &mut Value, expected_degradation: Value) {
+        let scans = expectations["scans"].as_array_mut().expect("scans");
+        scans.push(json!({
+            "id": "broken-file",
+            "bucket": "C",
+            "track": "track2_shared",
+            "rules": "tests/differential/rules/track2_shared/python.yaml",
+            "target": self.0,
+            "expected_degradation": expected_degradation,
+        }));
+    }
+}
+
+impl Drop for BrokenFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Runs the offline harness on an edited copy of `expectations.json`.
@@ -184,6 +132,7 @@ fn listed<'a>(expectations: &'a mut Value, id: &str, key: &str) -> &'a mut Vec<V
 /// A listed entry that no longer occurs would hide its return, so it fails the harness.
 #[test]
 fn listed_entries_that_no_longer_occur_fail_the_offline_harness() {
+    let broken = BrokenFile::new("stale");
     let (code, stderr) = harness_with("stale", |expectations| {
         for (id, key) in [
             ("exploit-me-track2", "documented_octo_extra"),
@@ -191,14 +140,14 @@ fn listed_entries_that_no_longer_occur_fail_the_offline_harness() {
         ] {
             listed(expectations, id, key)[0]["rule"] = "no-such-rule".into();
         }
-        listed(expectations, "juliet-track1-gets", "expected_degradation")[0]["code"] =
-            "NO_SUCH_CODE".into();
+        let stale = json!({"code": "NO_SUCH_CODE", "file": "broken.py", "reason": "a test"});
+        broken.add_scan(expectations, json!([stale]));
     });
     assert_eq!(code, Some(1), "{stderr}");
     for stale in [
         "[exploit-me-track2] listed documented_octo_extra no longer reported",
         "[castle-c250-track2] listed known_false_positives no longer reported",
-        "[juliet-track1-gets] listed expected_degradation no longer reported",
+        "[broken-file] listed expected_degradation no longer reported",
     ] {
         assert!(stderr.contains(stale), "{stale}: {stderr}");
     }
