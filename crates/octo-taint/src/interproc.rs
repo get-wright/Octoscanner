@@ -13,7 +13,7 @@ use crate::call::{
 use crate::env::{Change, Env, Value};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
-use crate::models::LibraryModelCatalog;
+use crate::models::{LibraryCallModel, LibraryModelCatalog};
 use crate::path::{
     MAYBE_RESULT_FIELD, RESULT_FIELD, any_depth, covers, fold_repeats, has_repeat, is_any_depth,
     is_beside_whole, is_result, is_step_further, join_walks, push_step, result, walks_cycle, widen,
@@ -22,9 +22,10 @@ use crate::solver::{TaintLimits, TaintTraceStep};
 use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
-    FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode,
-    IncompleteSiteKey, Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch, RuleId, Rval,
-    RvalKind, SelfArgs, SymbolId, TempId, Terminator, TraceStepKind, VarBase, is_result_number,
+    FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
+    IncompleteCode, IncompleteSiteKey, Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch,
+    RuleId, Rval, RvalKind, SelfArgs, SymbolId, TempId, Terminator, TraceStepKind, VarBase,
+    is_result_number,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -4014,6 +4015,25 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
+    /// Writes what `given`, the arguments after the first, hold into the buffer that a function
+    /// of this model fills with them.
+    fn fill_from_arguments(
+        &mut self,
+        instr: IlNodeId,
+        model: LibraryCallModel,
+        call: &CallInstr,
+        given: &[SymShape],
+        env: &mut SymEnv,
+    ) {
+        for buffer in self.library.filled_first_argument(instr, model, call) {
+            let mut src_shape = SymShape::bot();
+            for shape in given {
+                src_shape.join(shape, self.max_shape_depth, self.depth_exceeded);
+            }
+            self.fill_buffer(&buffer, src_shape, env);
+        }
+    }
+
     /// Adds `added` to what `base` holds at `offsets`.
     fn add_to(&mut self, base: VarBase, offsets: &[LvalOffset], added: SymShape, env: &mut SymEnv) {
         env.update(base, |value| {
@@ -4632,7 +4652,7 @@ impl<'a> InterprocTransferCtx<'a> {
                 let kwargs = &call.kwargs;
                 let recv_shape = receiver.as_ref().map(|r| self.eval_rval(r, env));
                 // `f(g())` passes all results of `g`.
-                let mut arg_shapes: Vec<SymShape> = args
+                let arg_shapes: Vec<SymShape> = args
                     .iter()
                     .map(|a| {
                         let value = self.eval_rval(a, env);
@@ -5051,17 +5071,25 @@ impl<'a> InterprocTransferCtx<'a> {
                 // else conservative receiver + args + kwargs -> return propagation.
                 let call_model = self.library.model(instr.id, call);
 
-                // A model of a function says all that it does. If nothing uses the result, the
-                // arguments are only needed for what it writes, and the old value of the buffer,
-                // the first of them, is let go so that the buffer can be written where it is.
-                let only_writes = dst.is_none() && call_model.is_some_and(|m| !m.mutates_receiver);
+                // A model of a function says all that it does. If nothing uses the result, writing
+                // the buffer is all that is left. Values share their taint sets, and a set is
+                // copied when a value that shares it is written: what the buffer held, the first
+                // argument, is let go before the write, or the write would copy it.
+                if dst.is_none()
+                    && let Some(model) = call_model
+                    && !model.mutates_receiver
+                {
+                    let given: Vec<SymShape> = arg_shapes.into_iter().skip(1).collect();
+                    self.fill_from_arguments(instr.id, model, call, &given, env);
+                    return;
+                }
+
                 let mut arg_shape = SymShape::bot();
-                if !only_writes {
-                    for s in arg_shapes.iter().chain(&kwarg_shapes) {
-                        arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
-                    }
-                } else if let Some(buffer) = arg_shapes.first_mut() {
-                    *buffer = SymShape::bot();
+                for s in &arg_shapes {
+                    arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
+                }
+                for s in &kwarg_shapes {
+                    arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
                 }
 
                 if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call))
@@ -5091,14 +5119,9 @@ impl<'a> InterprocTransferCtx<'a> {
                     });
                 }
 
-                let filled =
-                    call_model.map(|m| self.library.filled_first_argument(instr.id, m, call));
-                for buffer in filled.into_iter().flatten() {
-                    let mut src_shape = SymShape::bot();
-                    for ash in &arg_shapes[1..] {
-                        src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
-                    }
-                    self.fill_buffer(&buffer, src_shape, env);
+                if let Some(model) = call_model {
+                    let given = arg_shapes.get(1..).unwrap_or_default();
+                    self.fill_from_arguments(instr.id, model, call, given, env);
                 }
 
                 let is_builtin =
