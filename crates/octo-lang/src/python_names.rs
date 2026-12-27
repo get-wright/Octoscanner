@@ -5,7 +5,8 @@
 //! the statements are followed in order, so `f = None` after `from a import f` ends the import,
 //! while an import in one branch leaves a name that may be either. A function body runs later:
 //! it sees the module as it is in the end, and every value the functions around it ever give a
-//! name.
+//! name. One that a call may have run while the module loads also gets, beside that, what a name
+//! of the module was before a statement replaced it.
 //!
 //! The same walk finds where a parameter may still have the default value it is defined with. An
 //! inner function cannot find that where it was replaced before the function was created.
@@ -13,7 +14,8 @@
 use crate::ParseLimits;
 use crate::chain::subtree;
 use crate::names::{
-    Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, OfClass, ResolvedNames, Star,
+    Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, OfClass, OlderName, ResolvedNames,
+    Star,
 };
 use crate::python_cfg::{assigns, is_annotation, is_filled_literal};
 use crate::python_index::{
@@ -25,6 +27,7 @@ use octo_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -237,6 +240,13 @@ impl Binding<'_> {
     }
 }
 
+/// What a name of the module was until a statement replaced it.
+struct Older {
+    /// How many functions of `later` a call may have run by then.
+    functions: usize,
+    was: Values,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum ScopeKind {
     Module,
@@ -408,11 +418,12 @@ struct Resolver<'a> {
     scopes: Vec<Scope>,
     /// Functions to follow when the module's own statements are done.
     later: Vec<Later<'a>>,
-    /// How many functions of `later` the module had at its last call. It can have run no other.
-    run_by_calls: usize,
-    /// For each name of the module that a statement replaced after such a call: what it was, each
-    /// with the `run_by_calls` of that time, in that order.
-    replaced: FxHashMap<usize, Vec<(usize, Values)>>,
+    /// While the module's own statements are followed, how many functions of `later` there were
+    /// at its last call.
+    functions_at_call: usize,
+    /// What names of the module were until a statement replaced them after such a call, in the
+    /// order of the statements. After the module, each has what all later ones have as well.
+    older: FxHashMap<usize, Vec<Older>>,
     /// The function of `later` that is being followed.
     following: Option<usize>,
     names: ImportedNamesBuilder,
@@ -443,8 +454,8 @@ pub(crate) fn resolve(
         statements: FxHashMap::default(),
         scopes: Vec::new(),
         later: Vec::new(),
-        run_by_calls: 0,
-        replaced: FxHashMap::default(),
+        functions_at_call: 0,
+        older: FxHashMap::default(),
         following: None,
         names: ImportedNamesBuilder::default(),
         uses: BTreeMap::new(),
@@ -471,10 +482,9 @@ pub(crate) fn resolve(
         let names = 0..resolver.tracked.len();
         let held = names.filter_map(|at| resolver.held_as(at, resolver.lookup(at)));
         resolver.meanings.of_module = held.collect();
-        // Each now holds what the name was before any later replacement as well.
-        for seen in resolver.replaced.values_mut() {
-            for next in (1..seen.len()).rev() {
-                seen[next - 1].1 = seen[next - 1].1.join(seen[next].1);
+        for older in resolver.older.values_mut() {
+            for next in (1..older.len()).rev() {
+                older[next - 1].was = older[next - 1].was.join(older[next].was);
             }
         }
         for (number, function) in std::mem::take(&mut resolver.later).into_iter().enumerate() {
@@ -1106,11 +1116,7 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             is_global |= scope.globals.contains(&at);
-            let mut now = scope.now.get(at);
-            if scope.kind == ScopeKind::Module {
-                now = self.with_replaced(at, now);
-            }
-            let (now, ever) = (now.bound(), scope.ever.get(at));
+            let (now, ever) = (scope.now.get(at).bound(), scope.ever.get(at));
             if current && scope.controls.contains(&at) {
                 return Some((scope, now));
             }
@@ -1137,15 +1143,16 @@ impl<'a> Resolver<'a> {
         None
     }
 
-    /// A function of the module may run while it loads, before a statement replaces what it uses:
-    /// adds to `now`, what a name of the module is at its end, what it was then.
-    fn with_replaced(&self, at: usize, now: Values) -> Values {
-        let was = self.following.zip(self.replaced.get(&at));
-        let was = was.and_then(|(number, was)| {
-            // The function must have been there at the call.
-            was.get(was.partition_point(|&(run_by_calls, _)| run_by_calls <= number))
-        });
-        was.map_or(now, |&(_, values)| now.join(values))
+    /// What the name of the module `at` also was when the function that is followed may have run.
+    fn older(&self, at: usize) -> Option<Values> {
+        let number = self.following?;
+        let older = self.older.get(&at)?;
+        self.find(at)
+            .filter(|(scope, _)| scope.kind == ScopeKind::Module)?;
+        // The function must have been there at the call.
+        let first = older.partition_point(|older| older.functions <= number);
+        let was = older.get(first)?.was.bound();
+        was.is_bound().then_some(was)
     }
 
     /// Whether the name that `binding` binds may be that import already, perhaps in another
@@ -1167,31 +1174,36 @@ impl<'a> Resolver<'a> {
     fn bind_all(&mut self, bindings: &[Binding<'a>]) {
         for binding in bindings {
             if let Some(change) = self.change(binding) {
-                self.note_replaced(change);
-                self.scope().now.change(change, |_, after| after);
+                self.replace(change);
             }
         }
     }
 
-    /// Called before `change` replaces what a name may be.
-    fn note_replaced(&mut self, change: Change) {
+    /// Makes `change` in the scope, and keeps what a function may have seen before it.
+    fn replace(&mut self, change: Change) {
+        self.keep_older(match change {
+            Change::Name(at, _) => at..at + 1,
+            // An `import *` may replace any name.
+            Change::Star(_) => 0..self.tracked.len(),
+        });
+        self.scope().now.change(change, |_, after| after);
+    }
+
+    /// Called before the module no longer has what these names are now.
+    fn keep_older(&mut self, names: Range<usize>) {
         let [module] = &self.scopes[..] else {
             return;
         };
-        if self.run_by_calls == 0 {
+        let functions = self.functions_at_call;
+        if functions == 0 {
             return;
         }
-        let names = match change {
-            Change::Name(at, _) => vec![at],
-            // An `import *` may replace any name.
-            Change::Star(_) => module.now.named.keys().copied().collect(),
-        };
         for at in names {
             let was = module.now.get(at);
-            let seen = self.replaced.entry(at).or_default();
-            match seen.last_mut() {
-                Some((by, values)) if *by == self.run_by_calls => *values = values.join(was),
-                _ => seen.push((self.run_by_calls, was)),
+            let older = self.older.entry(at).or_default();
+            match older.last_mut() {
+                Some(last) if last.functions == functions => last.was = last.was.join(was),
+                _ => older.push(Older { functions, was }),
             }
         }
     }
@@ -1239,7 +1251,7 @@ impl<'a> Resolver<'a> {
             // A function of the module may run here. A decorator is called without a `Call`.
             AstNodeKind::Call | AstNodeKind::Decorated => {
                 self.walk_all(children);
-                self.run_by_calls = self.later.len();
+                self.functions_at_call = self.later.len();
             }
             // Only what an attribute is read from is a name here.
             AstNodeKind::Attribute => self.walk_all(children.get(..1).unwrap_or_default()),
@@ -1263,6 +1275,10 @@ impl<'a> Resolver<'a> {
                 );
                 if node.kind != AstNodeKind::ControlJump {
                     self.walk_all(children);
+                }
+                if node.kind == AstNodeKind::Raise {
+                    // What a function that was called on this way saw is lost with it.
+                    self.keep_older(0..self.tracked.len());
                 }
                 if ends {
                     // Nothing after this in the block runs, so it adds nothing where paths meet.
@@ -1314,9 +1330,8 @@ impl<'a> Resolver<'a> {
                     _ => Values::default(),
                 };
                 for name in names {
-                    if let Some(change @ Change::Name(at, _)) = self.change(&name) {
-                        self.note_replaced(change);
-                        self.scope().now.set(at, gone);
+                    if let Some(Change::Name(at, _)) = self.change(&name) {
+                        self.replace(Change::Name(at, gone));
                     }
                 }
             }
@@ -1806,6 +1821,9 @@ impl<'a> Resolver<'a> {
             self.meanings.values.insert(id, held);
         }
         let meaning = self.meaning(at, values);
+        if let Some(was) = self.older(at).filter(|&was| was != values) {
+            self.use_older(id, at, was, &meaning);
+        }
         if meaning.imports.is_empty() {
             return;
         }
@@ -1842,6 +1860,30 @@ impl<'a> Resolver<'a> {
         {
             known.insert(attributes.into());
         }
+    }
+
+    /// Records what the name at `id` also was, beside what it `is`.
+    fn use_older(&mut self, id: AstNodeId, at: usize, was: Values, is: &Meaning) {
+        let meaning = self.meaning(at, was);
+        let known = is.names(self.targets, name_alone);
+        for mut name in meaning.names(self.targets, name_alone) {
+            if !known.iter().any(|known| known.text == name.text) {
+                // It may be what the name is at the end instead, so it makes nothing sure.
+                name.or_own = true;
+                let name = self.names.intern(&name);
+                self.names.insert(id, name);
+            }
+        }
+        let meaning = (!meaning.imports.is_empty()).then(|| Arc::new(meaning));
+        if let Some(meaning) = &meaning {
+            let attributes = self.uses.entry(Arc::clone(meaning)).or_default();
+            attributes.insert("".into());
+        }
+        let held = self.held_by(at, was).unwrap_or_else(|| Held {
+            values: Vec::new(),
+            other: was.named & OTHER != 0,
+        });
+        self.meanings.older.insert(id, OlderName { meaning, held });
     }
 
     /// Which values the name `at` may hold; `None` if it holds none that is written as a name.

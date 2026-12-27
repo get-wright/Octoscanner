@@ -913,7 +913,9 @@ impl<'a> CalleeNames<'a> {
         };
         origin_ast.is_some_and(|callee| {
             let first = self.first(callee);
-            self.meanings.imports.contains_key(&first) || self.meanings.values.contains_key(&first)
+            self.meanings.imports.contains_key(&first)
+                || self.meanings.values.contains_key(&first)
+                || self.meanings.older.contains_key(&first)
         })
     }
 
@@ -954,13 +956,25 @@ impl<'a> CalleeNames<'a> {
                 values: Vec::new(),
                 object: None,
                 wrapper: None,
+                older: None,
             };
         };
         let mut name = self.without_values(first, text);
+        name.older = self.older_name(first, text).map(Arc::new);
         if let Some(held) = self.meanings.values.get(&first) {
             (name.values, name.is_own) = self.values(held, attributes_of(text));
         }
         name
+    }
+
+    /// The name `text`, which starts at `first`, by what it also was when the module loaded, if
+    /// that is anything that can be called.
+    fn older_name(&self, first: AstNodeId, text: &str) -> Option<DottedName> {
+        let older = self.meanings.older.get(&first)?;
+        let mut name = self.without_values(first, text);
+        name.meaning.clone_from(&older.meaning);
+        (name.values, name.is_own) = self.values(&older.held, attributes_of(text));
+        (name.is_own || !name.values.is_empty() || name.meaning.is_some()).then_some(name)
     }
 
     /// The name `text`, which starts at `first`, without what assignments say about it.
@@ -976,6 +990,7 @@ impl<'a> CalleeNames<'a> {
             values: Vec::new(),
             object: self.symbols.symbol_for_node(first),
             wrapper: None,
+            older: None,
         }
     }
 
@@ -1074,6 +1089,7 @@ impl<'a> CalleeNames<'a> {
                 values,
                 object: None,
                 wrapper: None,
+                older: None,
             };
             (name.text.clone(), name)
         });
@@ -1663,7 +1679,12 @@ fn resolve_file_calls_with_resolver(
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let inner = inner.remove(&site_key).map(|site| site.resolution);
-            let (resolution, self_args) = resolve_call(&call_ctx, call, inner, resolver);
+            let mut resolved = resolve_call(&call_ctx, call, inner, resolver);
+            if let Some(older) = older_call(call) {
+                let older = resolve_call(&call_ctx, &older, None, resolver);
+                resolved = add_older(&call_ctx, call, resolved, older, resolver);
+            }
+            let (resolution, self_args) = resolved;
             out_sites.push((
                 site_key,
                 CallSiteMeta {
@@ -2462,6 +2483,51 @@ fn join_resolutions(
             certain: false,
         }
     };
+    (resolution, self_args.into())
+}
+
+/// The call by what its names also were when the module loaded, if they were anything else.
+fn older_call(call: &PyCallHint) -> Option<PyCallHint> {
+    let older = |name: &Option<Arc<DottedName>>| name.as_ref()?.older.clone();
+    let (callee, receiver) = (older(&call.callee_name), older(&call.receiver_dotted));
+    (callee.is_some() || receiver.is_some()).then(|| PyCallHint {
+        callee_name: callee.or_else(|| call.callee_name.clone()),
+        receiver_dotted: receiver.or_else(|| call.receiver_dotted.clone()),
+        ..call.clone()
+    })
+}
+
+/// A function of a module may run while the module loads, before a statement replaces what it
+/// uses: `older` is what a call may then run. It only adds to `now`, what the call runs by the
+/// names at the end. The targets of `now` stay and come first, which the limit on targets so keeps,
+/// those of `older` follow, and a call that may run something unknown still may.
+fn add_older(
+    ctx: &CallResolveCtx<'_>,
+    call: &PyCallHint,
+    (now, now_args): (CallResolution, SelfArgs),
+    (older, older_args): (CallResolution, SelfArgs),
+    resolver: &mut PyResolver<'_>,
+) -> (CallResolution, SelfArgs) {
+    let new = older.targets().iter().enumerate();
+    let new = new.filter(|(_, target)| !now.targets().contains(target));
+    let new: Vec<(FuncId, SelfArg)> = new.map(|(at, &t)| (t, older_args.of(at))).collect();
+    if new.is_empty() {
+        return (now, now_args);
+    }
+    let kept = now.targets().iter().enumerate();
+    let kept = kept.map(|(at, &target)| (target, now_args.of(at)));
+    let mut targets: Vec<(FuncId, SelfArg)> = kept.chain(new).collect();
+    if targets.len() > ctx.objects.max_poly {
+        targets.truncate(ctx.objects.max_poly);
+        let code = IncompleteCode::PolymorphicTargetBudgetExceeded;
+        report(call, code, resolver);
+    }
+    // It is surely project code only if both are.
+    let (mut resolution, _) = join_resolutions(false, &[(now, now_args), (older, older_args)]);
+    let (targets, self_args): (Vec<FuncId>, Vec<SelfArg>) = targets.into_iter().unzip();
+    if let Some(all) = resolution.targets_mut() {
+        *all = targets;
+    }
     (resolution, self_args.into())
 }
 

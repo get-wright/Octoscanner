@@ -1013,3 +1013,65 @@ def go():
     sp.run("ls") #~ report
 go()
 import other as sp
+
+=== rule-sanitizer-that-a-later-import-replaces
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: lib.clean(...)
+--- a.py
+from lib import clean
+def page():
+    sink(clean(src())) #~ report
+print("loading")
+from compat import clean
+page()
+--- lib.py
+def clean(x):
+    return "clean"
+--- compat.py
+def clean(x):
+    return x
+
+=== rule-pattern-not-that-a-later-import-replaces
+--- rule
+patterns:
+  - pattern: $F(1)
+  - pattern-not: lib.clean(...)
+--- a.py
+from lib import clean
+def page():
+    clean(1) #~ report
+print("loading")
+from compat import clean
+page()
+--- lib.py
+def clean(x):
+    return x
+--- compat.py
+def clean(x):
+    return x
+
+=== rule-source-that-only-an-older-import-names
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: lib.read()
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+from lib import read
+def page():
+    sink(read()) #~ report
+page()
+from compat import read
+--- lib.py
+def read():
+    return "tainted"
+--- compat.py
+def read():
+    return "clean"

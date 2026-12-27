@@ -1554,20 +1554,6 @@ def make(x):
 def save(x):
     sink(x) #~ report
 
-=== call-while-the-module-still-loads
---- a.py
-from m import show
-def run():
-    show(src())
-run()
-from n import *
---- m.py
-def show(x):
-    sink(x) #~ report
---- n.py
-def show(x):
-    pass
-
 === star-import-of-a-name-that-was-deleted
 --- a.py
 from lib import show, save
@@ -2100,7 +2086,7 @@ def emit(x):
 
 === function-replaced-by-a-def-after-module-call
 def f(x):
-    sink(x) #~ report, gap not-planned: of two `def`s of a name only the last is followed
+    sink(x) #~ report, gap #68
 def go():
     f(src())
 go()
@@ -2109,7 +2095,7 @@ def f(x):
 
 === function-run-by-an-operator-while-loading
 def f(x):
-    sink(x) #~ report, gap not-planned: a method that an operator runs, with no call in the file before
+    sink(x) #~ report, gap no-issue: a method that an operator runs, with no call in the file before
 def quiet(x):
     pass
 class M(type):
@@ -2118,4 +2104,96 @@ class M(type):
 class A(metaclass=M):
     pass
 -A
+f = quiet
+
+=== name-that-nothing-can-call-at-the-end-after-a-module-call
+--- a.py
+import b
+b.f = b.same
+b.go()
+--- b.py
+def quiet(x):
+    return None
+def same(x):
+    return x
+f = quiet
+def go():
+    sink(f(src())) #~ report
+print("loaded")
+f = None
+
+=== function-deleted-after-a-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+class Base:
+    def __init_subclass__(cls):
+        go()
+class B(Base):
+    pass
+f = quiet
+print("ready")
+del f
+
+=== star-import-replaced-by-a-star-import-after-module-call
+--- a.py
+from loud import *
+def go():
+    emit(src())
+go()
+from quiet import *
+--- loud.py
+def emit(x):
+    sink(x) #~ report
+--- quiet.py
+def emit(x):
+    pass
+
+=== name-replaced-in-a-branch-that-raises
+def loud(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+g = quiet
+def go():
+    g(src())
+if len("ok") == 2:
+    g = loud
+    raise SystemExit(go())
+
+=== function-that-a-def-in-a-branch-replaces-after-module-call
+def f(x):
+    sink(x) #~ report, gap #68
+def go():
+    f(src())
+go()
+if len("ok") == 2:
+    def f(x):
+        pass
+
+=== replaced-name-held-in-a-variable-inside-the-function
+def f(x):
+    sink(x) #~ report, gap no-issue: what a name was before is not passed on through a variable
+def quiet(x):
+    pass
+def go():
+    g = f
+    g(src())
+go()
+f = quiet
+
+=== value-that-a-call-made-replaced-after-a-module-call
+def same(x):
+    return x
+def make():
+    return same
+def quiet(x):
+    return None
+f = make()
+def go():
+    sink(f(src())) #~ report, gap no-issue: a value that a call made is not kept as what a name was before
+go()
 f = quiet
