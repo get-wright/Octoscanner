@@ -101,6 +101,46 @@ fn the_search_for_lost_taint_has_the_same_limit() {
     assert!(notes.iter().any(is_from_search), "{notes:?}");
 }
 
+/// The report of one file under a limit of so many KiB.
+fn scan_with_limit(kib: usize, code: &str) -> ScanReport {
+    let config = EngineConfig {
+        max_function_memory: kib * 1024,
+        ..EngineConfig::default()
+    };
+    let files = InMemoryWatchAdapter::from_files([("main.py", code)]);
+    let engine = WorkspaceEngine::initialize(config, &RULES, &files).unwrap();
+    engine.last_result().report.clone()
+}
+
+/// The call copies all origins for each of the 60 fields, but needs only one copy at a time. More
+/// than 16 fields of one parameter are not told apart.
+#[test]
+fn many_paths_to_a_sink_do_not_end_the_caller() {
+    let fields: Vec<_> = (0..60)
+        .map(|field| format!("q{}.x{field}", field % 4))
+        .collect();
+    let sources = ["src()"; 200].join(", ");
+    let code = format!(
+        "def many(q0, q1, q2, q3):\n    sink([{}])\ndef f(p):\n    a = [p, {sources}]\n    many(a, a, a, a)\n    sink(src())\n",
+        fields.join(", ")
+    );
+    let report = scan_with_limit(512, &code);
+    assert_eq!(ended_early(&report), [""; 0]);
+    assert_eq!(places(&report), [("main.py", 2), ("main.py", 6)]);
+}
+
+/// Each block has its own copy of all fields, also of those that are clean.
+#[test]
+fn fields_count() {
+    let fields: String = (0..200)
+        .map(|field| format!("    a.x{field} = \"k\"\n    if x:\n        g()\n"))
+        .collect();
+    let code = format!("def f(x):\n    a = src()\n    sink(a)\n{fields}    sink(a)\n");
+    let report = scan_with_limit(1024, &code);
+    assert_eq!(ended_early(&report), ["main.py"]);
+    assert_eq!(places(&report), [("main.py", 3)]);
+}
+
 /// How the same steps look in one language. `V` and `W` stand for variables and `N` for a number
 /// that no other step has, `MANY` for many sources.
 struct Language {
@@ -134,6 +174,7 @@ const LANGUAGES: [Language; 4] = [
             "    V = add(W)\n",
             "    V = keep(V, W)\n",
             "    def hN():\n        sink(V)\n    hN()\n",
+            "    V.xN = W\n",
         ],
         end: "    return a\n",
     },
@@ -155,6 +196,7 @@ const LANGUAGES: [Language; 4] = [
             "\tV = add(W)\n",
             "\tV = keep(V, W)\n",
             "\thN := func() { sink(V) }\n\thN()\n",
+            "\tV.xN = W\n",
         ],
         end: "\treturn a\n}\n",
     },
@@ -191,6 +233,7 @@ const C_STEPS: &[&str] = &[
     "  sink(V + W);\n",
     "  V = add(W);\n",
     "  V = keep(V, W);\n",
+    "  V.xN = W;\n",
 ];
 
 const PROGRAMS: usize = 12;

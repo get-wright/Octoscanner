@@ -1,7 +1,7 @@
 //! Counts what the solve of one function holds, so that it can end before it needs too much memory.
 //!
-//! What counts are the entries: the values in the states of the blocks, the origins in them, and
-//! the flows that were found. Each has a fixed weight, about the bytes that it takes. So the count
+//! What counts are the entries: the values in the states of the blocks, their fields and origins,
+//! and the flows that were found. Each has a fixed weight, about the bytes that it takes. So the count
 //! follows from what the solve knows. The bytes in use would not do: how full a map is depends on
 //! the hashes and the order of its keys, and with them on the numbers of the files. A function would
 //! end elsewhere, with other findings, once there is an unrelated file, and in watch.
@@ -11,8 +11,10 @@ use std::cell::Cell;
 use std::hash::Hash;
 use std::ops::Deref;
 
-/// A value in the state of a block, without its origins.
+/// A value in the state of a block, without its fields and origins.
 pub(crate) const VALUE: usize = 512;
+/// A field of a value, without what it holds.
+const FIELD: usize = 200;
 /// An origin in a value, with one step of its trace. It shares the others.
 const ORIGIN: usize = 128;
 /// A finding, or a way from a parameter to a sink, without its trace.
@@ -64,16 +66,19 @@ impl Drop for Held {
     }
 }
 
-/// The origins of a value, which count.
+pub(crate) type Origins<K, V> = Counted<K, V, ORIGIN>;
+pub(crate) type Fields<K, V> = Counted<K, V, FIELD>;
+
+/// A map of which each entry counts.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Origins<K: Eq + Hash, V> {
+pub(crate) struct Counted<K: Eq + Hash, V, const WEIGHT: usize> {
     map: FxHashMap<K, V>,
     held: Held,
 }
 
-impl<K: Eq + Hash, V> Origins<K, V> {
+impl<K: Eq + Hash, V, const WEIGHT: usize> Counted<K, V, WEIGHT> {
     pub(crate) fn new(map: FxHashMap<K, V>) -> Self {
-        let held = Held::new(map.len() * ORIGIN);
+        let held = Held::new(map.len() * WEIGHT);
         Self { map, held }
     }
 
@@ -81,7 +86,7 @@ impl<K: Eq + Hash, V> Origins<K, V> {
         let before = self.map.len();
         let result = change(&mut self.map);
         self.held
-            .replace((before * ORIGIN, self.map.len() * ORIGIN));
+            .replace((before * WEIGHT, self.map.len() * WEIGHT));
         result
     }
 
@@ -90,13 +95,19 @@ impl<K: Eq + Hash, V> Origins<K, V> {
     }
 }
 
-impl<K: Eq + Hash, V> Default for Origins<K, V> {
+impl<K: Eq + Hash, V, const WEIGHT: usize> FromIterator<(K, V)> for Counted<K, V, WEIGHT> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(entries: I) -> Self {
+        Self::new(entries.into_iter().collect())
+    }
+}
+
+impl<K: Eq + Hash, V, const WEIGHT: usize> Default for Counted<K, V, WEIGHT> {
     fn default() -> Self {
         Self::new(FxHashMap::default())
     }
 }
 
-impl<K: Eq + Hash, V> Deref for Origins<K, V> {
+impl<K: Eq + Hash, V, const WEIGHT: usize> Deref for Counted<K, V, WEIGHT> {
     type Target = FxHashMap<K, V>;
 
     fn deref(&self) -> &Self::Target {

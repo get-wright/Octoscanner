@@ -11,7 +11,7 @@ use crate::call::{
     Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver, is_modeled, passed_lval,
 };
 use crate::env::{Change, Env, Value};
-use crate::held::{self, Held, Origins};
+use crate::held::{self, Fields, Held, Origins};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::{LibraryCallModel, LibraryModelCatalog};
@@ -284,7 +284,7 @@ impl SymTaintSet {
 
     fn single(origin: SymOrigin, trace: Trace) -> Self {
         Self {
-            origins: Arc::new(Origins::new(FxHashMap::from_iter([(origin, trace)]))),
+            origins: Arc::new(Origins::from_iter([(origin, trace)])),
             widened_params: BTreeSet::new(),
         }
     }
@@ -445,7 +445,7 @@ impl SymTaintSet {
             (origin.clone(), trace)
         });
         Self {
-            origins: Arc::new(Origins::new(origins.collect())),
+            origins: Arc::new(origins.collect()),
             widened_params: self.widened_params.clone(),
         }
     }
@@ -520,6 +520,10 @@ impl SymTaintSet {
         max_depth: usize,
         depth_exceeded: &mut bool,
     ) -> Self {
+        let is_param = |origin: &SymOrigin| matches!(origin, SymOrigin::Param { .. });
+        if !self.origins.keys().any(is_param) {
+            return self.clone();
+        }
         let mut origins =
             FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
         for (origin, trace) in self.origins.iter() {
@@ -631,7 +635,7 @@ enum SymShape {
         own: SymTaintSet,
         /// The fields that are known apart from the whole. A cleaned one is empty. A field that is
         /// not here has what the whole gives it.
-        fields: FxHashMap<String, SymShape>,
+        fields: Fields<String, SymShape>,
         dynamic_index: Option<Box<SymShape>>,
         written: Written,
         /// Monotonic collapse flag: once node budget is exceeded, all nested field writes/joins
@@ -651,7 +655,7 @@ impl SymShape {
         } else {
             Self::Obj {
                 own: set,
-                fields: FxHashMap::default(),
+                fields: Fields::default(),
                 dynamic_index: None,
                 written: Written::Nothing,
                 collapsed: false,
@@ -665,7 +669,7 @@ impl SymShape {
         } else {
             Self::Obj {
                 own: set,
-                fields: FxHashMap::default(),
+                fields: Fields::default(),
                 dynamic_index: None,
                 written: Written::All,
                 collapsed: true,
@@ -786,7 +790,7 @@ impl SymShape {
                 ..
             } => (Some(fields), dynamic_index.as_deref()),
         };
-        let fields = fields.into_iter().flatten();
+        let fields = fields.into_iter().flat_map(|fields| fields.iter());
         fields
             .map(|(name, part)| (LvalOffset::Field(name.clone()), part))
             .chain(elements.map(|part| (LvalOffset::DynamicIndex, part)))
@@ -803,7 +807,7 @@ impl SymShape {
         }
         let mut shape = Self::Bot;
         if let Self::Obj { fields, .. } = shape.ensure_obj() {
-            fields.insert(name.to_string(), value);
+            fields.change(|fields| fields.insert(name.to_string(), value));
         }
         shape
     }
@@ -816,7 +820,7 @@ impl SymShape {
             ..
         } = self
         {
-            for (name, field) in fields {
+            for (name, field) in fields.iter() {
                 if name == RESULT_FIELD {
                     field.collect(out, true, depth_exceeded);
                 } else if !is_result(name) {
@@ -949,13 +953,14 @@ impl SymShape {
             return self;
         }
         let mut wanted = Vec::new();
-        fields.retain(|name, result| {
+        let is_kept = |name: &String, result: &mut Self| {
             let is_numbered = is_result_number(name);
             if is_numbered && number.is_none_or(|number| number == name) {
                 wanted.push(std::mem::take(result));
             }
             !is_numbered
-        });
+        };
+        fields.change(|fields| fields.retain(is_kept));
         self.prune_empty();
         for result in &wanted {
             self.join(result, max_depth, depth_exceeded);
@@ -993,12 +998,8 @@ impl SymShape {
         let Self::Obj { own, fields, .. } = self else {
             return Self::Bot;
         };
-        let is_param = |origin: &SymOrigin| matches!(origin, SymOrigin::Param { .. });
-        let mut element = Self::from_set(if own.origins.keys().any(is_param) {
-            own.project_path(std::slice::from_ref(step), max_depth, depth_exceeded)
-        } else {
-            own.clone()
-        });
+        let path = std::slice::from_ref(step);
+        let mut element = Self::from_set(own.project_path(path, max_depth, depth_exceeded));
         for name in [RESULT_FIELD, MAYBE_RESULT_FIELD] {
             let Some(returned) = fields.get(name) else {
                 continue;
@@ -1104,11 +1105,13 @@ impl SymShape {
         };
         own.widen_from(seen_own, max_depth);
         written.update(|set| set.widen_from(seen_own, max_depth));
-        for (name, shape) in fields {
-            if let Some(seen) = seen_fields.get(name) {
-                shape.widen_from(seen, max_depth);
+        fields.change(|fields| {
+            for (name, shape) in fields {
+                if let Some(seen) = seen_fields.get(name) {
+                    shape.widen_from(seen, max_depth);
+                }
             }
-        }
+        });
         if let (Some(shape), Some(seen)) = (dynamic_index, seen_dynamic) {
             shape.widen_from(seen, max_depth);
         }
@@ -1207,7 +1210,7 @@ impl SymShape {
             LvalOffset::Repeat(_) => unreachable!("written paths come from lowered code"),
             LvalOffset::Field(name) => {
                 let known = match self.ensure_obj() {
-                    Self::Obj { fields, .. } => fields.remove(name),
+                    Self::Obj { fields, .. } => fields.change(|fields| fields.remove(name)),
                     Self::Bot => None,
                 };
                 let mut part = match known {
@@ -1219,7 +1222,7 @@ impl SymShape {
                 part.write_at(tail, val, keep, max_depth - 1, max_path, depth_exceeded);
                 part.prune_empty();
                 if let Self::Obj { fields, .. } = self {
-                    fields.insert(name.clone(), part);
+                    fields.change(|fields| fields.insert(name.clone(), part));
                 }
             }
             LvalOffset::DynamicIndex => {
@@ -1373,7 +1376,7 @@ impl SymShape {
         let is_covered = matches!(self, Self::Obj { fields, .. } if fields.values().any(Self::is_empty))
             && other.whole_covers(self);
         if let Self::Obj { fields, .. } = self {
-            fields.retain(|name, part| {
+            let is_kept = |name: &String, part: &mut Self| {
                 if is_covered && part.is_empty() && !o_fields.contains_key(name) {
                     changed = Change::Taint;
                     return false;
@@ -1383,7 +1386,8 @@ impl SymShape {
                     changed |= part.join_at(&added, max_depth - 1, max_path, depth_exceeded);
                 }
                 true
-            });
+            };
+            fields.change(|fields| fields.retain(is_kept));
         }
         for (name, added) in o_fields.iter().filter(|(name, _)| !is_beside_whole(name)) {
             if matches!(self, Self::Obj { fields, .. } if fields.contains_key(name))
@@ -1394,7 +1398,7 @@ impl SymShape {
             let mut part = self.part(name, max_path, depth_exceeded).into_owned();
             changed |= part.join_at(added, max_depth - 1, max_path, depth_exceeded);
             if let Self::Obj { fields, .. } = self {
-                fields.insert(name.clone(), part);
+                fields.change(|fields| fields.insert(name.clone(), part));
             }
         }
 
@@ -1410,8 +1414,10 @@ impl SymShape {
         };
         changed |= written.union_from(own, (o_own, o_written), depth_exceeded);
         for (name, result) in o_fields.iter().filter(|(name, _)| is_beside_whole(name)) {
-            let known = fields.entry(name.clone()).or_default();
-            changed |= known.join_at(result, max_depth - 1, max_path, depth_exceeded);
+            changed |= fields.change(|fields| {
+                let known = fields.entry(name.clone()).or_default();
+                known.join_at(result, max_depth - 1, max_path, depth_exceeded)
+            });
         }
         if let Some(added) = o_dyn {
             let known = dynamic_index.get_or_insert_default();
@@ -1427,7 +1433,7 @@ impl SymShape {
         if matches!(self, Self::Bot) {
             *self = Self::Obj {
                 own: SymTaintSet::empty(),
-                fields: FxHashMap::default(),
+                fields: Fields::default(),
                 dynamic_index: None,
                 written: Written::Nothing,
                 collapsed: false,
@@ -1483,12 +1489,11 @@ struct PartTaint {
     whole: SymTaintSet,
 }
 
-/// Taint that a call gives to a path of a parameter, and the sinks which that reaches.
-struct PassedToSinks<'a> {
-    taint: SymTaintSet,
-    sinks: &'a BTreeSet<SinkKey>,
-    /// The rest of the way to each.
-    traces: Option<&'a BTreeMap<SinkKey, Vec<TaintTraceStep>>>,
+/// What a call gives to one of its targets, whose summary and traces say which sinks it reaches.
+struct Passed<'a> {
+    actuals: Actuals<SymShape>,
+    summary: &'a FunctionSummary,
+    traces: Option<&'a SummaryTraceData>,
 }
 
 type SymEnv = Env<SymShape>;
@@ -4356,16 +4361,44 @@ impl<'a> InterprocTransferCtx<'a> {
     /// Records what reaches sinks in the functions called at `call_step`.
     fn pass_to_sinks(
         &mut self,
-        passed: &[PassedToSinks<'_>],
+        passed: &[Passed<'_>],
         call_step: &TaintTraceStep,
     ) -> ControlFlow<Stop> {
         self.check_new_flows(passed)?;
-        for passed in passed {
-            for (origin, trace) in passed.taint.origins.iter() {
-                if self.limits.should_stop() {
+        self.for_each_way(passed, |ctx, taint, sinks, traces| {
+            for (origin, trace) in taint.origins.iter() {
+                if ctx.limits.should_stop() {
                     return ControlFlow::Break(Stop::Scan);
                 }
-                self.pass_origin_to_sinks(origin, trace, passed, call_step);
+                ctx.pass_origin_to_sinks(origin, trace, call_step, sinks, traces);
+            }
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Calls `visit` with the taint that comes to each path of a parameter from which sinks are
+    /// reached, those sinks, and the rest of the way to each. There can be hundreds of paths, each
+    /// with a copy of all origins, so only one is held at a time.
+    fn for_each_way<'b>(
+        &mut self,
+        passed: &[Passed<'b>],
+        mut visit: impl FnMut(
+            &mut Self,
+            &SymTaintSet,
+            &'b BTreeSet<SinkKey>,
+            Option<&'b BTreeMap<SinkKey, Vec<TaintTraceStep>>>,
+        ) -> ControlFlow<Stop>,
+    ) -> ControlFlow<Stop> {
+        for passed in passed {
+            for (path, sinks) in &passed.summary.param_to_sink {
+                let Some(value) = passed.actuals.get(path.param) else {
+                    continue;
+                };
+                let taint = value
+                    .read_shape(&path.offsets, self.max_shape_depth, self.depth_exceeded)
+                    .flatten_all(self.depth_exceeded);
+                let traces = passed.traces.and_then(|td| td.param_sink_traces.get(path));
+                visit(self, &taint, sinks, traces)?;
             }
         }
         ControlFlow::Continue(())
@@ -4374,54 +4407,71 @@ impl<'a> InterprocTransferCtx<'a> {
     /// Whether there is room for all flows that `passed` brings, which can be millions. Either all of
     /// them are recorded or none: the origins do not have the same order in every scan, and what is
     /// found must not depend on it.
-    fn check_new_flows(&self, passed: &[PassedToSinks<'_>]) -> ControlFlow<Stop> {
-        let pairs = passed.iter().map(|p| p.taint.origins.len() * p.sinks.len());
-        let most = pairs
-            .sum::<usize>()
-            .saturating_mul(held::flow(self.max_trace_hops));
-        if self.limits.check_with(most).is_continue() {
+    fn check_new_flows(&mut self, passed: &[Passed<'_>]) -> ControlFlow<Stop> {
+        let room = self
+            .limits
+            .max_function_memory
+            .saturating_sub(held::total());
+        let mut pairs = 0_usize;
+        self.for_each_way(passed, |_, taint, sinks, _| {
+            pairs += taint.origins.len() * sinks.len();
+            ControlFlow::Continue(())
+        })?;
+        // Quick, and never less than the exact sum below.
+        if pairs.saturating_mul(held::flow(self.max_trace_hops)) <= room {
             return ControlFlow::Continue(());
         }
-        // Mostly the same taint is in many paths that reach the same sinks, or is known already.
-        let mut by_origin: FxHashMap<_, Vec<_>> = FxHashMap::default();
-        for passed in passed {
-            for (origin, trace) in passed.taint.origins.iter() {
-                let ways = by_origin.entry(origin).or_default();
-                ways.push((trace.len() + 1, passed));
-            }
-        }
-        let mut size = 0;
-        for (origin, ways) in by_origin {
-            let mut steps: FxHashMap<SinkKey, usize> = FxHashMap::default();
-            for (before, passed) in ways {
-                for sink in passed.sinks {
-                    let after = passed.traces.and_then(|traces| traces.get(sink));
-                    let way = before + after.map_or(0, Vec::len);
-                    let shortest = steps.entry(*sink).or_insert(way);
+        // Mostly the same taint comes in many paths that reach the same sinks, or is known already.
+        let mut new: FxHashMap<SymOrigin, FxHashMap<SinkKey, usize>> = FxHashMap::default();
+        let mut count = 0;
+        self.for_each_way(passed, |ctx, taint, sinks, traces| {
+            for (origin, trace) in taint.origins.iter() {
+                if ctx.limits.should_stop() {
+                    return ControlFlow::Break(Stop::Scan);
+                }
+                let steps = new.entry(origin.clone()).or_default();
+                for sink in ctx.unknown_flows(origin, sinks) {
+                    let after = traces.and_then(|traces| traces.get(&sink));
+                    let way = trace.len() + 1 + after.map_or(0, Vec::len);
+                    let shortest = steps.entry(sink).or_insert_with(|| {
+                        count += 1;
+                        way
+                    });
                     *shortest = way.min(*shortest);
                 }
-            }
-            match origin {
-                SymOrigin::Source { file, span } => steps.retain(|&sink, _| {
-                    self.sink_place(sink).is_some_and(|(sink_file, sink_span)| {
-                        let key = (self.rule_id, *file, *span, sink_file, sink_span);
-                        !self.findings.contains_key(&key)
-                    })
-                }),
-                SymOrigin::Param { param, offsets } => {
-                    let path = AccessPath::new(*param, offsets.clone());
-                    if let Some(known) = self.local_td.param_sink_traces.get(&path) {
-                        steps.retain(|sink, _| !known.contains_key(sink));
-                    }
+                // Another way may still be shorter, but never without a flow.
+                if count * held::flow(0) > room {
+                    return ControlFlow::Break(Stop::Memory);
                 }
             }
-            let sizes = steps
-                .values()
-                .map(|&steps| held::flow(steps.min(self.max_trace_hops)));
-            size += sizes.sum::<usize>();
-            self.limits.check_with(size)?;
+            ControlFlow::Continue(())
+        })?;
+        let steps = new.values().flat_map(FxHashMap::values);
+        let sizes = steps.map(|&steps| held::flow(steps.min(self.max_trace_hops)));
+        if sizes.sum::<usize>() > room {
+            return ControlFlow::Break(Stop::Memory);
         }
         ControlFlow::Continue(())
+    }
+
+    /// The `sinks` that taint of `origin` is not yet known to reach.
+    fn unknown_flows(&self, origin: &SymOrigin, sinks: &BTreeSet<SinkKey>) -> Vec<SinkKey> {
+        let mut unknown: Vec<SinkKey> = sinks.iter().copied().collect();
+        match origin {
+            SymOrigin::Source { file, span } => unknown.retain(|&sink| {
+                self.sink_place(sink).is_some_and(|(sink_file, sink_span)| {
+                    let key = (self.rule_id, *file, *span, sink_file, sink_span);
+                    !self.findings.contains_key(&key)
+                })
+            }),
+            SymOrigin::Param { param, offsets } => {
+                let path = AccessPath::new(*param, offsets.clone());
+                if let Some(known) = self.local_td.param_sink_traces.get(&path) {
+                    unknown.retain(|sink| !known.contains_key(sink));
+                }
+            }
+        }
+        unknown
     }
 
     fn sink_place(&self, (func, id): SinkKey) -> Option<(FileId, ByteSpan)> {
@@ -4434,15 +4484,16 @@ impl<'a> InterprocTransferCtx<'a> {
         &mut self,
         origin: &SymOrigin,
         trace: &Trace,
-        &PassedToSinks { sinks, traces, .. }: &PassedToSinks<'_>,
         call_step: &TaintTraceStep,
+        sinks: &BTreeSet<SinkKey>,
+        callee_traces: Option<&BTreeMap<SinkKey, Vec<TaintTraceStep>>>,
     ) {
         let mut reached = Vec::with_capacity(sinks.len());
         for &sink in sinks {
             let Some(place) = self.sink_place(sink) else {
                 continue;
             };
-            let callee_steps = traces
+            let callee_steps = callee_traces
                 .and_then(|traces| traces.get(&sink))
                 .map_or(&[][..], Vec::as_slice);
             let mut stitched = trace.to_vec_with_room(1 + callee_steps.len());
@@ -4838,7 +4889,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         let mut joined_ret = SymShape::bot();
                         // What unknown code in the body got may be in the result.
                         let mut kept = SymShape::bot();
-                        let mut passed_to_sinks = Vec::new();
+                        let mut passed_on = Vec::new();
                         for (target_fid, self_arg) in targets {
                             let Some(tsum) = self.summaries.get(&target_fid) else {
                                 continue;
@@ -5006,24 +5057,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 }
                             }
 
-                            // 3. param -> sink
-                            for (path, sinks) in &tsum.param_to_sink {
-                                let Some(ash) = actuals.get(path.param) else {
-                                    continue;
-                                };
-                                let read = ash.read_shape(
-                                    &path.offsets,
-                                    self.max_shape_depth,
-                                    self.depth_exceeded,
-                                );
-                                passed_to_sinks.push(PassedToSinks {
-                                    taint: read.flatten_all(self.depth_exceeded),
-                                    sinks,
-                                    traces: ttd.and_then(|td| td.param_sink_traces.get(path)),
-                                });
-                            }
-
-                            // 4. direct receiver / out-parameter mutations
+                            // 3. direct receiver / out-parameter mutations
                             let writes_through = |param: ParamRef| match param {
                                 ParamRef::Declared(_) => true,
                                 ParamRef::Captured(idx) => {
@@ -5153,9 +5187,15 @@ impl<'a> InterprocTransferCtx<'a> {
                             }
 
                             joined_ret.join(&target_ret, self.max_shape_depth, self.depth_exceeded);
+                            passed_on.push(Passed {
+                                actuals,
+                                summary: tsum,
+                                traces: ttd,
+                            });
                         }
 
-                        self.pass_to_sinks(&passed_to_sinks, &call_step)?;
+                        // 4. param -> sink
+                        self.pass_to_sinks(&passed_on, &call_step)?;
 
                         joined_ret.join(&kept, self.max_shape_depth, self.depth_exceeded);
                         if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
