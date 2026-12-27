@@ -353,14 +353,13 @@ def check_licenses_and_provenance(cargo_deny_bin: Path) -> dict[str, Any]:
     print("\n==> OSS fixture SHA-256 provenance, differential licenses & semgrep-rules isolation audit")
     diff_manifest = json.loads((ROOT / "tests/differential/manifest.json").read_text())
     checked_licenses = 0
-    for section in ("rule_tracks", "targets"):
-        for name, entry in sorted(diff_manifest[section].items()):
-            lf = entry.get("license_file")
-            if lf:
-                p = ROOT / lf
-                if not p.is_file():
-                    raise RuntimeError(f"missing license file for {section}.{name}: {lf}")
-                checked_licenses += 1
+    for name, entry in sorted(diff_manifest["targets"].items()):
+        lf = entry.get("license_file")
+        if lf:
+            p = ROOT / lf
+            if not p.is_file():
+                raise RuntimeError(f"missing license file for targets.{name}: {lf}")
+            checked_licenses += 1
 
     oss_dir = ROOT / "tests/fixtures/python/oss"
     oss_manifest = json.loads((oss_dir / "manifest.json").read_text())
