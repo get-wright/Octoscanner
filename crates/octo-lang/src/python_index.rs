@@ -410,15 +410,19 @@ pub fn extract_file_index_summary(
         cfg_by_id: &cfg_by_id,
         seen_funcs: &mut seen_funcs,
         assigned: FxHashSet::default(),
+        method_lambdas: FxHashSet::default(),
         summary: &mut summary,
     };
     extractor.walk_block(&root_children, true, None, None, false);
+    let method_lambdas = extractor.method_lambdas;
 
     // Ensure any CFG not matched by AST walk still appears in `funcs`.
     for cfg in &cfgs.cfgs {
         if !seen_funcs.contains(&cfg.callable) {
             seen_funcs.insert(cfg.callable);
-            let (local_bindings, calls) = extract_cfg_facts(cfg, &names, None, &[]);
+            let is_method = method_lambdas.contains(&cfg.callable);
+            let self_param = is_method.then_some(cfg.params.first().copied()).flatten();
+            let (local_bindings, calls) = extract_cfg_facts(cfg, &names, self_param, &[]);
             summary.funcs.push(PyFuncSummary {
                 callable: cfg.callable,
                 name: cfg.name.clone(),
@@ -462,6 +466,8 @@ struct SummaryExtractor<'a> {
     seen_funcs: &'a mut FxHashSet<CallableId>,
     /// The module variables assigned so far.
     assigned: FxHashSet<&'a str>,
+    /// The lambdas that a class body binds as they are, whose first parameter is the object.
+    method_lambdas: FxHashSet<CallableId>,
     summary: &'a mut FileIndexSummary,
 }
 
@@ -627,6 +633,11 @@ impl<'a> SummaryExtractor<'a> {
                 && let Some(&lambda) = self.cfg_by_span.get(&node.span)
             {
                 class.lambdas.insert(lambda_name(lambda), lambda);
+                // As it is, and not as `staticmethod(...)` or the like, it is a method.
+                let around = node.parent.map(|parent| self.ast.node(parent).kind);
+                if around == Some(AstNodeKind::Assign) {
+                    self.method_lambdas.insert(lambda);
+                }
             }
         }
         let methods = &class.methods;
@@ -1457,6 +1468,13 @@ struct MemberNames {
     subclasses: FxHashMap<ClassId, Vec<ClassId>>,
 }
 
+impl MemberNames {
+    /// Whether something may write the name on an object or a class.
+    fn is_written(&self, name: &str) -> bool {
+        self.written.contains(name) || self.written.contains(ANY_NAME)
+    }
+}
+
 /// Persistent export/class/import index state retained alongside [`ProgramModel`] to support
 /// O(calls-in-file) single-file call-graph patching on ADR 0005 Early Cutoff #1 hits.
 #[derive(Clone, Debug)]
@@ -2240,14 +2258,15 @@ impl Objects<'_> {
         leads
     }
 
-    /// Whether the nearest class that has the name, `class` or a base, has a `def` of it.
+    /// Whether the nearest class that has the name, `class` or a base, has a `def` of it that can
+    /// still be there at the end of its body.
     fn has_def(&self, class: ClassId, name: &str) -> bool {
         let orders = self.method_orders[&class].orders.iter();
         let mut nearest = orders.filter_map(|order| {
             let mut classes = order.iter().map(|class| &self.classes[class.0]);
             classes.find(|class| class.has(name))
         });
-        nearest.any(|class| class.methods.contains_key(name))
+        nearest.any(|class| class.method(name).is_some())
     }
 
     /// Whether what an object of `class` has by that name is a method. A value of which nothing is
@@ -2273,7 +2292,7 @@ impl Objects<'_> {
                 if class.has(name) {
                     owners.insert(id);
                 }
-                if class.hides(name, members.written.contains(name)) {
+                if class.hides(name, members.is_written(name)) {
                     break;
                 }
             }
@@ -2664,8 +2683,7 @@ fn entity_to_call_resolution(
                 let is_decorated = names.class_methods.contains(&method);
                 names.lambdas.contains(&method) || wrapper.is_some() && !is_decorated
             };
-            let written = &ctx.objects.member_names.written;
-            let is_written = written.contains(name.as_str()) || written.contains(ANY_NAME);
+            let is_written = ctx.objects.member_names.is_written(name);
             let may_be_other =
                 is_written && methods.iter().any(is_value) && !ctx.objects.has_def(*class, name);
             let with_self_arg = |(method, wrapper)| match wrapper {

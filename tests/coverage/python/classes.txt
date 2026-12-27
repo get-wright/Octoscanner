@@ -2224,3 +2224,56 @@ class A(Base):
     show = None
 def main():
     A().show(src())
+
+=== name-that-setattr-makes-on-self-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+    def __init__(self, name):
+        setattr(self, name, super().show)
+def main():
+    A("show").show(src())
+
+=== name-that-setattr-makes-on-the-class-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+for name in ["show"]:
+    setattr(A, name, Base.show)
+def main():
+    A().show(src())
+
+=== lambda-in-a-class-calls-a-method-of-the-object
+class A:
+    def consume(self, v):
+        sink(v) #~ report
+    show = lambda self, v: self.consume(v)
+def main():
+    A().show(src())
+
+=== static-lambda-in-a-class-has-no-self
+class B:
+    def consume(self, v):
+        pass
+class A:
+    def consume(self, v):
+        sink(v)
+    show = staticmethod(lambda x, v: x.consume(v))
+def main():
+    A().consume("k")
+    A.show(B(), src())
+
+=== def-that-a-lambda-replaces-does-not-settle-what-runs
+def same(v):
+    return v
+class A:
+    def show(v):
+        return v
+    show = lambda v: "k"
+A.show = same
+def main():
+    sink(A.show(src())) #~ report
