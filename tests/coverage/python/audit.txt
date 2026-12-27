@@ -159,17 +159,17 @@ patterns:
 --- a.py
 import os
 
-DB_PASSWORD = "hunter2" #~ report, gap #42
+DB_PASSWORD = "hunter2" #~ report
 API_KEY = os.environ["API_KEY"]
 PASSWORD_LENGTH = "12"
 
 
 class Settings:
-    client_secret = "abc123" #~ report, gap #42
+    client_secret = "abc123" #~ report
     title = "shop"
 
     def __init__(self):
-        self.password = "swordfish" #~ report, gap #42
+        self.password = "swordfish" #~ report
         self.user = "admin"
 
 === audit-token-without-check

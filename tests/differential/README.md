@@ -13,7 +13,7 @@ Offline, reproducible three-way functional test suite comparing `octoscanner`, S
   - **Bucket C:** mandatory `Incomplete analysis` honesty probes (`vulnpy`, `pygoat`, `go-test-bench`, and Juliet unconfigured `#ifdef`s).
   - **Unlisted results fail:** an Octoscanner finding outside those buckets must be judged against the target source and listed with a reason, as `documented_octo_extra` (true positive) or `known_false_positives`. An Analysis degradation must be listed under `expected_degradation` by code and file. Each of those three entries needs a `reason`, and one that no longer occurs fails too.
 - `rules/track1_community/` — unmodified Python, Go, and C security rules from `semgrep/semgrep-rules` @ `bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3` (`Semgrep Rules License v1.0`). **External test inputs only — never bundled into `octoscanner` release artifacts.**
-- `rules/track1_out_of_subset/` — real out-of-subset rules from the same commit exercising fail-closed exit `2` / `E_UNSUPPORTED_OPERATOR` rejection (`metavariable-comparison`, `metavariable-regex`).
+- `rules/track1_out_of_subset/` — a real out-of-subset rule from the same commit exercising fail-closed exit `2` / `E_UNSUPPORTED_OPERATOR` rejection (`metavariable-comparison`).
 - `rules/track2_shared/` — independently authored YAML packs covering Python, Go, C, and C++ strictly within the supported v1 subset.
 - `targets/` — lean static snapshots with full retained upstream licenses:
   - Python: `pygoat` (`19d17cc88748`, MIT), `dvpwa` (`4a8f4a43fafc`, MIT), `vulnpy` (`b81885e58283`, MIT).

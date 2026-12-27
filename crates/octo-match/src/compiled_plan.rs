@@ -9,6 +9,7 @@ use crate::semantics::{
     is_fstring_wildcard, is_gap, is_go_declaration, is_new_expression, is_prototype,
     is_template_name, template_base,
 };
+use crate::text_regex::TextRegex;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
     NormalizedAst, ParsedPattern, PatternHoleKind, TaintClauseKind,
@@ -49,6 +50,8 @@ pub(crate) enum CompiledFormulaPlan {
         insides: Vec<Vec<PatternRef>>,
         nots: Vec<Vec<PatternRef>>,
         not_insides: Vec<Vec<PatternRef>>,
+        /// Without a slot if nothing binds the metavariable, which never matches.
+        regexes: Vec<(Option<u16>, TextRegex)>,
         focus_slot: Option<u16>,
     },
 }
@@ -907,6 +910,7 @@ impl PlanBuilder {
                 insides,
                 nots,
                 not_insides,
+                regexes,
                 focus_metavariable,
             } => {
                 let mut slot_names = Vec::new();
@@ -928,6 +932,10 @@ impl PlanBuilder {
                         lists.iter().map(intern).collect()
                     });
 
+                let regexes = regexes
+                    .iter()
+                    .map(|(name, regex)| (slot_lookup.get(name).copied(), regex.clone()))
+                    .collect();
                 let focus_slot = focus_metavariable
                     .as_ref()
                     .and_then(|name| slot_lookup.get(name).copied());
@@ -939,6 +947,7 @@ impl PlanBuilder {
                         insides: inside_plans,
                         nots: not_plans,
                         not_insides: not_inside_plans,
+                        regexes,
                         focus_slot,
                     },
                     slot_names,

@@ -370,3 +370,15 @@ fn cpp_header_types_merge_across_files() {
     assert!(project.is_known_class("Widget"));
     assert!(project.fields_of("Widget").unwrap().contains("cmd"));
 }
+
+#[test]
+fn a_qualified_name_after_an_unknown_macro_is_still_a_name() {
+    let lowered = parse_and_lower_file(
+        FileId(1),
+        LanguageId::Cpp,
+        Arc::from("EXPORT std::string first();\n"),
+    );
+    // Only the parse error is reported.
+    let codes: BTreeSet<_> = lowered.incomplete.iter().map(|note| note.code).collect();
+    assert_eq!(codes, BTreeSet::from([IncompleteCode::SyntaxParseError]));
+}

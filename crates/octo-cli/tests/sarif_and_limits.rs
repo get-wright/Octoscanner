@@ -422,6 +422,186 @@ fn exclusions_stop_when_nothing_is_left() {
     }
 }
 
+/// Scans `f('...')` with each of `texts`, one a line, for `f("$X")` with `regex`. Returns the report
+/// or the error.
+fn scan_with_regex(dir: &TempDir, regex: &str, texts: &[&str]) -> Result<Value, String> {
+    let calls: String = texts.iter().map(|text| format!("f('{text}')\n")).collect();
+    let input = dir.write("a.py", &calls);
+    let rules = dir.write(
+        "rules.yaml",
+        &format!(
+            "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: INFO\n    patterns:\n      \
+             - pattern: f(\"$X\")\n      - metavariable-regex:\n          metavariable: $X\n          regex: '{regex}'\n"
+        ),
+    );
+    let out = Command::new(bin())
+        .args(["scan", "--format", "json", "--rules"])
+        .args([&rules, &input])
+        .output()
+        .unwrap();
+    if out.status.code() == Some(2) {
+        return Err(String::from_utf8(out.stderr).unwrap());
+    }
+    Ok(serde_json::from_slice(&out.stdout).unwrap())
+}
+
+/// What the engine reads differently from PCRE2, or cannot run, is an error of the rule.
+#[test]
+fn a_regex_that_would_mean_something_else_refuses_the_rule() {
+    let dir = TempDir::new("refused_regex");
+    let long = "a".repeat(5000);
+    for (regex, reason) in [
+        (
+            "a(?!b)",
+            "`(?!` at character 2 is not supported except once at the start",
+        ),
+        ("(?!a)(?!b)", "`(?!` at character 6"),
+        ("(?!(?!a)b)", "`(?!` at character 4"),
+        (
+            "(?!a)b|c",
+            "`|` at character 7 is not supported after `(?!...)`, except in a group",
+        ),
+        ("(?i)(?!a)", "`(?!` at character 5"),
+        ("(?i)^(?!a)b", "`(?!` at character 6"),
+        ("(?<=a)b", "`(?<` at character 1"),
+        (r"(a)\1", r"`\1` at character 4"),
+        (r"ä\pL", r"`\p` at character 2"),
+        (r"\<a", r"`\<` at character 1"),
+        (r"\B", r"`\B` at character 1"),
+        (
+            r"(?i)a[b\w]",
+            r"`\w` at character 8 is not supported in a class together with `(?i)`",
+        ),
+        (r"(?si:a[b\W])", r"`\W` at character 9"),
+        (
+            r"[+-\d]",
+            r"`\d` at character 4 is not supported as the end of a range",
+        ),
+        (r"[^^-\s]", r"`\s` at character 5"),
+        (r"[\x{41}-\D]", r"`\D` at character 9"),
+        (r"\x{}", "hexadecimal literal empty"),
+        (
+            r"[\x30-\d]",
+            r"`\d` at character 7 is not supported as the end of a range",
+        ),
+        (r"[a-\x7]", "invalid character class range"),
+        (r"\x{4", "`{` at character 3"),
+        ("a++", "`++` at character 2"),
+        ("a{2}{3}", "`{2}{3}` at character 2"),
+        ("a{,2}", "`{,2}` at character 2"),
+        ("a{b}", "`{b}` at character 2"),
+        ("[a&&b]", "`&&` at character 3"),
+        ("[[a]]", "`[` at character 2"),
+        (
+            r"a$\n",
+            "`$` at character 2 is not supported before anything else",
+        ),
+        (r"(a$|b)\n", "`$` at character 3"),
+        ("(?x)a", "`(?x)` at character 1"),
+        ("(?ix)a", "`(?ix)` at character 1"),
+        ("(?-i)a", "`(?-` at character 1"),
+        ("a)(b", "`)` at character 2"),
+        ("(a", "unclosed group"),
+        ("(?!a", "unclosed group"),
+        ("[a", "unclosed character class"),
+        ("[b-a]", "invalid character class range"),
+        ("(a{1000}){1000}", "exceeds size limit of 262144 bytes"),
+        (&long, "longer than 4096 bytes"),
+    ] {
+        let error = scan_with_regex(&dir, regex, &["a"]).unwrap_err();
+        for part in ["E_UNSUPPORTED_OPERATOR", "rules.yaml:10:18", reason] {
+            assert!(error.contains(part), "{regex}: {error}");
+        }
+    }
+}
+
+/// Close to what is refused, or read differently by the engine if it were passed on as it is.
+#[test]
+fn a_regex_that_only_looks_unusual_is_accepted() {
+    let dir = TempDir::new("accepted_regex");
+    for regex in [
+        "(?!b|c)",
+        "^(?!b)(a|b)",
+        "(?!(?:b+$)|c)",
+        "[&-]?a",
+        r"[^\]\[bc]$",
+        "[^]bc]",
+        "[^^bc]$",
+        "[^-bc]$",
+        r"[+-\]\w]?a",
+        "((a$)|d$)",
+        "a{1,2}?",
+        "(?is)A",
+        "(?si:A)",
+        r"\x61",
+        r"\x{61}",
+        r"\x{000061}{1}$",
+        r"[\x{5a}-\x{61}]$",
+        r"[_-\x61-\d]$",
+        r"\x61{1}$",
+        r"[^\x7\x62-\x7A]$",
+        r"(?!\x)a",
+    ] {
+        let report = scan_with_regex(&dir, regex, &["a", "c", "bb"]).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        let lines: Vec<_> = findings.iter().map(|f| &f["start_line"]).collect();
+        assert_eq!(lines, [1], "{regex}");
+    }
+}
+
+/// These need exponential time in an engine that goes back, or more memory than the cache has.
+#[test]
+fn a_slow_regex_does_not_stop_a_scan() {
+    let dir = TempDir::new("slow_regex");
+    let text = "ab".repeat(5000);
+    let other = format!("{text}!");
+    for (regex, expected) in [
+        ("((a|b)+)+$", vec![2]),
+        ("((a|ab)(b|ba)?)*$", vec![2]),
+        ("(a|b)*a(a|b){13}$", vec![2]),
+        ("(a|b)*a(a|b){12}$", vec![]),
+    ] {
+        let report = scan_with_regex(&dir, regex, &[&other, &text]).unwrap();
+        assert_eq!(report["completeness"]["has_degradation"], false);
+        let findings = report["findings"].as_array().unwrap();
+        let lines: Vec<_> = findings.iter().map(|f| &f["start_line"]).collect();
+        assert_eq!(lines, expected, "{regex}");
+    }
+}
+
+/// One long text costs little, but in nested code the same text is compared again and again.
+#[test]
+fn a_regex_on_many_long_texts_is_not_run_forever() {
+    let dir = TempDir::new("long_texts");
+    let rules = dir.write(
+        "rules.yaml",
+        "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: INFO\n    patterns:\n      \
+         - pattern: f($X)\n      - metavariable-regex: {metavariable: $X, regex: '.*b'}\n",
+    );
+    for (depth, degraded) in [(1, false), (60, true)] {
+        let text = "a".repeat(100_000);
+        let source = format!("{}'{text}'{}\n", "f(".repeat(depth), ")".repeat(depth));
+        let input = dir.write("a.py", &source);
+        let out = Command::new(bin())
+            .args([
+                "scan",
+                "--format",
+                "json",
+                "--max-match-states",
+                "3000",
+                "--rules",
+            ])
+            .args([&rules, &input])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["completeness"]["has_degradation"], degraded,
+            "{depth}"
+        );
+    }
+}
+
 #[test]
 fn enforces_file_and_scan_timeouts_and_rejects_invalid_limit_flags() {
     let dir = TempDir::new("timeouts");
