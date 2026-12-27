@@ -11,6 +11,7 @@ use crate::call::{
     Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver, is_modeled, passed_lval,
 };
 use crate::env::{Change, Env, Value};
+use crate::groups::call_groups;
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::{LibraryCallModel, LibraryModelCatalog};
@@ -1527,91 +1528,21 @@ pub(crate) fn compute_tarjan_sccs_subset(
     model: &ProgramModel,
     subset: Option<&BTreeSet<FuncId>>,
 ) -> Vec<Vec<FuncId>> {
-    let n = model.funcs.len();
-    let mut index: u32 = 0;
-    let mut indices: Vec<Option<u32>> = vec![None; n];
-    let mut lowlink: Vec<u32> = vec![0; n];
-    let mut on_stack: Vec<bool> = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
-    let mut sccs: Vec<Vec<FuncId>> = Vec::new();
-
-    struct Tarjan<'a> {
-        model: &'a ProgramModel,
-        index: &'a mut u32,
-        indices: &'a mut [Option<u32>],
-        lowlink: &'a mut [u32],
-        on_stack: &'a mut [bool],
-        stack: &'a mut Vec<usize>,
-        sccs: &'a mut Vec<Vec<FuncId>>,
-    }
-
-    impl<'a> Tarjan<'a> {
-        fn strongconnect(&mut self, v: usize) {
-            self.indices[v] = Some(*self.index);
-            self.lowlink[v] = *self.index;
-            *self.index += 1;
-            self.stack.push(v);
-            self.on_stack[v] = true;
-
-            for &callee in self.model.call_graph.callees_of(FuncId(v as u32)) {
-                let w = callee.0 as usize;
-                if w >= self.indices.len() {
-                    continue;
-                }
-                if self.indices[w].is_none() {
-                    self.strongconnect(w);
-                    self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
-                } else if self.on_stack[w]
-                    && let Some(wi) = self.indices[w]
-                {
-                    self.lowlink[v] = self.lowlink[v].min(wi);
-                }
-            }
-
-            if self.lowlink[v] == self.indices[v].unwrap() {
-                let mut scc = Vec::new();
-                while let Some(w) = self.stack.pop() {
-                    self.on_stack[w] = false;
-                    scc.push(FuncId(w as u32));
-                    if w == v {
-                        break;
-                    }
-                }
-                scc.sort_unstable();
-                self.sccs.push(scc);
-            }
-        }
-    }
-
-    let mut t = Tarjan {
-        model,
-        index: &mut index,
-        indices: &mut indices,
-        lowlink: &mut lowlink,
-        on_stack: &mut on_stack,
-        stack: &mut stack,
-        sccs: &mut sccs,
+    let count = model.funcs.len();
+    let callee = |node: usize, at: usize| {
+        let callees = model.call_graph.callees_of(FuncId(node as u32));
+        callees.get(at).map(|to| to.0 as usize)
     };
-
-    match subset {
-        None => {
-            for v in 0..n {
-                if t.indices[v].is_none() {
-                    t.strongconnect(v);
-                }
-            }
-        }
-        Some(fids) => {
-            for &fid in fids {
-                let v = fid.0 as usize;
-                if v < n && t.indices[v].is_none() {
-                    t.strongconnect(v);
-                }
-            }
-        }
-    }
-
-    sccs
+    let groups = match subset {
+        None => call_groups(count, 0..count, callee),
+        Some(funcs) => call_groups(count, funcs.iter().map(|fid| fid.0 as usize), callee),
+    };
+    let sorted = |group: Vec<usize>| {
+        let mut scc: Vec<FuncId> = group.into_iter().map(|node| FuncId(node as u32)).collect();
+        scc.sort_unstable();
+        scc
+    };
+    groups.into_iter().map(sorted).collect()
 }
 
 /// Computes the functions the lost-taint pass has to visit: every one a source can reach,
@@ -1799,18 +1730,29 @@ pub(crate) fn is_cyclic(model: &ProgramModel, scc: &[FuncId]) -> bool {
 /// The functions of `scc` so that a fact gets as far up the calls in one round as it can. Code
 /// outside the component has no say in the order, or a watch could see another one than a scan.
 fn callees_first(model: &ProgramModel, scc: &[FuncId]) -> Vec<FuncId> {
-    fn visit(model: &ProgramModel, fid: FuncId, left: &mut BTreeSet<FuncId>, to: &mut Vec<FuncId>) {
-        if left.remove(&fid) {
-            for &callee in model.call_graph.callees_of(fid) {
-                visit(model, callee, left, to);
-            }
-            to.push(fid);
-        }
-    }
-    let mut left = scc.iter().copied().collect();
+    let mut left: BTreeSet<FuncId> = scc.iter().copied().collect();
     let mut order = Vec::with_capacity(scc.len());
-    for &fid in scc {
-        visit(model, fid, &mut left, &mut order);
+    // The way down from a member, each with how many of its callees were followed. It is kept
+    // here, and not on the stack of the thread, since a ring of calls can be as long as the project.
+    let mut way: Vec<(FuncId, usize)> = Vec::new();
+    for &root in scc {
+        if left.remove(&root) {
+            way.push((root, 0));
+        }
+        while let Some((fid, followed)) = way.last_mut() {
+            match model.call_graph.callees_of(*fid).get(*followed) {
+                Some(&callee) => {
+                    *followed += 1;
+                    if left.remove(&callee) {
+                        way.push((callee, 0));
+                    }
+                }
+                None => {
+                    order.push(*fid);
+                    way.pop();
+                }
+            }
+        }
     }
     order
 }

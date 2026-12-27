@@ -1763,3 +1763,84 @@ fn watch_says_that_fixes_are_not_applied_once_a_rule_has_one() {
         v["header"] == cold["header"] && v["findings"] == cold["findings"]
     });
 }
+
+/// `length` functions in several files, each calling the next, with a source in front of the first
+/// and a sink in the last. With `is_ring` the last one calls the first one too.
+fn chain_of_calls(language: &str, length: usize, is_ring: bool) -> Vec<(String, String)> {
+    const PER_FILE: usize = 2_000;
+    let files = length / PER_FILE;
+    let next = |i: usize| (i + 1 < length || is_ring).then_some((i + 1) % length);
+    (0..files)
+        .map(|file| {
+            let functions = file * PER_FILE..(file + 1) * PER_FILE;
+            let after = next(functions.end - 1);
+            let mut code = match language {
+                "py" => after.map_or(String::new(), |f| {
+                    format!("from m{} import f{f}\n", (file + 1) % files)
+                }),
+                "go" => "package a\n".to_string(),
+                _ => (functions.clone().chain(after))
+                    .map(|i| format!("void f{i}(char *a);\n"))
+                    .collect(),
+            };
+            for i in functions {
+                let call = next(i).map_or(String::new(), |f| format!("f{f}(a)"));
+                let sink = if i + 1 == length { "sink(a)" } else { "" };
+                code += &match language {
+                    "py" => format!("def f{i}(a):\n    {call}\n    {sink}\n"),
+                    "go" => format!("func f{i}(a string) {{\n\t{call}\n\t{sink}\n}}\n"),
+                    _ => format!("void f{i}(char *a) {{ {call}; {sink}; }}\n"),
+                };
+            }
+            if file == 0 {
+                code += match language {
+                    "py" => "def main():\n    f0(src())\n",
+                    "go" => "func main() { f0(src()) }\n",
+                    _ => "int main(void) { f0(src()); }\n",
+                };
+            }
+            (format!("src/m{file}.{language}"), code)
+        })
+        .collect()
+}
+
+/// A scan and a watch of the functions of [`chain_of_calls`] follow the taint to the end.
+fn assert_calls_are_followed(language: &str, length: usize, is_ring: bool) {
+    let id = match language {
+        "py" => "python",
+        "cc" => "cpp",
+        other => other,
+    };
+    let dir = TempDir::new("long_chain");
+    let rules = dir.write(
+        "rules.yaml",
+        &format!(
+            "rules:\n- id: r\n  languages: [{id}]\n  severity: ERROR\n  message: m\n  mode: taint\n  \
+             pattern-sources:\n  - pattern: src()\n  pattern-sinks:\n  - pattern: sink(...)\n"
+        ),
+    );
+    for (name, code) in chain_of_calls(language, length, is_ring) {
+        dir.write(&name, &code);
+    }
+    let src = dir.path().join("src");
+    let (code, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!((code, finding_count(&cold)), (Some(1), 1), "{language}");
+    let (_watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(initial["findings"], cold["findings"], "{language}");
+    assert_eq!(initial["completeness"], cold["completeness"], "{language}");
+}
+
+/// A walk of the calls that called itself for each function ran out of stack on these.
+#[test]
+fn a_chain_of_calls_as_long_as_the_project_is_followed() {
+    for language in ["py", "go", "c", "cc"] {
+        assert_calls_are_followed(language, 20_000, false);
+    }
+}
+
+/// The functions of a ring are one group. Ordering them walks them again, with less on the stack
+/// for each, so it takes more of them. The walk is the same for every language.
+#[test]
+fn a_ring_of_calls_as_long_as_the_project_is_followed() {
+    assert_calls_are_followed("py", 100_000, true);
+}
