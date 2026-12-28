@@ -1,5 +1,9 @@
 # Octoscanner in a CI job
 
+Octoscanner looks for security flaws in the source code of a project in Python, Go, C or C++.
+You give it *rules*, which say what to look for, such as data from a web request that reaches a
+shell command. Each match is a *finding*. A *CI job* is the automatic run that checks a change.
+
 ## Run it
 
 ```sh
@@ -17,14 +21,15 @@ case $status in
 esac
 ```
 
-- The binary needs Linux on x86_64 with glibc 2.34 or newer (Debian 12, Ubuntu 22.04). It **does
-  not start on Alpine or Debian 11**; build it from source there.
-- You bring the rules, and check their license. A rule that cannot be loaded stops the scan;
-  `octoscanner validate-rules --rules rules/` tells you beforehand.
-- `--jobs` is one per CPU if you leave it out. Fewer workers need less memory.
-- Give `--output` a file **on a disk**: `/tmp` is often in memory, which counts against the job.
-  Send a large report to a file and not to standard output, where the whole report is held in
-  memory first (a SARIF report of 1.5 GiB: 2.5 GiB of memory on standard output, 0.6 to a file).
+- The binary needs Linux on x86_64 with glibc (the system's C library) 2.34 or newer, as in
+  Debian 12 and Ubuntu 22.04. It **does not start on Alpine or Debian 11**; build it there.
+- Octoscanner comes without rules. Write your own, or use a set whose license you have checked.
+  If one rule does not load, nothing is scanned: try them with `validate-rules --rules rules/`.
+- `--jobs` is how many *workers* analyse at the same time, by default one per CPU. Fewer need
+  less memory.
+- Write `--output` to a **disk**: `/tmp` is often in memory, which counts against the job. Do not
+  send a large report to standard output, where all of it is held in memory: a SARIF report of
+  1.4 GiB took 2.7 GiB of memory that way, and 0.7 GiB to a file.
 
 ## Exit codes
 
@@ -34,49 +39,63 @@ esac
 | 1 | Findings. The analysis may also be incomplete | fail, or as your policy says |
 | 2 | The command, a rule or the configuration is wrong, or the report was not written | fail |
 | 3 | No finding, but something was not analysed | not call it clean |
-| 137 | The scanner was killed, most often for memory. There is no report | fail, and get more memory |
+| 137 | The scanner was killed, mostly for lack of memory (`OOMKilled`) | fail, and give it more |
 
-A memory kill is not a finding: no new report is written (an older one at the same path stays),
-and the CI system usually names the reason (`OOMKilled`).
+A killed scan writes no report; an older one at the same path stays.
 
 ### Exit code 3
 
-A limit was hit, a file has a syntax error or cannot be read, or time ran out. The report says
-which and how often, and `--verbose-incomplete` shows where:
+Something was not analysed in full: a file has a syntax error, cannot be read or is over 2 MiB,
+time ran out, or the scanner reached one of its own limits. The report names each case (a
+*degradation*) and counts it, and `--verbose-incomplete` shows where:
 
 ```sh
 python3 -c 'import json; print(json.load(open("/var/tmp/report.json"))["completeness"]["summary"]["degradation"])'
 ```
 
-**If your gate must not miss a flaw, fail the job on 3**; if the scan only advises, let it pass
-and print the counts. Expect 3 on large projects and C or C++ code: all four projects below hit
-limits, and Redis had about 1,500 syntax errors, nearly all in its copy of jemalloc, whose headers
-are written when it is built. You can raise a limit (`scan --help`) or leave a
-file out (`--exclude`), which also leaves it unchecked. Exit code 1 can be incomplete too: see
-`completeness.has_degradation`.
+**If your job must not miss a flaw, fail it on 3**; if the scan only advises, let it pass and
+print the counts. Expect 3 on large projects and on C or C++ code: all four projects below have
+degradations. Redis has 1,522 syntax errors, 1,428 of them in its copy of jemalloc, a library
+whose header files are written only when it is built. Exit code 1 can be incomplete too
+(`completeness.has_degradation` in the report).
 
-`--strict-complete` also gives 3 for the routine gaps, such as a call whose target is only known
-at run time. Real projects nearly always have some.
+Most limits can be raised (`scan --help`). `--exclude` leaves a file out, and unchecked. Note:
+
+- `POLYMORPHIC_TARGET_BUDGET_EXCEEDED`: 32 or more subclasses override a method that is called on
+  `self`, and not all are followed. Raise `--max-polymorphic-targets`.
+- `FUNCTION_MEMORY_BUDGET_EXCEEDED`: one function needed more than about 320 MiB for one rule, so
+  its analysis ended early. What was found stays. No option raises this limit: split the
+  function or leave the file out.
+
+`--strict-complete` also gives 3 for routine gaps, such as a call whose target is only known
+while the program runs. Real projects nearly always have some. It also turns on
+`--report-lost-taint` (where data goes into code that is not analysed), which makes a scan slower.
 
 ## How much memory
 
 **Plan for the scan to use at most 80 percent of the memory the job really has.** The need
-depends on the rules and the code more than on the size of the project. The table is for
-[ci-guide-rules.yaml](ci-guide-rules.yaml), which takes many sources; "group peak" is what the job
-held, in MiB. It is from octoscanner 0.1.0 (767c27c) on 12 CPUs (`default` is 12 workers), the
-worst peak of 3 runs, on django 5.1.15, prometheus v0.308.0, redis 7.4.1 and ccache v4.11.3. The
-times are from a busy machine; do not plan with them.
+depends on the rules and the code more than on the size of the project. Each worker may use
+about 320 MiB (a rough count) for one long function: with 12 rules and a file made to reach that
+limit, a scan needed 1.5 GiB with `--jobs 4` and 4.0 GiB with 12. If a job runs out of memory,
+lower `--jobs` first.
+
+The table is for [ci-guide-rules.yaml](ci-guide-rules.yaml), which treats many common inputs as
+dangerous. `jobs` is the number of workers (`default`: 12 here), `group peak` the most memory the
+job held in MiB, and `degradations` how often something was not analysed in full. Measured with
+the code of develop at 7179758 on 12 CPUs (django 5.1.15, prometheus v0.308.0, redis 7.4.1,
+ccache v4.11.3): the worst peak and median time of 3 runs, with other small work on the machine,
+so the times are rough.
 
 | sources | files | binary | jobs | format | result | group peak | anon (sampled) | file (sampled) | process peak | report | time s | findings | degradations |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| /var/tmp/ci-guide/django | 2791 | target/release/octoscanner | 1 | json | exit 1 | 253 | 251 | 0 | 263 | 18.8 | 5.2 | 19 | 53 |
-| /var/tmp/ci-guide/django | 2791 | target/release/octoscanner | default | json | exit 1 | 346 | 343 | 0 | 354 | 18.8 | 1.8 | 19 | 53 |
-| /var/tmp/ci-guide/prometheus | 607 | target/release/octoscanner | 1 | json | exit 1 | 187 | 185 | 0 | 196 | 4.3 | 6.3 | 332 | 655 |
-| /var/tmp/ci-guide/prometheus | 607 | target/release/octoscanner | default | json | exit 1 | 228 | 226 | 0 | 237 | 4.3 | 5.3 | 332 | 655 |
-| /var/tmp/ci-guide/redis | 719 | target/release/octoscanner | 1 | json | exit 1 | 1038 | 1035 | 0 | 1048 | 13.6 | 105.7 | 1534 | 3885 |
-| /var/tmp/ci-guide/redis | 719 | target/release/octoscanner | default | json | exit 1 | 1183 | 1180 | 0 | 1193 | 13.6 | 65.8 | 1534 | 3885 |
-| /var/tmp/ci-guide/ccache | 214 | target/release/octoscanner | 1 | json | exit 1 | 58 | 57 | 0 | 70 | 1.4 | 2.8 | 8 | 758 |
-| /var/tmp/ci-guide/ccache | 214 | target/release/octoscanner | default | json | exit 1 | 159 | 156 | 0 | 168 | 1.4 | 1.1 | 8 | 758 |
+| /var/tmp/ci-guide/django | 2791 | target/release/octoscanner | 1 | json | exit 1 | 273 | 270 | 0 | 282 | 18.8 | 4.1 | 21 | 107 |
+| /var/tmp/ci-guide/django | 2791 | target/release/octoscanner | default | json | exit 1 | 357 | 354 | 0 | 365 | 18.8 | 1.3 | 21 | 107 |
+| /var/tmp/ci-guide/prometheus | 607 | target/release/octoscanner | 1 | json | exit 1 | 189 | 187 | 0 | 199 | 4.3 | 5.9 | 332 | 655 |
+| /var/tmp/ci-guide/prometheus | 607 | target/release/octoscanner | default | json | exit 1 | 231 | 229 | 0 | 239 | 4.3 | 4.7 | 332 | 655 |
+| /var/tmp/ci-guide/redis | 719 | target/release/octoscanner | 1 | json | exit 1 | 1042 | 1039 | 0 | 1052 | 13.6 | 49.3 | 1534 | 3885 |
+| /var/tmp/ci-guide/redis | 719 | target/release/octoscanner | default | json | exit 1 | 1202 | 1198 | 0 | 1210 | 13.6 | 34.4 | 1534 | 3885 |
+| /var/tmp/ci-guide/ccache | 214 | target/release/octoscanner | 1 | json | exit 1 | 66 | 63 | 0 | 77 | 1.4 | 1.5 | 8 | 758 |
+| /var/tmp/ci-guide/ccache | 214 | target/release/octoscanner | default | json | exit 1 | 175 | 172 | 0 | 184 | 1.4 | 0.5 | 8 | 758 |
 
 One command fills the table again, from the root of this repository:
 
@@ -88,16 +107,15 @@ python3 scripts/run_ci_trial.py /var/tmp/ci-guide/django /var/tmp/ci-guide/prome
   /var/tmp/ci-guide/ccache --rules docs/ci-guide-rules.yaml --binary target/release/octoscanner --jobs 1,default
 ```
 
-**Measure your own project** before you set the limit of its job, with your rules:
+**Measure your own project** with your rules before you set the memory limit of its job:
 
 ```sh
 python3 scripts/run_ci_trial.py /path/to/project --rules /path/to/rules \
   --binary /path/to/octoscanner --jobs 1,default
 ```
 
-Add `--memory-max 1G` to see whether a scan fits into a limit. The numbers of the whole group
-need Linux 5.19 and systemd 253 with a user session, which many CI runners lack; run it on your
-own machine then.
+Add `--memory-max 1G` to see whether a scan fits into a limit. The numbers for the whole job need
+Linux 5.19 and systemd 253 with a user session, which many CI runners lack.
 
 ## Build it from source
 
@@ -111,8 +129,8 @@ On Alpine, first `apk add build-base cargo`. On Debian 11, build in the official
 `rust:1-bullseye`, which has all of this; the system's own mirrors no longer give a compiler.
 
 The build needs more memory than most scans. Peak of the whole build from an empty `target/`,
-with the crates already downloaded, on 12 CPUs:
+with the crates already downloaded, one build each on 12 CPUs:
 
 | `CARGO_BUILD_JOBS` | 1 | 2 | not set (12) |
 |---|---|---|---|
-| peak, MiB | 1,201 | 1,216 | 1,866 |
+| peak, MiB | 1,218 | 1,305 | 1,673 |
