@@ -2565,7 +2565,7 @@ pattern: |
 --- a.go
 package main
 
-var a = load() //~ gap #210
+var a = load() //~ report, gap #210
 
 func f() {
 	sink(a)
