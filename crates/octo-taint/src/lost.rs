@@ -802,7 +802,6 @@ impl Function<'_> {
                     .map(|(_, value)| self.eval(value, env))
                     .collect();
                 let model = self.library.model(instr.id, call);
-                let result_model = self.library.result_model(instr.id, model);
                 for (number, place) in self.library.exposed_places(instr.id, call) {
                     let others = args.iter().enumerate();
                     let others = others.filter(|(idx, _)| *idx != number);
@@ -977,7 +976,7 @@ impl Function<'_> {
                             );
                         if let Some(code) = unresolved
                             && !on_literal
-                            && (result_model.is_none() || is_unfit)
+                            && (model.is_none() || is_unfit)
                             && !is_covered()
                         {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);
@@ -999,7 +998,7 @@ impl Function<'_> {
                                 self.fill(instr, &buffer, given_at(from), env);
                             }
                         }
-                        match (result_model, &call.callee) {
+                        match (model, &call.callee) {
                             (Some(model), _) => model
                                 .flows_to(Place::Result)
                                 .fold(result, |acc, flow| acc | given_at(flow.from)),

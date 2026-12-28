@@ -3561,7 +3561,7 @@ fn analyze_function_summary(
             .is_some_and(|summary| summary.uses_param(param))
     });
     let endless = blocks_without_exit(cfg);
-    let read_temps = read_temps(cfg);
+    let read_temps = cfg.read_temps();
 
     let mut succs: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
     for &(from, to, _) in &cfg.edges {
@@ -3838,17 +3838,6 @@ fn analyze_function_summary(
         findings: findings.into_values().collect(),
         incomplete,
     }
-}
-
-/// The temporaries whose value `cfg` uses.
-fn read_temps(cfg: &FunctionCfg) -> FxHashSet<TempId> {
-    let mut read = FxHashSet::default();
-    cfg.for_each_read(|_, lval| {
-        if let VarBase::Temp(temp) = lval.base {
-            read.insert(temp);
-        }
-    });
-    read
 }
 
 /// The blocks from which `cfg`, an inner function, never returns. What it writes to a captured
@@ -5335,7 +5324,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                let mut ret_shape = match self.library.result_model(instr.id, call_model) {
+                let mut ret_shape = match call_model {
                     Some(model) => self.result_of(model, &values),
                     None => {
                         let mut out = arg_shape;

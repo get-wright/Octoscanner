@@ -2391,10 +2391,74 @@ def hidden():
     sink(lib.add(src()))
     sink(lib) #~ report
 def imported():
-    sink(box.add(src())) #~ clean, gap not-planned: an import may give a module or an object
+    box.add(src())
     sink(box) #~ report
 --- vendor/lib.py
 box = set()
+
+=== used-result-of-a-call-on-an-import
+--- a.py
+from vendor import lib
+from vendor.lib import items, table
+def main():
+    joined()
+    second()
+    other()
+    filled()
+    kept()
+    default()
+def joined():
+    x = lib.append([], src())
+    sink(x) #~ report
+def second():
+    x = lib.append([], src())
+    y = lib.append([1], [2])
+    sink(y)
+def other():
+    x = lib.append([], src())
+    sink(lib.zeros(3))
+def filled():
+    items.append(src())
+    sink(items) #~ report
+def kept():
+    n = items.append(src())
+    sink(items) #~ report, gap not-planned: a used result shows a function, though `n` is None here
+def default():
+    v = table.setdefault("a", src())
+    sink(table) #~ report
+    sink(v) #~ report
+--- vendor/lib.py
+# A folder `vendor` is not scanned: these are a function and objects of a library.
+def append(a, b):
+    return a + [b]
+def zeros(n):
+    return [0] * n
+items = []
+table = {}
+
+=== dropped-result-of-a-call-on-an-import
+--- a.py
+import asyncio
+from vendor.lib import items, waiting
+def main():
+    conditional(True)
+    asyncio.run(awaited())
+    comprehension()
+def conditional(ok):
+    ok and items.append(src())
+    sink(items) #~ report
+async def awaited():
+    await waiting.add(src())
+    sink(waiting) #~ report
+def comprehension():
+    [items.append(x) for x in [src()]]
+    sink(items) #~ report, gap no-issue: a comprehension keeps the results, so they count as used
+--- vendor/lib.py
+class Waiting(set):
+    async def add(self, x):
+        set.add(self, x)
+items = []
+waiting = Waiting()
 
 === container-method-on-a-name-from-an-import-of-all
 --- a.py

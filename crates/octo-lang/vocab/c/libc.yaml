@@ -34,8 +34,9 @@
 #
 # Such an entry is found by the name of the method alone, so one method name has one entry. Only a
 # call with a receiver finds it: `add(x)` calls a function, whatever its name. `ops.add(x)` of Python
-# after `import ops` may call a function too, which cannot be told from a method of an imported
-# object: the entry says where the data goes, but the result is guessed.
+# after `import ops` may call a function too. An entry with no flow to the result says that nothing
+# is returned, so where the result of such a call is used, a function is meant and the entry does not
+# apply. Where it is not used, the entry applies, as `ops` may well be an imported object.
 #
 # The `fills` of a method do not count yet. A method without `unknown_receiver: true` is not
 # supported yet: if no flow has `receiver`, the entry is taken for that of a function, and no call of
