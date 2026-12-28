@@ -214,6 +214,10 @@ fn the_shipped_files_load() {
     assert!(c.get("strcpy").is_some());
     assert!(c.get("move").is_none());
     assert!(cpp.get("strcpy").is_some() && cpp.get("move").is_some());
+    // That a function only reads is not written down: it follows from its flows.
+    let only_reads = |name| c.get(name).is_some_and(LibraryModel::only_reads);
+    assert!(only_reads("strlen") && only_reads("abort"));
+    assert!(!only_reads("strcpy") && !only_reads("fgets") && !only_reads("read"));
     for (name, model) in cpp.iter() {
         assert!(!model.arguments.is_empty(), "{name}: no `arguments`");
     }

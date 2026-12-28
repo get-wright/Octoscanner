@@ -8,14 +8,15 @@
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::call::{
-    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver, is_modeled, passed_lval,
+    Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, filled_receiver, flows_to,
+    is_modeled, passed_lval, stores_in_receiver,
 };
 use crate::env::{Change, Env, Value};
 use crate::groups::call_groups;
 use crate::held::{self, Fields, Held, Origins};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
-use crate::models::{LibraryCallModel, LibraryModelCatalog};
+use crate::models::LibraryModelCatalog;
 use crate::path::{
     MAYBE_RESULT_FIELD, RESULT_FIELD, any_depth, covers, fold_repeats, has_repeat, is_any_depth,
     is_beside_whole, is_result, is_step_further, join_walks, push_step, result, walks_cycle, widen,
@@ -24,10 +25,10 @@ use crate::solver::{Stop, TaintLimits, TaintTraceStep};
 use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
-    FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
-    IncompleteCode, IncompleteSiteKey, Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch,
-    RuleId, Rval, RvalKind, SelfArgs, SymbolId, TempId, Terminator, TraceStepKind, VarBase,
-    is_result_number,
+    FileCfgs, FileId, Flow, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
+    IncompleteCode, IncompleteSiteKey, LibraryModel, Lval, LvalOffset, ParamRef, Place,
+    ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, SelfArgs, SymbolId, TempId, Terminator,
+    TraceStepKind, VarBase, Write, is_result_number,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -4048,23 +4049,45 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
-    /// Writes what `given`, the arguments after the first, hold into the buffer that a function
-    /// of this model fills with them.
-    fn fill_from_arguments(
+    /// Writes what the arguments hold into the buffers that `model` says the call fills with
+    /// them.
+    fn fill_arguments(
         &mut self,
         instr: IlNodeId,
-        model: LibraryCallModel,
+        model: &LibraryModel,
         call: &CallInstr,
-        given: &[SymShape],
+        values: &CallValues<'_, SymShape>,
         env: &mut SymEnv,
     ) {
-        for buffer in self.library.filled_first_argument(instr, model, call) {
-            let mut src_shape = SymShape::bot();
-            for shape in given {
-                src_shape.join(shape, self.max_shape_depth, self.depth_exceeded);
-            }
-            self.fill_buffer(&buffer, src_shape, env);
+        for (from, buffer) in self.library.written_arguments(instr, model, call) {
+            let given = self.joined(values.at(from));
+            self.fill_buffer(&buffer, given, env);
         }
+    }
+
+    fn joined<'v>(&mut self, values: impl Iterator<Item = &'v SymShape>) -> SymShape {
+        let mut joined = SymShape::bot();
+        for value in values {
+            joined.join(value, self.max_shape_depth, self.depth_exceeded);
+        }
+        joined
+    }
+
+    /// What `model` says the result of a call gets of the values that the call passes.
+    fn result_of(&mut self, model: &LibraryModel, values: &CallValues<'_, SymShape>) -> SymShape {
+        let mut result = SymShape::bot();
+        for flow in flows_to(model, Place::Result) {
+            for value in values.at(flow.from) {
+                if flow.write == Write::Append {
+                    let element = value.clone();
+                    let list = element.into_list(self.max_shape_depth, self.depth_exceeded);
+                    result.join(&list, self.max_shape_depth, self.depth_exceeded);
+                } else {
+                    result.join(value, self.max_shape_depth, self.depth_exceeded);
+                }
+            }
+        }
+        result
     }
 
     /// Adds `added` to what `base` holds at `offsets`.
@@ -5226,15 +5249,27 @@ impl<'a> InterprocTransferCtx<'a> {
                 let call_model = self.library.model(instr.id, call);
 
                 // A model of a function says all that it does. If nothing uses the result, writing
-                // the buffer is all that is left. Values share their taint sets, and a set is
-                // copied when a value that shares it is written: what the buffer held, the first
-                // argument, is let go before the write, or the write would copy it.
+                // buffers is all that is left. Values share their taint sets, and a set is copied
+                // when a value that shares it is written: what a buffer held is let go before the
+                // write, or the write would copy it.
                 if dst.is_none()
                     && let Some(model) = call_model
-                    && !model.mutates_receiver
+                    && !stores_in_receiver(model)
                 {
-                    let given: Vec<SymShape> = arg_shapes.into_iter().skip(1).collect();
-                    self.fill_from_arguments(instr.id, model, call, &given, env);
+                    let mut given = arg_shapes;
+                    let written = |flow: &&Flow| flow.to != Place::Result;
+                    for (position, value) in given.iter_mut().enumerate() {
+                        let mut flows = model.flows.iter().flatten().filter(written);
+                        if !flows.any(|flow| flow.from.has_arg(position)) {
+                            *value = SymShape::bot();
+                        }
+                    }
+                    let values = CallValues {
+                        receiver: None,
+                        args: &given,
+                        kwargs: &kwarg_shapes,
+                    };
+                    self.fill_arguments(instr.id, model, call, &values, env);
                     return ControlFlow::Continue(());
                 }
 
@@ -5246,36 +5281,44 @@ impl<'a> InterprocTransferCtx<'a> {
                     arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
                 }
 
-                if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call))
-                    && !arg_shape.is_empty()
+                let values = CallValues {
+                    receiver: recv_shape.as_ref(),
+                    args: &arg_shapes,
+                    kwargs: &kwarg_shapes,
+                };
+                if let Some(model) = call_model
+                    && let Some(recv_lval) = filled_receiver(model, call)
                 {
-                    env.update(recv_lval.base, |value| {
-                        if recv_lval.offsets.is_empty() {
-                            value.taint_container(
-                                &arg_shape,
+                    let flows = flows_to(model, Place::Receiver);
+                    let stored = self.joined(flows.flat_map(|flow| values.at(flow.from)));
+                    if !stored.is_empty() {
+                        env.update(recv_lval.base, |value| {
+                            if recv_lval.offsets.is_empty() {
+                                value.taint_container(
+                                    &stored,
+                                    self.max_shape_depth,
+                                    self.depth_exceeded,
+                                );
+                                return;
+                            }
+                            let mut sub = value.read_shape(
+                                &recv_lval.offsets,
                                 self.max_shape_depth,
                                 self.depth_exceeded,
                             );
-                            return;
-                        }
-                        let mut sub = value.read_shape(
-                            &recv_lval.offsets,
-                            self.max_shape_depth,
-                            self.depth_exceeded,
-                        );
-                        sub.taint_container(&arg_shape, self.max_shape_depth, self.depth_exceeded);
-                        value.write(
-                            &recv_lval.offsets,
-                            sub,
-                            self.max_shape_depth,
-                            self.depth_exceeded,
-                        );
-                    });
+                            sub.taint_container(&stored, self.max_shape_depth, self.depth_exceeded);
+                            value.write(
+                                &recv_lval.offsets,
+                                sub,
+                                self.max_shape_depth,
+                                self.depth_exceeded,
+                            );
+                        });
+                    }
                 }
 
                 if let Some(model) = call_model {
-                    let given = arg_shapes.get(1..).unwrap_or_default();
-                    self.fill_from_arguments(instr.id, model, call, given, env);
+                    self.fill_arguments(instr.id, model, call, &values, env);
                 }
 
                 let is_builtin =
@@ -5295,18 +5338,15 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                let mut ret_shape = if call_model.is_some_and(|m| !m.return_propagates) {
+                let has_no_result =
+                    |model: &LibraryModel| flows_to(model, Place::Result).next().is_none();
+                let mut ret_shape = if call_model.is_some_and(has_no_result) {
                     SymShape::bot()
                 } else {
-                    let mut out = arg_shape;
-                    if call_model.is_some_and(|m| m.adds_elements) {
-                        let mut args = arg_shapes.into_iter();
-                        out = args.next().unwrap_or_default();
-                        for added in args {
-                            let list = added.into_list(self.max_shape_depth, self.depth_exceeded);
-                            out.join(&list, self.max_shape_depth, self.depth_exceeded);
-                        }
-                    }
+                    let mut out = match call_model {
+                        Some(model) => self.result_of(model, &values),
+                        None => arg_shape,
+                    };
                     if let Some(rs) = recv_shape {
                         out.join(&rs, self.max_shape_depth, self.depth_exceeded);
                     }

@@ -12,9 +12,10 @@ use crate::cpp_index::{
     is_number_type_word,
 };
 use crate::header_lookup::{Fitting, HeaderLookup, UnitText};
+use crate::vocab;
 use octo_core::{
     ByteSpan, CallResolution, FileId, FuncId, IncompleteCode, IncompleteSiteKey, SelfArg,
-    cpp_function_arguments, may_take, without_std_prefix,
+    without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::OnceCell;
@@ -641,8 +642,9 @@ impl Resolver<'_> {
         // Whether one of the names is of a library function that can take the arguments.
         let written = call.arg_types.len();
         let is_library = call.callee_names.iter().any(|name| {
-            cpp_function_arguments(strip_template_args(name))
-                .any(|takes| may_take(&takes, written, call.packs))
+            vocab::cpp_functions()
+                .get(strip_template_args(name))
+                .is_some_and(|function| function.may_take(written, call.packs))
         });
         if is_library && self.may_mean_library(site, &found) {
             found.certainty = Certainty::MayBeOther;
@@ -1193,5 +1195,5 @@ fn is_known_library_name(call: &CppCallHint, name: &str) -> bool {
                 "c_str" | "data" | "size" | "length" | "empty" | "begin" | "end" | "substr"
             );
     }
-    cpp_function_arguments(name).next().is_some()
+    vocab::cpp_functions().get(name).is_some()
 }

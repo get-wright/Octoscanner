@@ -31,6 +31,13 @@ pub fn cpp_functions() -> &'static FunctionModels {
     &CPP
 }
 
+/// Whether a call of `name` with `written` arguments can mean a C function that changes nothing
+/// the program has.
+pub(crate) fn only_reads(name: &str, written: usize) -> bool {
+    let function = c_functions().get(name);
+    function.is_some_and(|function| function.only_reads() && function.may_take(written, 0))
+}
+
 fn shipped(files: &[&[Shipped]]) -> FunctionModels {
     let mut functions = FunctionModels::default();
     for &(path, source) in files.iter().copied().flatten() {

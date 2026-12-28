@@ -8,7 +8,9 @@
 //! All results are precision-tier gaps: they never change a finding or the default exit code.
 
 use crate::bind::BoundTaintSpecs;
-use crate::call::{Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver};
+use crate::call::{
+    Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, filled_receiver, flows_to,
+};
 use crate::env::{Change, Env, Value};
 use crate::groups::call_groups;
 use crate::inner::{InnerRuns, State, Step, captures_of};
@@ -18,8 +20,8 @@ use crate::solver::{Stop, TaintLimits};
 use octo_core::{
     ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
-    ParamRef, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator, UNPACKED_ARGS_MARKER,
-    VarBase,
+    ParamRef, Place, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator,
+    UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -979,21 +981,35 @@ impl Function<'_> {
                         {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);
                         }
-                        if let Some(lval) = model.and_then(|m| filled_receiver(m, call)) {
-                            self.store(instr, lval.base, args_in, env);
+                        let values = CallValues {
+                            receiver: receiver.as_ref(),
+                            args: &args,
+                            kwargs: &kwargs,
+                        };
+                        let given_at = |place| values.at(place).fold(0, |acc, &o| acc | o);
+                        if let Some(model) = model {
+                            if let Some(lval) = filled_receiver(model, call) {
+                                let flows = flows_to(model, Place::Receiver);
+                                let stored = flows.fold(0, |acc, flow| acc | given_at(flow.from));
+                                self.store(instr, lval.base, stored, env);
+                            }
+                            let written = self.library.written_arguments(instr.id, model, call);
+                            for (from, buffer) in written {
+                                self.fill(instr, &buffer, given_at(from), env);
+                            }
                         }
-                        let filled =
-                            model.map(|m| self.library.filled_first_argument(instr.id, m, call));
-                        for buffer in filled.into_iter().flatten() {
-                            let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
-                            self.fill(instr, &buffer, rest, env);
-                        }
-                        if model.is_some_and(|m| !m.return_propagates) {
-                            result
-                        } else if let CallTarget::Dynamic(callee) = &call.callee {
-                            result | inputs | self.eval(callee, env)
-                        } else {
-                            result | inputs
+                        match (model, &call.callee) {
+                            (Some(model), _) => {
+                                let mut flows = flows_to(model, Place::Result).peekable();
+                                if flows.peek().is_some() {
+                                    result |= receiver.unwrap_or(0);
+                                }
+                                flows.fold(result, |acc, flow| acc | given_at(flow.from))
+                            }
+                            (None, CallTarget::Dynamic(callee)) => {
+                                result | inputs | self.eval(callee, env)
+                            }
+                            (None, _) => result | inputs,
                         }
                     }
                 };
