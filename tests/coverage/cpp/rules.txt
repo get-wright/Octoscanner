@@ -1252,3 +1252,13 @@ void f(int *t, int w) {
     sink(1, t[i] ? 1 : 2);
     sink(1, ({ t[i] || (w = 1); })); //~ report, gap no-issue: a statement expression is not followed to its value
 }
+
+=== rule-name-of-a-template
+--- rule
+pattern: load
+--- a.cc
+void f() {
+    auto x = load<int>(); //~ report
+    load<int>(); //~ report
+    loader<int>();
+}

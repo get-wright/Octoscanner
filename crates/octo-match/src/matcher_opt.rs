@@ -820,6 +820,16 @@ impl<'a> OptRuleMatcher<'a> {
         }
     }
 
+    /// Whether `id` may match the name `token`: it is written so, `f<T>` being an `f`, or it
+    /// may stand for an import of that name.
+    fn may_be_named(&self, id: AstNodeId, token: u32) -> bool {
+        let text = self.ast.node_text(id);
+        self.plan.token_id(text) == Some(token)
+            || is_template_name(self.ast, text)
+                && self.plan.token_id(template_base(text)) == Some(token)
+            || self.ast.names.has(id)
+    }
+
     fn match_compiled_pattern(&mut self, pid: PatternId) -> Vec<CachedPatternHit> {
         let pat = &self.plan.patterns[pid.0 as usize];
         if pat.root_children.is_empty() {
@@ -858,8 +868,7 @@ impl<'a> OptRuleMatcher<'a> {
                         break;
                     }
                     if let Some(req_tok) = *root_ident
-                        && self.plan.token_id(self.ast.node_text(src_id)) != Some(req_tok)
-                        && !self.ast.names.has(src_id)
+                        && !self.may_be_named(src_id, req_tok)
                     {
                         continue;
                     }
