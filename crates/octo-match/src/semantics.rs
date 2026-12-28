@@ -864,8 +864,8 @@ fn is_value_by_common_rules(ast: &NormalizedAst, parent: AstNodeId, id: AstNodeI
         Label | LabeledStmt | KeywordArg | ClassDef | Cast => !first,
         // The name and the result type of `int a()`.
         FunctionDef => ast.node(id).kind != Identifier,
-        // The object of `a.b`. Neither part of `a::b` is a value, only the whole.
-        Attribute => first && ast.op_text(parent) != "::",
+        // The object of `a.b`, and the `b` of C++'s `a.*b`. Neither part of `a::b` is a value.
+        Attribute => first && ast.op_text(parent) != "::" || written_before(ast, id).ends_with('*'),
         _ => true,
     }
 }
@@ -892,13 +892,12 @@ fn is_python_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
         Lambda => !is_python_parameter(ast, id),
         // `case *a`, `case C(a=1)`, and the names that `def f[a]` and `type a = int` declare.
         Opaque(_) => {
-            let after = ByteSpan::new(ast.node(id).span.end, ast.node(parent).span.end);
             let owner = |kind| matches!(kind, FunctionDef | ClassDef);
             let type_parameters = parent_is(ast, parent, owner);
             // `def f(*args: *a)` unpacks a value.
             let captured = parent_is(ast, parent, |kind| matches!(kind, Opaque(_)));
             !(captured && written_before(ast, id).ends_with('*')
-                || ast.slice(after).trim_start().starts_with('=')
+                || written_after(ast, id).starts_with('=')
                 || detail_is(ast, id, ContainerKind::Other) && type_parameters)
         }
         Container => match container_kind(ast, parent) {
@@ -984,8 +983,11 @@ fn is_c_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
             written_before(ast, id).ends_with('=')
                 || ast.node(parent).parent.is_some_and(constructs)
         }
-        // `int a;`
-        Declaration => !(kind == Identifier || is_declarator(ast, id)),
+        // `int a;`, but not `if (T *a = f())`.
+        Declaration => {
+            !(kind == Identifier || is_declarator(ast, id))
+                || written_after(ast, id).starts_with(['=', '{'])
+        }
         // `int *a(void)`: the name, with what stands around it.
         FunctionDef => kind != Identifier,
         // `Z a(x);` declares `a`; `Z` is its type.
@@ -1005,10 +1007,9 @@ fn is_c_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
         Container => match container_kind(ast, parent) {
             // A member of a struct or class is a value where it is given one, as in `int a = 1;`.
             Some(ContainerKind::StructField) => {
-                let after = ByteSpan::new(ast.node(id).span.end, ast.node(parent).span.end);
                 !(kind == Identifier || is_declarator(ast, id))
                     || written_before(ast, id).ends_with('=')
-                    || ast.slice(after).trim_start().starts_with(['=', '{', ':'])
+                    || written_after(ast, id).starts_with(['=', '{', ':'])
             }
             Some(ContainerKind::Other) => is_value_in_c_container(ast, parent, id),
             _ => true,
@@ -1117,6 +1118,13 @@ fn written_before(ast: &NormalizedAst, id: AstNodeId) -> &str {
         .map_or(node.span.start, |p| ast.node(p).span.start);
     ast.slice(ByteSpan::new(from, node.span.start))
         .trim_end_matches(|c: char| c.is_whitespace() || c == '(')
+}
+
+/// What is written after `id` within its parent, without the spaces in front.
+fn written_after(ast: &NormalizedAst, id: AstNodeId) -> &str {
+    let node = ast.node(id);
+    let to = node.parent.map_or(node.span.end, |p| ast.node(p).span.end);
+    ast.slice(ByteSpan::new(node.span.end, to)).trim_start()
 }
 
 /// Whether `id` is the key or the designator of an entry in Go or C.

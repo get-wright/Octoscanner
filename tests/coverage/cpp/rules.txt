@@ -1296,6 +1296,11 @@ void f() {
     new (argv) int; //~ report
     throw argv; //~ report
     x = argv(1); //~ report
+    while (T *argv = next()) {} //~ report
+    if (auto argv = g() - h) [[likely]] {} //~ report
+    switch (int argv = g()) {} //~ report
+    (x.*argv)(); //~ report
+    y = x->*argv; //~ report
     static_cast<int>(argv); //~ report
 }
 
