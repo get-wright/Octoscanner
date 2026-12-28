@@ -935,6 +935,8 @@ func f() {
 	)
 }
 "#;
+    let go_struct = "package m\n\nfunc f() {\n\tvar v struct {\n\t\ta int\n\t}\n}\n";
+    assert_each(go, go_struct, &[("var $V struct { ... }", &[4])]);
     for (pattern, expected) in [
         ("$X = src()", &[3, 4, 7, 8, 9, 12][..]),
         ("$X := src()", &[9]),
@@ -3139,11 +3141,9 @@ fn known_differences_from_semgrep() {
     );
     // Semgrep reports the content, columns 4 to 5.
     assert_focus(python, "f(\"a\")\n", &[("f(\"$X\")", "$X", &[(1, 3, 6)])]);
-    // Semgrep also reports lines 4 and 5: a `var` declaration as `=`, and the tuple return.
+    // Semgrep also reports line 5: the tuple return.
     let go = "package m\nfunc f() (int, int) {\n\tx = 1\n\tvar y = 1\n\treturn 1, 2\n}\n";
-    assert_each(LanguageId::Go, go, &[("$X = 1", &[3]), ("return $X", &[])]);
-    // Semgrep reports nothing: the code has no `const`.
-    assert_each(LanguageId::Go, go, &[("const $X = 1", &[4])]);
+    assert_each(LanguageId::Go, go, &[("return $X", &[])]);
     // Semgrep reports nothing.
     let types = "package m\nfunc f() {\n\tswitch x.(type) {\n\tcase *T:\n\t}\n\tswitch x.(type) {\n\tcase T:\n\t}\n}\n";
     let pointers = [
@@ -3241,9 +3241,6 @@ fn known_limits_of_the_supported_forms() {
     // [1] both times.
     assert_each(python, "print(x)\n", &[("print $X", &[])]);
     assert_each(python, "print x\n", &[("print($X)", &[])]);
-    let go = "package m\n\nfunc f() {\n\tvar v struct {\n\t\ta int\n\t}\n}\n";
-    // [4].
-    assert_each(LanguageId::Go, go, &[("var $V struct { ... }", &[])]);
     // [1, 2]: a parameter with a default.
     assert_each(
         LanguageId::Cpp,

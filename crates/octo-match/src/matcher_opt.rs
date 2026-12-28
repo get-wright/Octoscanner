@@ -905,6 +905,10 @@ impl<'a> OptRuleMatcher<'a> {
                         if let Some(req_kind) = *first_stmt_kind
                             && ast_kind_index(self.ast.node(first_src).kind)
                                 != ast_kind_index(req_kind)
+                            // A Go `var` holds assignments.
+                            && !(req_kind == AstNodeKind::Assign
+                                && pat.ast.language == LanguageId::Go
+                                && self.ast.node(first_src).kind == AstNodeKind::Declaration)
                         {
                             continue;
                         }
