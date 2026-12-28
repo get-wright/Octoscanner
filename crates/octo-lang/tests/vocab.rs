@@ -31,7 +31,7 @@ models:
     .unwrap();
     let flow = |from, to, write| Flow { from, to, write };
     let sprintf = LibraryModel {
-        arguments: vec![2..=usize::MAX],
+        arguments: std::iter::once(2..=usize::MAX).collect(),
         flows: Some(vec![
             flow(Place::ArgsFrom(1), Place::Arg(0), Write::Replace),
             flow(Place::ArgsFrom(0), Place::Result, Write::Part),
