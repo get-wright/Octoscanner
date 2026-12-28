@@ -2257,6 +2257,27 @@ delattr(A, "show")
 def main():
     A().show(src())
 
+=== name-put-together-that-delattr-deletes-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+delattr(A, "sh" + "ow")
+def main():
+    A().show(src())
+
+=== delattr-of-a-module-with-a-space-leaves-the-base-method
+import builtins
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+builtins. delattr(A, "show")
+def main():
+    A().show(src())
+
 === name-written-by-setattr-of-type-leaves-the-base-method
 class Base:
     def show(self, v):

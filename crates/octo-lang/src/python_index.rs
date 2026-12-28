@@ -839,7 +839,11 @@ const ANY_NAME: &str = "*";
 /// `vars` gives a dictionary with all names, which can be written to.
 fn name_written_by_call<'a>(ast: &'a NormalizedAst, call: &[AstNodeId]) -> Option<&'a str> {
     let (&callee, args) = call.split_first()?;
-    let name = match ast.node_text(callee).rsplit('.').next()? {
+    let function = match ast.node(callee).kind {
+        AstNodeKind::Attribute => *ast.child_ids(callee).last()?,
+        _ => callee,
+    };
+    let name = match ast.node_text(function) {
         "setattr" | "__setattr__" => args.iter().nth_back(1),
         "delattr" | "__delattr__" => args.last(),
         "vars" | "locals" => None,
@@ -847,7 +851,10 @@ fn name_written_by_call<'a>(ast: &'a NormalizedAst, call: &[AstNodeId]) -> Optio
     };
     let text = name.and_then(|&name| {
         let text = ast.node_text(name).strip_prefix(['"', '\''])?;
-        text.strip_suffix(['"', '\''])
+        let text = text.strip_suffix(['"', '\''])?;
+        // Not so for `"sh" + "ow"`, a text with an escape, or `"module.Class.show"`.
+        let is_name = text.chars().all(|c| c.is_alphanumeric() || c == '_');
+        is_name.then_some(text)
     });
     Some(text.unwrap_or(ANY_NAME))
 }
