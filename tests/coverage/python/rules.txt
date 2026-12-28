@@ -2134,3 +2134,15 @@ def g(a):
     sink(b) #~ report
 def h(x):
     sink(o.x)
+
+=== rule-annotation-that-starts-with-type-is-a-value
+--- rule
+patterns:
+- pattern: $X
+- metavariable-regex:
+    metavariable: $X
+    regex: '^type\[int\]$'
+--- a.py
+def f(a: type[int] | None): pass #~ report
+x: type[int] | None = None #~ report
+

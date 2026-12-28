@@ -1111,6 +1111,7 @@ enum E { C = argv }; //~ report
 struct S { int x : argv; };  //~ report
 struct B { int argv : 1; }; //~ report
 int y = sizeof(int[argv]); //~ report
+void h(int[argv]); //~ report
 struct S s = { .x = argv }; //~ report
 void f(void) {
     argv; //~ report
@@ -1274,3 +1275,18 @@ void f(char **argv) {
 void g(struct s *x) {
     sink(x->argv);
 }
+
+=== rule-parameter-and-enum-braces-are-no-values
+--- rule
+patterns:
+- pattern: $X
+- metavariable-regex:
+    metavariable: $X
+    regex: '^(int argv|\{nbits = 3\}|y)$'
+--- a.c
+void f(int argv);
+enum { nbits = 3 };
+void g(int y) {
+    x = y; //~ report
+}
+

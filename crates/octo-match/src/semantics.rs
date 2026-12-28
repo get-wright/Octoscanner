@@ -895,10 +895,9 @@ fn is_python_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
             let after = ByteSpan::new(ast.node(id).span.end, ast.node(parent).span.end);
             let owner = |kind| matches!(kind, FunctionDef | ClassDef);
             let type_parameters = parent_is(ast, parent, owner);
-            let alias = first && starts_with_keyword(ast.node_text(parent), "type");
             !(written_before(ast, id).ends_with('*')
                 || ast.slice(after).trim_start().starts_with('=')
-                || detail_is(ast, id, ContainerKind::Other) && (type_parameters || alias))
+                || detail_is(ast, id, ContainerKind::Other) && type_parameters)
         }
         Container => match container_kind(ast, parent) {
             // `as a` gives a value in a `with`, and not in an `except` or a `case`.
@@ -938,10 +937,9 @@ fn is_go_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
             Some(ContainerKind::TypeAssertion) => first,
             // `[]a`, `*a`, `map[a]b`; the length in `[a]int` is a value.
             Some(ContainerKind::PunctuatedType(form)) => !name || form == TypeForm::Array && first,
-            // The type in `a{}`.
+            // The type and the braces of `a{...}`.
             Some(ContainerKind::List) => {
-                let two = ast.child_ids(parent).len() == 2;
-                !(name && first && two && !ast.node_text(parent).starts_with('{'))
+                ast.child_ids(parent).len() != 2 || ast.node_text(parent).starts_with('{')
             }
             // Fields, methods and types, but for a name alone, which is embedded. The header of
             // a `for` is kept as such a container too.
@@ -967,7 +965,7 @@ fn is_c_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
         return true;
     };
     // `.a = 1`
-    if is_member_key(ast, id) || is_member_key(ast, parent) {
+    if is_member_key(ast, id) {
         return false;
     }
     let first = is_first(ast, parent, id);
@@ -981,7 +979,7 @@ fn is_c_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
         // `int x = a` among parameters.
         Parameter => {
             let constructs = |list| is_constructor_arguments(ast, list);
-            written_before(ast, id).ends_with(['=', ':'])
+            written_before(ast, id).ends_with('=')
                 || ast.node(parent).parent.is_some_and(constructs)
         }
         // `int a;`
@@ -996,7 +994,7 @@ fn is_c_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
                 .child_ids(parent)
                 .split_last()
                 .map_or(&[][..], |(_, h)| h);
-            !(ast.language == LanguageId::Cpp && first && is_range_for(ast, header))
+            !(first && is_range_for(ast, header))
         }
         // The type in `new a`.
         Call => {
@@ -1045,7 +1043,7 @@ fn is_in_doubled_index(ast: &NormalizedAst, parent: AstNodeId, id: AstNodeId) ->
 /// The C lowerer keeps types, namespaces, enumerators and much else as containers, which differ
 /// only in what is written.
 fn is_value_in_c_container(ast: &NormalizedAst, container: AstNodeId, id: AstNodeId) -> bool {
-    const NAMING: [&str; 14] = [
+    const NAMING: [&str; 12] = [
         "struct",
         "union",
         "enum",
@@ -1056,10 +1054,8 @@ fn is_value_in_c_container(ast: &NormalizedAst, container: AstNodeId, id: AstNod
         "typename",
         "friend",
         "operator",
-        "extern",
         "template",
         "->",
-        "...",
     ];
     let text = ast.node_text(container);
     // A base class, a captured variable and an enumerator.
@@ -1118,7 +1114,7 @@ fn written_before(ast: &NormalizedAst, id: AstNodeId) -> &str {
         .parent
         .map_or(node.span.start, |p| ast.node(p).span.start);
     ast.slice(ByteSpan::new(from, node.span.start))
-        .trim_end_matches(|c: char| c.is_whitespace() || c == '(' || c == '\\')
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '(')
 }
 
 /// Whether `id` is the key or the designator of an entry in Go or C.

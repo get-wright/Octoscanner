@@ -2662,12 +2662,13 @@ func asserted(argv any) int {
 }
 
 func sized(x []int) {
-	var buf [argv]byte     //~ report
-	_ = T{argv}            //~ report
+	const argv = 4         //~ report
+	var _ [argv]byte       //~ report
+	_ = U{argv}            //~ report
 	_ = []T{{argv, 1}}     //~ report
 }
 
-func indexedThrough(x T) {
+func indexedThrough(x U) {
 	argv[x.a][x.b] = 1 //~ report
 	_ = argv[x.a][x.b] //~ report
 }
@@ -2705,18 +2706,6 @@ func f(x any) {
 }
 
 func g() argv { return T5{} }
-
-var b [3]argv
-
-type S struct {
-	x argv.T
-	y []argv.T
-}
-
-func h(p unsafe.Pointer) {
-	_ = (*struct{ argv int })(p)
-	_ = f[struct{ argv, b int }](p)
-}
 
 === rule-name-of-a-member
 --- rule
@@ -2861,3 +2850,41 @@ package p
 var m = map[K]int{
 	{1}: 2, //~ report
 }
+
+=== rule-type-braces-and-parameter-are-no-values
+--- rule
+patterns:
+- pattern: $X
+- metavariable-regex:
+    metavariable: $X
+    regex: '^(\[\]int|\{1\}|argv int)$'
+--- a.go
+package p
+
+func f(argv int) {
+	_ = []int{1}
+	_ = [][]int{{1}} //~ report
+}
+
+=== rule-name-within-a-type-expression
+--- rule
+pattern: argv
+--- a.go
+package p
+
+import "unsafe"
+
+var b [3]argv
+
+type S struct {
+	x argv.T
+	y []argv.T
+}
+
+func g[T any](p unsafe.Pointer) {}
+
+func h(p unsafe.Pointer) {
+	_ = (*struct{ argv int })(p)
+	g[struct{ argv, b int }](p)
+}
+

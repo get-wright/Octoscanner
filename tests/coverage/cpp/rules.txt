@@ -1326,6 +1326,12 @@ extern "C" { argv q; }
 template class argv<int>;
 template <class... argv> struct P {};
 int *const argv2 = 0, *const argv;
+static const enum argv e2 = 0;
+struct T2 { operator argv() const; };
+template <class, class argv = int> struct Q {};
+using A = argv;
+template <typename T, typename argv> void t3() {}
+template void b<argv>::append(int);
 template <typename argv> void t1() {}
 template <class argv> struct S1 {};
 template <int argv> void t2() {}
