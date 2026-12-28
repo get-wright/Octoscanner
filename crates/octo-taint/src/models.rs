@@ -56,7 +56,8 @@ impl LibraryModelCatalog {
             catalog.register(name, passing([stores]));
         }
         let returns = (ARGUMENTS, Place::Result, Write::Part);
-        catalog.register("setdefault", passing([stores, returns]));
+        let returns_held = (Place::Receiver, Place::Result, Write::Part);
+        catalog.register("setdefault", passing([stores, returns, returns_held]));
         catalog
     }
 

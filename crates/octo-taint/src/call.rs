@@ -266,16 +266,14 @@ impl<'a> LibraryCalls<'a> {
     ) -> Vec<(Place, WrittenBuffer)> {
         let passes = |from: Place| match from {
             Place::Receiver => call.receiver.is_some(),
-            _ => (0..call.args.len()).any(|position| from.has_arg(position)),
+            _ => !from.args(&call.args).is_empty(),
         };
         let mut written = Vec::new();
         for flow in model.flows.iter().flatten() {
             if !passes(flow.from) {
                 continue;
             }
-            let args = call.args.iter().enumerate();
-            let args = args.filter(|(position, _)| flow.to.has_arg(*position));
-            for (_, arg) in args {
+            for arg in flow.to.args(&call.args) {
                 let Some(buffer) = self.written_buffer(instr, flow.write, arg) else {
                     continue;
                 };
@@ -299,9 +297,8 @@ impl<'a> LibraryCalls<'a> {
         let model = self.models.function_named(call).filter(|_| !is_variable);
         let fills = model.into_iter().flat_map(|model| &model.fills);
         fills.flat_map(move |fill| {
-            let args = call.args.iter().enumerate();
-            let args = args.filter(|(position, _)| fill.to.has_arg(*position));
-            args.filter_map(move |(_, arg)| self.written_buffer(instr, fill.write, arg))
+            let filled = fill.to.args(&call.args).iter();
+            filled.filter_map(move |arg| self.written_buffer(instr, fill.write, arg))
         })
     }
 }
@@ -318,13 +315,11 @@ impl<'a, T> CallValues<'a, T> {
     /// others, so a place that goes on to the last argument has them too.
     pub(crate) fn at(&self, place: Place) -> impl Iterator<Item = &'a T> + use<'a, T> {
         let receiver = self.receiver.filter(|_| place == Place::Receiver);
-        let args = self.args.iter().enumerate();
-        let args = args.filter(move |(position, _)| place.has_arg(*position));
         let keywords: &[T] = match place {
             Place::ArgsFrom(_) => self.kwargs,
             Place::Receiver | Place::Arg(_) | Place::Result => &[],
         };
-        let args = args.map(|(_, value)| value);
+        let args = place.args(self.args);
         receiver.into_iter().chain(args).chain(keywords)
     }
 }

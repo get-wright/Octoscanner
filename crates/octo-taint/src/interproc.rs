@@ -5336,35 +5336,31 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                let has_no_result =
-                    |model: &LibraryModel| flows_to(model, Place::Result).next().is_none();
-                let mut ret_shape = if call_model.is_some_and(has_no_result) {
-                    SymShape::bot()
-                } else {
-                    let mut out = match call_model {
-                        Some(model) => self.result_of(model, &values),
-                        None => arg_shape,
-                    };
-                    if let Some(rs) = recv_shape {
-                        out.join(&rs, self.max_shape_depth, self.depth_exceeded);
-                    }
-                    // It may call every function it gets, and return what that returns.
-                    let results = out.results(self.depth_exceeded);
-                    out.join(&results, self.max_shape_depth, self.depth_exceeded);
-                    let function = match (callee, self.cfg.nesting.called.get(&instr.id)) {
-                        (CallTarget::Dynamic(rv), _) => {
-                            let function = self.eval_rval(rv, env);
-                            out.join(&function, self.max_shape_depth, self.depth_exceeded);
-                            function
+                let mut ret_shape = match call_model {
+                    Some(model) => self.result_of(model, &values),
+                    None => {
+                        let mut out = arg_shape;
+                        if let Some(rs) = recv_shape {
+                            out.join(&rs, self.max_shape_depth, self.depth_exceeded);
                         }
-                        (_, Some(&var)) => env.value(VarBase::Local(var)),
-                        _ => SymShape::bot(),
-                    };
-                    let returned =
-                        function.read_shape(&[result()], self.max_shape_depth, self.depth_exceeded);
-                    out.join(&returned, self.max_shape_depth, self.depth_exceeded);
-                    out
+                        out
+                    }
                 };
+                // It may call every function it gets, and return what that returns.
+                let results = ret_shape.results(self.depth_exceeded);
+                ret_shape.join(&results, self.max_shape_depth, self.depth_exceeded);
+                let function = match (callee, self.cfg.nesting.called.get(&instr.id)) {
+                    (CallTarget::Dynamic(rv), _) => {
+                        let function = self.eval_rval(rv, env);
+                        ret_shape.join(&function, self.max_shape_depth, self.depth_exceeded);
+                        function
+                    }
+                    (_, Some(&var)) => env.value(VarBase::Local(var)),
+                    _ => SymShape::bot(),
+                };
+                let returned =
+                    function.read_shape(&[result()], self.max_shape_depth, self.depth_exceeded);
+                ret_shape.join(&returned, self.max_shape_depth, self.depth_exceeded);
                 if let Some(guessed) = guessed_ret {
                     ret_shape.join(&guessed, self.max_shape_depth, self.depth_exceeded);
                 }

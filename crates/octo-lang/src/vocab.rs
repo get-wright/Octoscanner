@@ -12,14 +12,14 @@ use std::sync::LazyLock;
 /// The format of the files that are read.
 const VERSION: i64 = 1;
 
-/// A shipped file: its path in this crate, and its text.
-type Shipped = (&'static str, &'static str);
-
-const C_FILES: &[Shipped] = &[("vocab/c/libc.yaml", include_str!("../vocab/c/libc.yaml"))];
-const CPP_FILES: &[Shipped] = &[("vocab/cpp/std.yaml", include_str!("../vocab/cpp/std.yaml"))];
-
-static C: LazyLock<FunctionModels> = LazyLock::new(|| shipped(&[C_FILES]));
-static CPP: LazyLock<FunctionModels> = LazyLock::new(|| shipped(&[C_FILES, CPP_FILES]));
+static C: LazyLock<FunctionModels> = LazyLock::new(|| {
+    let source = include_str!("../vocab/c/libc.yaml");
+    shipped(FunctionModels::default(), "vocab/c/libc.yaml", source)
+});
+static CPP: LazyLock<FunctionModels> = LazyLock::new(|| {
+    let source = include_str!("../vocab/cpp/std.yaml");
+    shipped(C.clone(), "vocab/cpp/std.yaml", source)
+});
 
 /// The shipped entries for C.
 pub fn c_functions() -> &'static FunctionModels {
@@ -38,12 +38,10 @@ pub(crate) fn only_reads(name: &str, written: usize) -> bool {
     function.is_some_and(|function| function.only_reads() && function.may_take(written, 0))
 }
 
-fn shipped(files: &[&[Shipped]]) -> FunctionModels {
-    let mut functions = FunctionModels::default();
-    for &(path, source) in files.iter().copied().flatten() {
-        // A test reads them, so a mistake in one does not reach a user.
-        read(&mut functions, path, source).expect("a shipped vocab file");
-    }
+/// `functions` and the entries of a shipped file.
+fn shipped(mut functions: FunctionModels, path: &str, source: &str) -> FunctionModels {
+    // A test reads them, so a mistake in one does not reach a user.
+    read(&mut functions, path, source).expect("a shipped vocab file");
     functions
 }
 
@@ -78,12 +76,13 @@ pub fn read(functions: &mut FunctionModels, file: &str, source: &str) -> Result<
             None => reader.error_at(Marker::new(0, 1, 0), "the vocab file is empty"),
         });
     };
-    let top = reader.mapping(root, &["version", "models"])?;
-    let version = top.required("version")?;
+    let [version, models] = reader.mapping(root, ["version", "models"])?;
+    let version = version.ok_or_else(|| reader.missing(root, "version"))?;
     if !matches!(&version.data, YamlData::Value(Scalar::Integer(VERSION))) {
         return Err(reader.error(version, format!("`version` must be {VERSION}")));
     }
-    for entry in reader.list(top.required("models")?)? {
+    let models = models.ok_or_else(|| reader.missing(root, "models"))?;
+    for entry in reader.list(models)? {
         reader.add_model(functions, entry)?;
     }
     Ok(())
@@ -93,26 +92,7 @@ struct Reader<'a> {
     index: SourceIndex<'a>,
 }
 
-/// A mapping of which all keys are known.
-struct Mapping<'r, 'n, 'a> {
-    reader: &'r Reader<'a>,
-    node: &'n MarkedYaml<'n>,
-    entries: Vec<(&'n str, &'n MarkedYaml<'n>)>,
-}
-
-impl<'n> Mapping<'_, 'n, '_> {
-    fn get(&self, key: &str) -> Option<&'n MarkedYaml<'n>> {
-        let found = self.entries.iter().find(|(name, _)| *name == key);
-        found.map(|&(_, value)| value)
-    }
-
-    fn required(&self, key: &str) -> Result<&'n MarkedYaml<'n>, VocabError> {
-        let missing = || self.reader.error(self.node, format!("missing `{key}`"));
-        self.get(key).ok_or_else(missing)
-    }
-}
-
-impl<'a> Reader<'a> {
+impl Reader<'_> {
     fn error_at(&self, at: Marker, message: impl Into<String>) -> VocabError {
         VocabError {
             location: self.index.location_from_marker(at),
@@ -127,28 +107,29 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn mapping<'r, 'n>(
-        &'r self,
+    /// The values that the mapping `node` has for `keys`. Any other key is a mistake.
+    fn mapping<'n, const N: usize>(
+        &self,
         node: &'n MarkedYaml<'n>,
-        keys: &[&str],
-    ) -> Result<Mapping<'r, 'n, 'a>, VocabError> {
+        keys: [&str; N],
+    ) -> Result<[Option<&'n MarkedYaml<'n>>; N], VocabError> {
         let YamlData::Mapping(map) = &node.data else {
             return Err(self.error(node, "expected a mapping"));
         };
-        let mut entries = Vec::with_capacity(map.len());
+        let mut values = [None; N];
         for (key, value) in map {
-            let known = as_str(key).filter(|name| keys.contains(name));
-            let Some(name) = known else {
+            let known = as_str(key).and_then(|name| keys.iter().position(|key| *key == name));
+            let Some(position) = known else {
                 let written = self.index.slice_span(key.span).unwrap_or_default();
                 return Err(self.error(key, format!("unknown key `{written}`")));
             };
-            entries.push((name, value));
+            values[position] = Some(value);
         }
-        Ok(Mapping {
-            reader: self,
-            node,
-            entries,
-        })
+        Ok(values)
+    }
+
+    fn missing(&self, node: &MarkedYaml<'_>, key: &str) -> VocabError {
+        self.error(node, format!("missing `{key}`"))
     }
 
     fn list<'n>(&self, node: &'n MarkedYaml<'n>) -> Result<&'n [MarkedYaml<'n>], VocabError> {
@@ -163,15 +144,17 @@ impl<'a> Reader<'a> {
         functions: &mut FunctionModels,
         node: &MarkedYaml<'_>,
     ) -> Result<(), VocabError> {
-        let entry = self.mapping(node, &["function", "arguments", "flows", "fills"])?;
-        let function = entry.required("function")?;
+        let [function, arguments, flows, fills] =
+            self.mapping(node, ["function", "arguments", "flows", "fills"])?;
+        let function = function.ok_or_else(|| self.missing(node, "function"))?;
+        let flows = flows.ok_or_else(|| self.missing(node, "flows"))?;
         let name = as_str(function)
             .ok_or_else(|| self.error(function, "expected the name of a function"))?;
-        let arguments = entry.get("arguments").map(|node| self.arguments(node));
-        let fills = entry.get("fills").map(|node| self.fills(node));
+        let arguments = arguments.map(|node| self.arguments(node));
+        let fills = fills.map(|node| self.fills(node));
         let model = LibraryModel {
             arguments: arguments.transpose()?.unwrap_or_default(),
-            flows: self.flows(entry.required("flows")?)?,
+            flows: self.flows(flows)?,
             fills: fills.transpose()?.unwrap_or_default(),
         };
         if !functions.add(name, model) {
@@ -205,13 +188,13 @@ impl<'a> Reader<'a> {
     }
 
     fn flow(&self, node: &MarkedYaml<'_>) -> Result<Flow, VocabError> {
-        let flow = self.mapping(node, &["from", "to", "write"])?;
-        let from = flow.required("from")?;
-        let to = flow.required("to")?;
+        let [from, to, write] = self.mapping(node, ["from", "to", "write"])?;
+        let from = from.ok_or_else(|| self.missing(node, "from"))?;
+        let to = to.ok_or_else(|| self.missing(node, "to"))?;
         let flow = Flow {
             from: self.place(from)?,
             to: self.place(to)?,
-            write: self.write(flow.get("write"))?,
+            write: self.write(write)?,
         };
         if flow.from == Place::Result {
             return Err(self.error(from, "no data comes from `result`"));
@@ -225,11 +208,11 @@ impl<'a> Reader<'a> {
     }
 
     fn fill(&self, node: &MarkedYaml<'_>) -> Result<Fill, VocabError> {
-        let fill = self.mapping(node, &["to", "write"])?;
-        let to = fill.required("to")?;
+        let [to, write] = self.mapping(node, ["to", "write"])?;
+        let to = to.ok_or_else(|| self.missing(node, "to"))?;
         let filled = Fill {
             to: self.place(to)?,
-            write: self.write(fill.get("write"))?,
+            write: self.write(write)?,
         };
         if !matches!(filled.to, Place::Arg(_) | Place::ArgsFrom(_)) {
             return Err(self.error(to, "a fill goes to an argument"));

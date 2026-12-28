@@ -999,13 +999,8 @@ impl Function<'_> {
                             }
                         }
                         match (model, &call.callee) {
-                            (Some(model), _) => {
-                                let mut flows = flows_to(model, Place::Result).peekable();
-                                if flows.peek().is_some() {
-                                    result |= receiver.unwrap_or(0);
-                                }
-                                flows.fold(result, |acc, flow| acc | given_at(flow.from))
-                            }
+                            (Some(model), _) => flows_to(model, Place::Result)
+                                .fold(result, |acc, flow| acc | given_at(flow.from)),
                             (None, CallTarget::Dynamic(callee)) => {
                                 result | inputs | self.eval(callee, env)
                             }

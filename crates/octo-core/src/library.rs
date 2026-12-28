@@ -18,6 +18,16 @@ pub enum Place {
 }
 
 impl Place {
+    /// The arguments of `args` at this place.
+    pub fn args<T>(self, args: &[T]) -> &[T] {
+        let args = match self {
+            Self::Arg(only) => args.get(only..=only),
+            Self::ArgsFrom(first) => args.get(first..),
+            Self::Receiver | Self::Result => None,
+        };
+        args.unwrap_or_default()
+    }
+
     /// Whether the argument at `position` belongs to this place.
     pub fn has_arg(self, position: usize) -> bool {
         match self {
