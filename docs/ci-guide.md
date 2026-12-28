@@ -49,7 +49,8 @@ A killed scan writes no report; an older one at the same path stays.
 
 Something was not analysed in full: a file has a syntax error, cannot be read or is over 2 MiB,
 time ran out, or the scanner reached one of its own limits. The report names each case (a
-*degradation*) and counts it, and `--verbose-incomplete` shows where:
+*degradation*) and counts it. A JSON report always says where; text and SARIF do with
+`--verbose-incomplete`. The counts:
 
 ```sh
 python3 -c 'import json; print(json.load(open("/var/tmp/report.json"))["completeness"]["summary"]["degradation"])'

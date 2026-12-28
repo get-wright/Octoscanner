@@ -45,7 +45,13 @@ enum Command {
     Watch(Box<WatchArgs>),
 }
 
+// `watch` has no exit code for each report, so `--strict-complete` only does what `--report-lost-taint`
+// does. It is accepted and not listed.
 #[derive(clap::Args, Debug)]
+#[command(
+    mut_arg("strict_complete", |arg| arg.hide(true)),
+    mut_arg("timeout", |arg| arg.help(WATCH_TIMEOUT)),
+)]
 struct WatchArgs {
     #[command(flatten)]
     scan: ScanArgs,
@@ -53,6 +59,9 @@ struct WatchArgs {
     #[arg(long = "debounce-ms", default_value_t = 100)]
     debounce_ms: u64,
 }
+
+const WATCH_TIMEOUT: &str = "Stop watching after this many seconds (supports fractional values). \
+    A report that is being made is finished first; `--file-timeout` limits the time for each file";
 
 /// Help group for the limits that only the full help lists.
 const ADVANCED_LIMITS: &str = "Advanced limits";
@@ -86,18 +95,17 @@ struct ScanArgs {
     /// Include test directories/files (`testdata`, `*_test.go`) excluded by default.
     #[arg(long = "include-tests")]
     include_tests: bool,
-    /// Print full site-deduplicated incomplete-analysis details in text and SARIF output.
+    /// Print full site-deduplicated incomplete-analysis details in text and SARIF output. JSON
+    /// always has them.
     #[arg(long = "verbose-incomplete")]
     verbose_incomplete: bool,
     /// Exit with code 3 if there are no findings and the analysis is incomplete in any way, even
     /// through routine precision-tier gaps. With findings the exit code is still 1; the report says
-    /// whether it is complete. `watch` keeps running and says so in each report. Implies
-    /// `--report-lost-taint`.
+    /// whether it is complete. Implies `--report-lost-taint`.
     #[arg(long = "strict-complete")]
     strict_complete: bool,
     /// Also report where tainted data leaves the analyzed code (unresolved calls and unmodeled
     /// flows) as precision-tier gaps. Off by default: it can add half again to the time of a scan.
-    /// Implied by `--strict-complete`.
     #[arg(long = "report-lost-taint")]
     report_lost_taint: bool,
     /// Maximum source file size in bytes before skipping with `FILE_SIZE_LIMIT_EXCEEDED`.
