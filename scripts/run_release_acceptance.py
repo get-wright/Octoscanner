@@ -739,11 +739,16 @@ def run_django_benchmark(exe: Path, django_dir: Path, semgrep_bin: Path) -> dict
 
         def read_cycle(timeout_s: float) -> str:
             deadline = time.monotonic() + timeout_s
+            # A report has many megabytes: look for its end only in what is new, or the search
+            # counts as time of the scanner.
+            searched = 0
             while True:
-                nl = stdout_buf.find(b"\n")
+                nl = stdout_buf.find(b"\n", searched)
+                searched = len(stdout_buf)
                 if nl != -1:
                     raw = bytes(stdout_buf[:nl])
                     del stdout_buf[: nl + 1]
+                    searched = 0
                     if not raw.strip():
                         continue
                     line = raw.decode("utf-8")
