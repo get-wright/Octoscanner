@@ -27,6 +27,7 @@ esac
   If one rule does not load, nothing is scanned: try them with `validate-rules --rules rules/`.
 - `--jobs` is how many *workers* analyse at the same time, by default one per CPU. Fewer need
   less memory.
+- `--format` is `text` (the default), `json` or `sarif`, a report format for code scanners.
 - Write `--output` to a **disk**: `/tmp` is often in memory, which counts against the job. Do not
   send a large report to standard output, where all of it is held in memory: a SARIF report of
   1.4 GiB took 2.7 GiB of memory that way, and 0.7 GiB to a file.
