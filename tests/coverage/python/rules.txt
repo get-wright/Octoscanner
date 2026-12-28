@@ -1992,6 +1992,7 @@ def g6(k: Dict[argv, int]): pass #~ report
 def g7() -> List[argv]: pass #~ report
 def g10(*args: *argv): pass #~ report
 y: tuple[*argv] #~ report
+type(argv.log).x = 1 #~ report
 def g3(x=argv): pass #~ report
 def g8(x=(argv)): pass #~ report
 def g4(x: int = argv): pass #~ report

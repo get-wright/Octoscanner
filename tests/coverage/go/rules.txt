@@ -2678,6 +2678,10 @@ func indexedThree(x U) {
 	argv[int, string](1) //~ report
 }
 
+func copied(argv *int) {
+	_ = new(*argv) //~ report
+}
+
 === rule-name-of-a-type
 --- rule
 pattern: argv

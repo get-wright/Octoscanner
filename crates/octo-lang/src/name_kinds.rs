@@ -216,6 +216,12 @@ impl Names {
                 }
             }
             "import_spec" => self.note_all(node, NameKind::Place),
+            // `new(*p)` copies what `p` points to; the grammar reads a pointer type.
+            "argument_list" => {
+                for argument in named_children(node).filter(|a| a.kind() == "pointer_type") {
+                    self.note_read(argument);
+                }
+            }
             // `T{a: 1}`: the braces are a part of the literal. In a map or an array a key is a
             // value; otherwise, and where no type is written, it names a member.
             "composite_literal" => {
@@ -304,8 +310,12 @@ impl Names {
                     }
                 }
             }
+            // The grammar also reads `type(a).b = c` as an alias.
             "type_alias_statement" => {
-                if let Some(name) = node.child_by_field_name("left") {
+                if let Some(left) = node.child_by_field_name("left")
+                    && let Some(name) = left.named_child(0)
+                    && matches!(name.kind(), "identifier" | "generic_type")
+                {
                     self.note_first_name(name, NameKind::Declared);
                 }
             }
