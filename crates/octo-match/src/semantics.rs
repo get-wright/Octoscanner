@@ -381,8 +381,7 @@ pub(crate) fn align<'a>(
         }
         AstNodeKind::Assign
             if pattern.language == LanguageId::Go
-                && source.node(src_id).detail == AstNodeDetail::VarDecl
-                && pk.first().and_then(|&c| only_entry(pattern, c)).is_some() =>
+                && source.node(src_id).detail == AstNodeDetail::VarDecl =>
         {
             align_go_definitions(pattern, pk, source, sk)
         }
@@ -422,11 +421,6 @@ pub(crate) fn align<'a>(
                 _ => Shape::Exact,
             }
         }
-        // `var $X = v` also matches `var x T = v`, but not the other way round.
-        AstNodeKind::Assign if pattern.language == LanguageId::Go && pk.len() == 2 => match *sk {
-            [target, _, value] => pairwise(pk, &[target, value]),
-            _ => Shape::Exact,
-        },
         // `return ...` also matches a bare `return`.
         AstNodeKind::Return if sk.is_empty() && is_only_ellipsis(pattern, pk) => {
             Shape::Steps(Vec::new())
@@ -1266,8 +1260,36 @@ pub(crate) fn is_go_declaration(ast: &NormalizedAst, id: AstNodeId) -> bool {
             ast.child_ids(id),
             [only] if ast.node(*only).detail == AstNodeDetail::VarDecl
                 || ast.node(*only).kind == AstNodeKind::Declaration
-                || starts_with_keyword(ast.node_text(id), "type")
+                || go_keyword(ast, id) == Some("type")
         )
+}
+
+/// The keyword a Go declaration is written with. It is not in the nodes: a `const` has those of a
+/// `var`.
+pub(crate) fn go_keyword(ast: &NormalizedAst, id: AstNodeId) -> Option<&'static str> {
+    if ast.language != LanguageId::Go || ast.node(id).kind != AstNodeKind::Declaration {
+        return None;
+    }
+    let text = ast.node_text(id);
+    ["var", "const", "type"]
+        .into_iter()
+        .find(|keyword| starts_with_keyword(text, keyword))
+}
+
+/// `type S = T`, which has the nodes of the definition `type S T`.
+pub(crate) fn is_go_alias(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = ast.node(id);
+    if ast.language != LanguageId::Go
+        || node.kind != AstNodeKind::Container
+        || node.parent.and_then(|p| go_keyword(ast, p)) != Some("type")
+    {
+        return false;
+    }
+    let [name, .., written] = ast.child_ids(id) else {
+        return false;
+    };
+    let between = ByteSpan::new(ast.node(*name).span.end, ast.node(*written).span.start);
+    ast.slice(between).trim_end().ends_with('=')
 }
 
 /// A one-name declaration rule matches each line of a grouped `var ( )`, `const ( )` or `type ( )`
@@ -1281,32 +1303,16 @@ fn align_go_spec<'a>(
     if !is_go_declaration(pattern, pat_id) {
         return None;
     }
-    let is_group = |id: AstNodeId| {
-        source.node(id).kind == AstNodeKind::Declaration
-            && source
-                .node_text(id)
-                .trim_start_matches("var")
-                .trim_start_matches("const")
-                .trim_start_matches("type")
-                .trim_start()
-                .starts_with('(')
-    };
-    if is_group(src_id) {
+    // The line, without its keyword, is what matches: `x = v` in `var x = v`.
+    if go_keyword(source, src_id).is_some() {
         return Some(Shape::Mismatch);
     }
-    let parent = source.node(src_id).parent;
-    let declaration = parent.filter(|&id| is_group(id)).unwrap_or(src_id);
-    if starts_with_keyword(pattern.node_text(pat_id), "const")
-        && source.node(declaration).kind == AstNodeKind::Declaration
-        && !starts_with_keyword(source.node_text(declaration), "const")
-    {
+    let keyword = go_keyword(source, source.node(src_id).parent?)?;
+    if go_keyword(pattern, pat_id) == Some("const") && keyword != "const" {
         return Some(Shape::Mismatch);
     }
-    source
-        .node(src_id)
-        .parent
-        .is_some_and(is_group)
-        .then(|| Shape::Steps(vec![Step::Node(pattern.child_ids(pat_id)[0], src_id)]))
+    let line = Step::Node(pattern.child_ids(pat_id)[0], src_id);
+    Some(Shape::Steps(vec![line]))
 }
 
 /// Whether two nodes of one kind are written alike. An assignment of a Go rule that writes one name
@@ -1361,16 +1367,20 @@ fn align_go_definitions<'a>(
         ([_, _, _], _) => return Shape::Mismatch,
         _ => None,
     };
-    let (Some(name), Some(value)) = (only_entry(pattern, name), only_entry(pattern, value)) else {
-        return Shape::Exact;
+    let (name, value, definitions) = match (only_entry(pattern, name), only_entry(pattern, value)) {
+        (Some(name), Some(value)) => {
+            let (names, values) = (entries(source, names), entries(source, values));
+            // `var a, b = f(), g()` is left out: a match is the whole line, so a source or a
+            // sanitizer of one pair would act on the other.
+            let first = (names.len() == 1 || values.len() == 1).then(|| (names[0], values[0]));
+            (name, value, first.into_iter().collect())
+        }
+        _ => (name, value, vec![(names, values)]),
     };
-    let definitions = entries(source, names)
-        .into_iter()
-        .zip(entries(source, values));
-    let steps = definitions.map(|(source_name, source_value)| {
-        let mut steps = vec![Step::Node(name, source_name)];
+    let steps = definitions.into_iter().map(|(found_name, found_value)| {
+        let mut steps = vec![Step::Node(name, found_name)];
         steps.extend(types.map(|(wanted, found)| Step::Node(wanted, found)));
-        steps.push(Step::Node(value, source_value));
+        steps.push(Step::Node(value, found_value));
         steps
     });
     Shape::Any(steps.collect())
@@ -1402,6 +1412,10 @@ fn align_go_struct<'a>(
     // Every case below is a container; this is asked at each comparison.
     if pattern.node(pat_id).kind != AstNodeKind::Container {
         return None;
+    }
+    // `type $T struct` is a definition; an alias is not one.
+    if is_go_alias(pattern, pat_id) != is_go_alias(source, src_id) {
+        return Some(Shape::Mismatch);
     }
     let (pk, sk) = (pattern.child_ids(pat_id), source.child_ids(src_id));
     if is_go_field_list(pattern, pat_id) {
@@ -1456,22 +1470,34 @@ fn align_go_struct<'a>(
         std::iter::once(Step::Node(wanted_type, found_type)).chain(tags)
     };
     Some(match (names, source_names) {
-        ([], []) => Shape::Steps(rest().collect()),
         // Any of the names of `a, b int`.
         (&[name], _) => {
             let with = |&found| std::iter::once(Step::Name(name, found)).chain(rest());
             Shape::Any(source_names.iter().map(|n| with(n).collect()).collect())
         }
+        _ if names.len() == source_names.len() => {
+            let named = names
+                .iter()
+                .zip(source_names)
+                .map(|(&n, &f)| Step::Name(n, f));
+            Shape::Steps(named.chain(rest()).collect())
+        }
         _ => Shape::Mismatch,
     })
+}
+
+/// A Go `struct { ... }`, which only its text tells from other containers.
+pub(crate) fn is_go_struct(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.language == LanguageId::Go
+        && ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && ast.child_ids(id).len() == 1
+        && starts_with_keyword(ast.node_text(id), "struct")
 }
 
 /// The list between the braces of a Go struct type, the one child of `struct`.
 fn is_go_field_list(ast: &NormalizedAst, id: AstNodeId) -> bool {
     ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
-        && ast.node(id).parent.is_some_and(|parent| {
-            ast.child_ids(parent).len() == 1 && starts_with_keyword(ast.node_text(parent), "struct")
-        })
+        && ast.node(id).parent.is_some_and(|p| is_go_struct(ast, p))
 }
 
 /// A prototype also matches a member function declared in a class, unless it is pure virtual.
@@ -3143,10 +3169,16 @@ pub(crate) fn statement_alternatives(
         out.push((pat_stmt, inner));
         out.extend(statement_alternatives(pattern, pat_stmt, source, inner));
     }
-    // Each line of a Go `var` or `const` is a statement of its own.
-    if source.language == LanguageId::Go && source.node(src_stmt).kind == AstNodeKind::Declaration {
+    // Each line of a Go `var`, `const` or `type` is a statement of its own.
+    // As in Semgrep, a sequence does not start in a package-level group of several lines and run
+    // on past it.
+    let parent_of = |ast: &NormalizedAst, id: AstNodeId| ast.node(id).parent;
+    let starts_in_group = source.child_ids(src_stmt).len() > 1
+        && parent_of(source, src_stmt).is_some_and(|p| source.node(p).kind == AstNodeKind::Module)
+        && parent_of(pattern, pat_stmt)
+            .is_some_and(|p| pattern.child_ids(p).first() == Some(&pat_stmt));
+    if go_keyword(source, src_stmt).is_some() && !starts_in_group {
         let lines = source.child_ids(src_stmt).iter();
-        let lines = lines.filter(|&&c| source.node(c).detail == AstNodeDetail::VarDecl);
         out.extend(lines.map(|&line| (pat_stmt, line)));
     }
     match (node.kind, pattern.child_ids(pat_stmt)) {

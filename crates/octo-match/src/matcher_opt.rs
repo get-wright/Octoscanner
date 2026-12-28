@@ -11,10 +11,11 @@ use crate::names::{
 };
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, details_agree, drop_shorter_sinks, has_statement_gap,
-    identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
-    is_placeholder, is_searched, is_template_name, keywords_allow, literal_nodes_match, match_span,
-    matched_declarator, metavariable_target, shorter_chains, statement_alternatives,
-    string_content_matches, template_base, wildcard_container_matches, written_around_children,
+    identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_go_declaration,
+    is_loop_else, is_placeholder, is_searched, is_template_name, keywords_allow,
+    literal_nodes_match, match_span, matched_declarator, metavariable_target, shorter_chains,
+    statement_alternatives, string_content_matches, template_base, wildcard_container_matches,
+    written_around_children,
 };
 use octo_core::limits::REGEX_BYTES_PER_STATE;
 use octo_core::{
@@ -877,7 +878,16 @@ impl<'a> OptRuleMatcher<'a> {
                 let pat_target = pat
                     .single_target
                     .expect("AnyMatchable dispatch has single target");
+                // A Go declaration matches one, or a line of its group.
+                let only_declared = is_go_declaration(&pat.ast, pat_target);
+                let is_declaration = |id| self.ast.node(id).kind == AstNodeKind::Declaration;
                 for &src_id in &self.index.all_matchable {
+                    if only_declared
+                        && !is_declaration(src_id)
+                        && !self.ast.node(src_id).parent.is_some_and(is_declaration)
+                    {
+                        continue;
+                    }
                     if !self.tick() {
                         break;
                     }

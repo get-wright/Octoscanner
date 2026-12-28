@@ -166,6 +166,10 @@ fn fails_closed_with_mapped_spans_on_invalid_go_patterns() {
         ("x := 1 }\nfunc escape() { y := 2", "unbalanced"),
         ("if $C {", "syntax"),
         ("import (\n  ...\n)\n", "needs a path"),
+        (
+            "import (\n  // Add \"fmt\" here\n  ...\n)\n",
+            "needs a path",
+        ),
     ];
 
     for (src, expected_substr) in invalid_cases {
@@ -264,4 +268,17 @@ func demo(ch chan string, x string) {
             .iter()
             .all(|g| g.code == IncompleteCode::UnsupportedLanguageConstruct)
     );
+}
+
+#[test]
+fn reads_comments_of_an_import_block_as_comments() {
+    let host = LanguageRegistry::new();
+    for src in [
+        "import (\n  // 1) Standard library\n  \"fmt\"\n  ...\n)\n",
+        "import (\n  /* a ) b */\n  \"os\"\n  ...\n)\n",
+        "import /* ( */ (\n  ...\n  `os` // (\n)\n",
+    ] {
+        host.parse_pattern(LanguageId::Go, src)
+            .unwrap_or_else(|err| panic!("`{src}`: {}", err.message));
+    }
 }

@@ -4,10 +4,10 @@ use crate::compiler::{
 };
 use crate::names::RuleNames;
 use crate::semantics::{
-    Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, hole_names,
-    is_async, is_container_wildcard, is_decorator, is_ellipsis_literal, is_from_import,
-    is_fstring_wildcard, is_gap, is_go_declaration, is_new_expression, is_prototype,
-    is_template_name, template_base,
+    Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, go_keyword,
+    hole_names, is_async, is_container_wildcard, is_decorator, is_ellipsis_literal, is_from_import,
+    is_fstring_wildcard, is_gap, is_go_alias, is_go_declaration, is_go_struct, is_new_expression,
+    is_prototype, is_template_name, template_base,
 };
 use crate::text_regex::TextRegex;
 use octo_core::{
@@ -1088,6 +1088,9 @@ fn canonicalize_node(
         // Text-only distinctions must keep otherwise identical patterns apart.
         is_from_import(&pat.ast, node_id)
             .then(|| "from".to_string())
+            .or_else(|| go_keyword(&pat.ast, node_id).map(str::to_string))
+            .or_else(|| is_go_alias(&pat.ast, node_id).then(|| "alias".to_string()))
+            .or_else(|| is_go_struct(&pat.ast, node_id).then(|| "struct".to_string()))
             .or_else(|| is_async(&pat.ast, node_id).then(|| "async".to_string()))
             .or_else(|| is_new_expression(&pat.ast, node_id).then(|| "new".to_string()))
             .or_else(|| declarator_layer(&pat.ast, node_id).map(str::to_string))

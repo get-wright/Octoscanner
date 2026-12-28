@@ -937,16 +937,169 @@ func f() {
 "#;
     let go_struct = "package m\n\nfunc f() {\n\tvar v struct {\n\t\ta int\n\t}\n}\n";
     assert_each(go, go_struct, &[("var $V struct { ... }", &[4])]);
+    // Semgrep also reports line 7 for `$X = src()` and `var $X = src()`: one name and value of a
+    // line with several is not matched, as a source or a sanitizer would act on the whole line.
     for (pattern, expected) in [
-        ("$X = src()", &[3, 4, 7, 8, 9, 12][..]),
+        ("$X = src()", &[3, 4, 8, 9, 12][..]),
         ("$X := src()", &[9]),
-        ("var $X = src()", &[3, 4, 7, 8, 12]),
+        ("var $X = src()", &[3, 4, 8, 12]),
         ("var $X int = src()", &[8]),
         ("const $X = src()", &[4]),
         ("var $X error", &[10, 13]),
     ] {
         assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
     }
+}
+
+/// Each rule of one set finds what it finds alone, whichever was loaded first.
+fn assert_together(language: LanguageId, source: &str, rules: &[(&str, &[u32])]) {
+    let mut order: Vec<usize> = (0..rules.len()).collect();
+    for _ in 0..2 {
+        let mut yaml = String::from("rules:\n");
+        for &i in &order {
+            let pattern = rules[i].0.replace('\n', "\n      ");
+            yaml += &format!(
+                "  - id: r{i}\n    message: m\n    severity: ERROR\n    languages: [{language}]\n    pattern: |\n      {pattern}\n"
+            );
+        }
+        let set = compile_yaml("together.yaml", &yaml);
+        let lowered = parse_and_lower_file(FileId(0), language, Arc::<str>::from(source));
+        let limits = MatchLimits::default();
+        let opt = match_file(&set, &lowered.ast, FileId(0), &limits);
+        let naive = match_file_naive(&set, &lowered.ast, FileId(0), &limits);
+        for (i, (pattern, expected)) in rules.iter().enumerate() {
+            let meta = set.rules().iter().find(|m| m.rule_id == format!("r{i}"));
+            let id = meta.expect("a rule of the set").id;
+            for (matcher, findings) in [("optimized", &opt.findings), ("naive", &naive.findings)] {
+                let lines: BTreeSet<u32> = findings
+                    .iter()
+                    .filter(|f| f.rule_id == id)
+                    .map(|f| source[..f.span.start as usize].matches('\n').count() as u32 + 1)
+                    .collect();
+                let lines: Vec<u32> = lines.into_iter().collect();
+                assert_eq!(&lines, expected, "{matcher}, {pattern}\n{yaml}");
+            }
+        }
+        order.reverse();
+    }
+}
+
+#[test]
+fn go_rules_that_differ_only_in_text_are_kept_apart() {
+    let go = LanguageId::Go;
+    let src = "package m\n\nvar a = f()\nconst b = 1\n";
+    assert_together(
+        go,
+        src,
+        &[("var $X = $V", &[3, 4]), ("const $X = $V", &[4])],
+    );
+    let src = "package m\n\ntype a struct{ x int }\n\ntype b = struct{ x int }\n";
+    let definition = "type $T struct {\n  ...\n}";
+    let alias = "type $T = struct {\n  ...\n}";
+    assert_together(go, src, &[(definition, &[3]), (alias, &[5])]);
+}
+
+#[test]
+fn go_struct_fields_of_several_names() {
+    let src = r#"package m
+
+type a struct {
+	a, b string
+}
+
+type b struct {
+	b, a string
+}
+
+type c struct {
+	x, y int
+	s    string
+}
+
+type d struct {
+	*Base
+}
+
+type e struct {
+	Base
+}
+"#;
+    for (body, expected) in [
+        // Semgrep also reports line 7: the names in any order.
+        ("a, b string", &[3][..]),
+        ("$X, $Y string", &[3, 7]),
+        ("$X, $Y int\n    $S string", &[11]),
+        // Semgrep reads over the `*` of an embedded type, either way.
+        ("Base", &[16, 20]),
+        ("*Base", &[16, 20]),
+    ] {
+        let formula = format!("pattern: |\n  type $T struct {{\n    {body}\n  }}");
+        assert_lines(LanguageId::Go, &formula, src, expected);
+    }
+}
+
+#[test]
+fn go_groups_are_statements_line_by_line() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+var (
+	a = safe()
+	b = 1
+)
+
+func f() {
+	var (
+		c int
+	)
+	sink(c)
+	use(a)
+}
+
+func g() {
+	type (
+		t struct{ x int }
+	)
+	use(t{})
+}
+"#;
+    for (formula, expected) in [
+        (
+            "patterns:\n- pattern: sink($X)\n- pattern-inside: |\n    var $X int\n    ...",
+            &[12][..],
+        ),
+        (
+            "patterns:\n- pattern: use($X{})\n- pattern-inside: |\n    type $X struct {\n      ...\n    }\n    ...",
+            &[20],
+        ),
+        // A sequence does not start in a package-level group of several lines and run on past it.
+        (
+            "patterns:\n- pattern: use(a)\n- pattern-not-inside: |\n    $X = safe()\n    ...",
+            &[13],
+        ),
+        // Without the keyword `var`, both are the same text, and one excludes the other.
+        (
+            "patterns:\n- pattern: $X = safe()\n- pattern-not: var $X = $V",
+            &[],
+        ),
+    ] {
+        assert_lines(go, formula, src, expected);
+    }
+}
+
+#[test]
+fn go_declaration_rules_keep_within_the_match_limit() {
+    let lines = "\tx = f(a, b, c, d, e, g, h, i)\n".repeat(16_000);
+    let src =
+        format!("package m\n\nfunc f() {{\n{lines}}}\n\nvar last error\n\ntype t struct{{}}\n");
+    let rules = compile_yaml(
+        "limit.yaml",
+        "rules:\n  - id: v\n    message: m\n    severity: ERROR\n    languages: [go]\n    pattern: var $X error\n  - id: t\n    message: m\n    severity: ERROR\n    languages: [go]\n    pattern: |\n      type $T struct {\n        ...\n      }\n",
+    );
+    let lowered = parse_and_lower_file(FileId(0), LanguageId::Go, Arc::<str>::from(src));
+    let found = match_file(&rules, &lowered.ast, FileId(0), &MatchLimits::default());
+    assert!(found.incomplete.is_empty(), "{:?}", found.incomplete);
+    assert_eq!(found.findings.len(), 2);
 }
 
 #[test]

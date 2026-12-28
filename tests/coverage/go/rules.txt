@@ -1764,7 +1764,7 @@ func f() {
 	c := src() //~ report
 	var d int
 	d = src() //~ report
-	var e, g = other(), src() //~ report
+	var e, g = other(), src() //~ report, gap #210
 	var h, i = src() //~ report
 	var j, k = other(), other()
 	var l = other()
@@ -1792,7 +1792,7 @@ pattern: var $X = src()
 package m
 
 func f() {
-	var a, b = other(), src() //~ report
+	var a, b = other(), src() //~ report, gap #210
 	var c, d = other(), other()
 	use(a, b, c, d)
 }
@@ -1806,7 +1806,7 @@ package m
 func f() {
 	var a int = src() //~ report
 	var b = src()
-	var c, d int = other(), src() //~ report
+	var c, d int = other(), src() //~ report, gap #210
 	var e int = other()
 	use(a, b, c, d, e)
 }
@@ -1879,7 +1879,7 @@ func b() {
 }
 
 func c() {
-	var v, w = other(), src() //~ report
+	var v, w = other(), src() //~ report, gap #210
 	sink(w)
 }
 
@@ -1910,7 +1910,7 @@ func b() {
 
 func c() {
 	var y, x = other(), safe()
-	sink(x)
+	sink(x) //~ clean, gap #210
 	sink(y) //~ report
 }
 
@@ -1925,7 +1925,7 @@ package m
 func f() {
 	var a = safe()
 	var b = other() //~ report
-	var c, d = other(), safe() //~ report
+	var c, d = other(), safe() //~ report, gap #210
 	use(a, b, c, d)
 }
 
@@ -2367,3 +2367,154 @@ var (
 	a int //~ report
 	b error //~ report
 )
+
+=== var-with-several-names-and-values-sanitizes-nothing
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: $X = clean(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	x := src()
+	var a, b = clean(x), x
+	sink(a) //~ clean, gap #210
+	sink(b) //~ report
+}
+
+func g() {
+	var c, d = clean(src())
+	sink(c)
+	sink(d)
+}
+
+=== var-with-several-names-and-values-is-no-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $X = src()
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	var a, b = src(), "k"
+	sink(a) //~ report, gap #210
+	sink(b)
+}
+
+func g() {
+	var c, d = "k", src()
+	sink(c)
+	sink(d) //~ report, gap #210
+}
+
+=== rule-var-excluded-by-its-own-form
+--- rule
+patterns:
+  - pattern: $X = src()
+  - pattern-not: var $X = $V
+--- a.go
+package m
+
+var top = src()
+
+func f() {
+	var a = src()
+	var b int = src()
+	var (
+		c = src()
+	)
+	d := src() //~ report
+	use(a, b, c, d)
+}
+
+=== rule-var-in-a-group-of-one-line-starts-statements
+--- rule
+patterns:
+  - pattern: sink($X)
+  - pattern-inside: |
+      var $X int
+      ...
+--- a.go
+package m
+
+func f() {
+	var (
+		a int
+	)
+	sink(a) //~ report
+}
+
+func g() {
+	var b string
+	sink(b)
+}
+
+=== rule-type-in-a-group-of-one-line-starts-statements
+--- rule
+patterns:
+  - pattern: use($X{})
+  - pattern-inside: |
+      type $X struct {
+        ...
+      }
+      ...
+--- a.go
+package m
+
+type (
+	a struct {
+		x int
+	}
+)
+
+func f() {
+	use(a{}) //~ report
+	use(b{})
+}
+
+=== rule-package-group-reaches-no-further
+--- rule
+patterns:
+  - pattern: use($X)
+  - pattern-not-inside: |
+      $X = safe()
+      ...
+--- a.go
+package m
+
+var (
+	a = safe()
+	b = 1
+)
+
+func f() {
+	use(a) //~ report
+}
+
+=== rule-group-in-a-function-reaches-further
+--- rule
+patterns:
+  - pattern: use($X)
+  - pattern-not-inside: |
+      $X = safe()
+      ...
+--- a.go
+package m
+
+func f() {
+	var (
+		a = safe()
+		b = 1
+	)
+	use(a)
+	use(b) //~ report
+}
