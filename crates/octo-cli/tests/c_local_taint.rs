@@ -1031,3 +1031,63 @@ rules:
         assert_eq!(findings[0]["start_line"], 3);
     }
 }
+
+/// A condition nested deeper than it is read is not understood: its code is kept, with a note.
+/// It used to end the whole scan.
+#[test]
+fn an_if_condition_nested_too_deeply_keeps_its_code_and_is_noted() {
+    let dir = make_temp_dir("deep_condition");
+    let rules = dir.join("rules.yaml");
+    fs::write(
+        &rules,
+        "rules: [{id: r, languages: [c], severity: ERROR, message: m, mode: taint, \
+         pattern-sources: [{pattern: src()}], pattern-sinks: [{pattern: sink(...)}]}]",
+    )
+    .unwrap();
+    let nested = |n: usize, open: &str, middle: &str, close: &str| {
+        format!("{}{middle}{}", open.repeat(n), close.repeat(n))
+    };
+    let many = 100_000;
+    // What is not read: (name, condition that is false or unknown if read, whether it is kept).
+    let cases = [
+        ("read", nested(256, "(", "0", ")"), false),
+        ("one_deeper", nested(257, "(", "0", ")"), true),
+        ("parentheses", nested(many, "(", "0", ")"), true),
+        ("nots", nested(many, "!", "1", ""), true),
+        ("choices", nested(many, "0?0:", "0", ""), true),
+        (
+            "calls",
+            format!("0 && {}", nested(many, "f(", "0", ")")),
+            true,
+        ),
+    ];
+    for (name, condition, is_kept) in cases {
+        let file = dir.join(format!("{name}.c"));
+        fs::write(
+            &file,
+            format!("#if {condition}\nvoid f(void) {{ sink(src()); }}\n#endif\n"),
+        )
+        .unwrap();
+        let (_, report, _) = run_scan_json(&rules, &file, &["--file-timeout", "600"]);
+        let found = report["findings"].as_array().unwrap().len();
+        let noted = report["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PREPROC_BUDGET_EXCEEDED");
+        assert_eq!((found, noted), (usize::from(is_kept), is_kept), "{name}");
+    }
+
+    // Where the condition splits a block, its code is left out, so the scan must not look clean.
+    let condition = nested(257, "(", "1", ")");
+    let file = dir.join("split.c");
+    fs::write(
+        &file,
+        format!("void f(int a) {{\n#if {condition}\nif (a) {{ sink(src());\n#else\nif (!a) {{\n#endif\n}}\n}}\n"),
+    )
+    .unwrap();
+    let (code, report, stderr) = run_scan_json(&rules, &file, &[]);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(code, 3, "{stderr}");
+    let _ = fs::remove_dir_all(&dir);
+}
