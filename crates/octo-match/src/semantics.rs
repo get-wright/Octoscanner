@@ -1377,11 +1377,17 @@ pub(crate) fn is_go_alias(ast: &NormalizedAst, id: AstNodeId) -> bool {
     {
         return false;
     }
-    let [name, .., written] = ast.child_ids(id) else {
+    // Before the `=` stands the name, or the type parameters up to their `]`. After it there can be
+    // a comment or a parenthesis.
+    let [.., before, written] = ast.child_ids(id) else {
         return false;
     };
-    let between = ByteSpan::new(ast.node(*name).span.end, ast.node(*written).span.start);
-    ast.slice(between).trim_end().ends_with('=')
+    let between = ByteSpan::new(ast.node(*before).span.end, ast.node(*written).span.start);
+    let after_name = ast.slice(between).trim_start();
+    after_name
+        .trim_start_matches(']')
+        .trim_start()
+        .starts_with('=')
 }
 
 /// A one-name declaration rule matches each line of a grouped `var ( )`, `const ( )` or `type ( )`
@@ -1464,16 +1470,15 @@ fn align_go_definitions<'a>(
         (Some(name), Some(value)) => {
             let each_name = entries(source, names);
             let each_value = entries(source, values);
-            let definitions = if each_name.len() == 1 || each_value.len() == 1 {
-                vec![(each_name[0], each_value[0])]
-            } else if declares {
+            // A list is empty where the limit for the nodes of a file cut it off.
+            let definitions = match (&each_name[..], &each_value[..]) {
+                (&[name], &[value, ..]) | (&[name, ..], &[value]) => vec![(name, value)],
                 // `var a, b = f(), g()`: a rule with `var` takes the names and the values as
                 // lists.
-                vec![(names, values)]
-            } else {
+                _ if declares => vec![(names, values)],
                 // Without `var` it is left out: a match is the whole line, so a source or a
                 // sanitizer of one pair would act on the other.
-                Vec::new()
+                _ => Vec::new(),
             };
             (name, value, definitions)
         }

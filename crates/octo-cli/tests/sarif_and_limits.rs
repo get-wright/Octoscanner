@@ -158,11 +158,33 @@ rules:
     mode: taint
     pattern-sources: [{pattern: src()}]
     pattern-sinks: [{pattern: sink(...)}]
+  - id: declared
+    languages: [go]
+    message: Declared
+    severity: WARNING
+    pattern-either:
+      - pattern: $X = $V
+      - pattern: var $X = $V
+      - pattern: var $X $T = $V
+      - pattern: var $X $T
+      - pattern: import ("$I")
+      - pattern: |
+          type $T struct {
+            $F, $G int
+            ...
+          }
 "#,
     );
     let code = dir.write(
         "a.go",
         r#"package m
+
+import ("io"; n "net")
+
+var v = 1
+var a, b = 1, "k"
+var c, d int = src(), 2
+type T struct { a, b int `json:"a"`; T2 }
 
 func f(xs []string, ps []*string) {
 	x, y := "ok", "ok"
@@ -178,7 +200,7 @@ func f(xs []string, ps []*string) {
 "#,
     );
     let limits = (1..30).map(|depth| ("--max-syntax-depth", depth));
-    let limits = limits.chain((1..120).map(|count| ("--max-syntax-nodes", count)));
+    let limits = limits.chain((1..180).map(|count| ("--max-syntax-nodes", count)));
     for (option, limit) in limits {
         let out = Command::new(bin())
             .args(["scan", option, &limit.to_string(), "--rules"])

@@ -1069,10 +1069,12 @@ fn go_rules_that_differ_only_in_text_are_kept_apart() {
         src,
         &[("var $X = $V", &[3, 4]), ("const $X = $V", &[4])],
     );
-    let src = "package m\n\ntype a struct{ x int }\n\ntype b = struct{ x int }\n";
+    let src = "package m\n\ntype a struct{ x int }\n\ntype b = struct{ x int }\n\
+        type c = /* c */ struct{ x int }\ntype d = (struct{ x int })\n\
+        type e /* a = b */ struct{ x int }\ntype f[T any] struct{ x T }\n";
     let definition = "type $T struct {\n  ...\n}";
     let alias = "type $T = struct {\n  ...\n}";
-    assert_together(go, src, &[(definition, &[3]), (alias, &[5])]);
+    assert_together(go, src, &[(definition, &[3, 8, 9]), (alias, &[5, 6, 7])]);
 }
 
 #[test]
