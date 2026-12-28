@@ -865,7 +865,11 @@ fn is_value_by_common_rules(ast: &NormalizedAst, parent: AstNodeId, id: AstNodeI
         // The name and the result type of `int a()`.
         FunctionDef => ast.node(id).kind != Identifier,
         // The object of `a.b`, and the `b` of C++'s `a.*b`. Neither part of `a::b` is a value.
-        Attribute => first && ast.op_text(parent) != "::" || written_before(ast, id).ends_with('*'),
+        Attribute => {
+            let before = written_before(ast, id);
+            let pointed_at = before.ends_with(".*") || before.ends_with("->*");
+            first && ast.op_text(parent) != "::" || pointed_at
+        }
         _ => true,
     }
 }
