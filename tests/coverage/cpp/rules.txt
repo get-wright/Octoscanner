@@ -1306,6 +1306,10 @@ void f() {
     auto [c, d](argv); //~ report
     new T *[argv]; //~ report
     static_cast<int>(argv); //~ report
+    Widget w(a * argv); //~ report
+    Widget w2(a & argv); //~ report
+    T x [[maybe_unused]](argv); //~ report
+    foreach (const T &x2, argv) {} //~ report
     // With a value: in a condition, with attributes, built by a constructor.
     if (T *t = argv) {} //~ report
     while (T t = argv) {} //~ report
@@ -1390,6 +1394,9 @@ struct H { H() : argv{1} {} };
 struct L { static int argv; };
 // Functions, prototypes and parameters.
 struct V { virtual void argv() = 0; };
+struct W { W(T *argv) {} W(T *argv, int n) {} };
+W::W(T *argv) {}
+K::K(argv *p, int n) {}
 void g8(argv) {}
 Z t(argv);
 struct T2 { operator argv() const; };

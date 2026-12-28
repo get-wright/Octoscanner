@@ -198,7 +198,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
-        node.name = self.names.of(span);
+        node.no_value = self.names.of(span);
         self.nodes.push(node);
         id
     }

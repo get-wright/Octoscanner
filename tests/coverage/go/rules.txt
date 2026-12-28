@@ -2682,11 +2682,78 @@ func copied(argv *int) {
 	_ = new(*argv) //~ report
 }
 
+func nested(argv int) {
+	_ = map[string]map[string]int{"a": {argv: 1}} //~ report
+	_ = []map[string]string{{argv: "1"}}          //~ report
+	_ = [][2]int{{argv: 1}}                       //~ report
+	_ = []*[2]int{{argv: 1}}                      //~ report
+}
+
+func keysOfAnotherPackage(argv string) {
+	_ = http.Header{argv: nil}    //~ report
+	_ = model.LabelSet{argv: "x"} //~ report
+	_ = &pkg.T[int]{argv: 1}      //~ report
+	_ = []*pkg.T{{argv: 1}}       //~ report
+}
+
 func behindAComment(argv int, fs []func(int)) {
 	var v = /* c */ argv //~ report
 	_ = T{k: /* c */ argv} //~ report
 	fs[*argv](1) //~ report
 }
+
+=== rule-name-in-the-argument-of-new
+--- rule
+pattern: argv
+--- a.go
+package p
+
+func f0() {
+	_ = new(f(argv)) //~ report
+}
+
+func f1() {
+	_ = new(string(argv)) //~ report
+}
+
+func f2() {
+	_ = new(argv + 1) //~ report
+}
+
+func f3() {
+	_ = new(&argv) //~ report
+}
+
+func f4() {
+	_ = new(argv[0]) //~ report
+}
+
+func f5() {
+	_ = new(argv()) //~ report
+}
+
+func f6() {
+	_ = new(argv) //~ report
+}
+
+func f7() {
+	_ = new(*argv) //~ report
+}
+
+func f9() {
+	_ = new(func() int { return argv }()) //~ report
+}
+
+=== rule-upper-case-key-of-another-package
+--- rule
+pattern: Argv
+--- a.go
+package p
+
+var a = T{Argv: 1}
+var b = pkg.T{Argv: 1}
+var c = []pkg.T{{Argv: 1}}
+var d = map[string]int{Argv: 1} //~ report
 
 === rule-name-of-a-type
 --- rule
@@ -2750,6 +2817,10 @@ func f(x T1, u U, argv string) {
 	u.argv()
 	_ = T1{argv: 1}
 	_ = struct{ argv int }{1}
+	_ = []T1{{argv: 1}}
+	_ = []*T1{{argv: 1}}
+	_ = map[string]T1{"a": {argv: 1}}
+	_ = []struct{ argv int }{{argv: 1}}
 }
 
 func g(argv string) {

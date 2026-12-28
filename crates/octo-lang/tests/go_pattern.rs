@@ -1,6 +1,29 @@
-use octo_core::{AstNodeKind, IncompleteCode, LanguageId, PatternHoleKind, PatternLanguageHost};
+use octo_core::{
+    AstNodeKind, FileId, IncompleteCode, LanguageId, PatternHoleKind, PatternLanguageHost,
+};
 use octo_lang::{LanguageRegistry, lower_file_to_cfgs, parse_and_lower_file};
 use std::sync::Arc;
+
+/// Code that the grammar reads as types in place of values can be as deep as the file is long.
+#[test]
+fn deeply_nested_go_is_lowered_down_to_the_depth_limit() {
+    let deep = |open: &str, close: &str| open.repeat(50_000) + "a" + &close.repeat(50_000);
+    for body in [
+        format!("_ = f[{}](x)", deep("a[", "]")),
+        format!("_ = f[{}][j]", deep("a[i.x][", "]")),
+        format!("_ = new(*{})", deep("a[", "]")),
+        format!("_ = new({})", deep("f(", ")")),
+        format!("_ = {}", deep("f[T](", ")")),
+        format!("_ = {}", deep("[]T{", "}")),
+        format!("_ = {}{{}}", "[]".repeat(50_000) + "int"),
+    ] {
+        let source = format!("package p\nfunc g() {{\n\t{body}\n}}\n");
+        let lowered = parse_and_lower_file(FileId(0), LanguageId::Go, source.into());
+        let limit = IncompleteCode::SyntaxDepthLimitExceeded;
+        let reached = lowered.incomplete.iter().any(|site| site.code == limit);
+        assert!(reached || body.ends_with("int{}"), "{}", &body[..20]);
+    }
+}
 
 #[test]
 fn parses_go_patterns_with_metavars_and_ellipses() {

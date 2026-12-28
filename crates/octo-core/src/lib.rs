@@ -18,8 +18,8 @@ pub mod yaml;
 
 pub use ast::{
     AstNode, AstNodeDetail, AstNodeKind, ClauseKind, ContainerKind, HoleKind, JumpKind,
-    LiteralKind, LoopKind, NameKind, NormalizedAst, StringPart, TypeForm, literal_equal,
-    literal_matches, string_literal_parts,
+    LiteralKind, LoopKind, NormalizedAst, StringPart, TypeForm, literal_equal, literal_matches,
+    string_literal_parts,
 };
 pub use completeness::{IncompleteClass, IncompleteCode, IncompleteCollector, IncompleteSiteKey};
 pub use ids::{

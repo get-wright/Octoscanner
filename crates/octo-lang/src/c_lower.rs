@@ -15,13 +15,13 @@ use crate::LoweredFile;
 use crate::ParseLimits;
 use crate::c_context::hide_class_macros;
 use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
-use crate::name_kinds::Names;
+use crate::name_kinds::{Names, VALUE};
 use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
     HoleKind, ImportedNames, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind,
-    LoopKind, NameKind, NormalizedAst, PatternHole, SpanMap,
+    LoopKind, NormalizedAst, PatternHole, SpanMap,
 };
 use rustc_hash::FxHashMap;
 use std::ops::ControlFlow;
@@ -552,7 +552,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
-        node.name = self.names.of(span);
+        node.no_value = self.names.of(span);
         self.nodes.push(node);
         id
     }
@@ -634,7 +634,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             Some(value) => value,
             None => {
                 // The grammar takes it for a type.
-                self.names.note(node, NameKind::Plain);
+                self.names.note(node, VALUE);
                 return self.lower_current(&mut node.walk(), parent, depth, out);
             }
         };
@@ -1127,7 +1127,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             AstNodeKind::Identifier | AstNodeKind::Literal | AstNodeKind::Operator
         ) {
             let id = self.push_node(ast_kind, span, Some(parent), detail);
-            self.nodes[id.0 as usize].name = self.names.of_leaf(span, kind_str);
+            self.nodes[id.0 as usize].no_value = self.names.of_leaf(span, kind_str);
             out.push(id);
             return;
         }
@@ -1224,9 +1224,9 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                     );
                     out.push(id);
                 } else {
-                    let outer = self.names.enter(node);
+                    let outer = self.names.enter_c(node);
                     self.lower_current(cursor, parent, depth, out);
-                    self.names.lost = outer;
+                    self.names.scope = outer;
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -1280,7 +1280,7 @@ fn lower_tree(
     let root_id = lowerer.push_node(AstNodeKind::Module, root_span, None, AstNodeDetail::None);
 
     // The root is an error itself where the file as a whole could not be read.
-    lowerer.names.lost = root.is_error();
+    lowerer.names.scope.lost = root.is_error();
     let mut cursor = root.walk();
     let mut kids = Vec::new();
     lowerer.lower_children(&mut cursor, root_id, 1, &mut kids);

@@ -5,7 +5,7 @@
 
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, HoleKind, JumpKind,
-    LanguageId, LiteralKind, NameKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind,
+    LanguageId, LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind,
     RawSpecMatch, TaintClauseKind, TypeForm, literal_matches, string_literal_parts,
 };
 use rustc_hash::FxHashMap;
@@ -821,7 +821,7 @@ pub(crate) fn may_start_at(
 /// is a value.
 fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let node = ast.node(id);
-    if node.name != NameKind::Plain {
+    if node.no_value {
         return false;
     }
     let Some(parent) = node.parent else {
