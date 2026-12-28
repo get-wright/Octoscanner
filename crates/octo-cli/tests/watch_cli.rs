@@ -1971,19 +1971,24 @@ fn watch_equals_a_scan_after_the_module_of_a_vocab_entry_comes_or_goes() {
         "version: 1\nmodels:\n  - {package: customlib, function: count, flows: []}\n",
     );
     let using = "from customlib import count\n\ndef f(x):\n    return count(x)\n\nsink(f(src()))\n";
-    let app = dir.write("src/app.py", using);
-    let src = app.parent().unwrap();
-    let module = src.join("customlib.py");
+    dir.write("src/svc/__init__.py", "");
+    let app = dir.write("src/svc/app.py", using);
+    let src = app.parent().unwrap().parent().unwrap();
     let vocab = dir.path().join("vocab");
-    for flags in [&[][..], &["--report-lost-taint"]] {
+    // A module that every file sees, and one that only the files of its folder see.
+    let modules = [src.join("customlib.py"), src.join("svc/customlib.py")];
+    for (module, flags) in modules
+        .iter()
+        .flat_map(|module| [&[][..], &["--report-lost-taint"]].map(|flags| (module, flags)))
+    {
         let args = [flags, &["--vocab", vocab.to_str().unwrap()]].concat();
         let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
         assert_eq!(finding_count(&first), 0, "{first}");
-        fs::write(&module, "count = make()\n").unwrap();
+        fs::write(module, "count = make()\n").unwrap();
         let (_, cold) = cold_scan_json(&rules, src, &args);
         assert_eq!(finding_count(&cold), 1, "{cold}");
         watch.expect("the new module", &cold);
-        fs::remove_file(&module).unwrap();
+        fs::remove_file(module).unwrap();
         let (_, cold) = cold_scan_json(&rules, src, &args);
         assert_eq!(finding_count(&cold), 0, "{cold}");
         watch.expect("the module that is gone", &cold);

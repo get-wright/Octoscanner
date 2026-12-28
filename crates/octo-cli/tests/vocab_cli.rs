@@ -315,7 +315,7 @@ fn a_folder_that_cannot_be_a_vocab_ends_the_scan() {
     assert_refused(
         &[("vocab/python/a.yaml", &slash)],
         &["vocab"],
-        "3:15: expected the name of a package",
+        "3:15: expected the name of a package with dots, as `os.path`",
     );
     assert_refused(
         &[good],
@@ -910,9 +910,10 @@ fn a_python_call_keeps_its_note_if_two_arguments_are_not_literals() {
     let entries = "  - {package: customlib, function: count, flows: []}
   - {package: customlib, function: apply, flows: []}
   - {package: customlib, function: decode, flows: []}
+  - {package: customlib, function: fill, flows: []}
 ";
     let text = "import customlib
-from customlib import apply, count
+from customlib import apply, count, fill
 
 def cb(x):
     sink(x)
@@ -923,8 +924,17 @@ def one(x):
     count(x, \"a\")  # explained
     count(\"a\", \"b\")  # explained
     customlib.count(x)  # explained
+    count([x])  # explained
+    count({\"a\": x})  # explained
+    count((\"a\", [x, \"b\"]))  # explained
 
 def two(base, obj, x, xs, kw):
+    fill([obj, src()])  # noted
+    apply({\"cb\": cb, \"x\": src()})  # noted
+    apply((cb, src()))  # noted
+    count({base, x})  # noted
+    count([[base], {\"k\": x}])  # noted
+    count([*xs, x])  # noted
     apply(cb, src())  # noted
     customlib.apply(lambda y: sink(y), src())  # noted
     customlib.decode(src(), obj)  # noted
@@ -943,10 +953,15 @@ fn a_go_call_keeps_its_note_if_it_may_pass_two_values_that_are_not_literals() {
     let entries = "  - {package: example.com/customlib, function: Count, flows: []}
   - {package: example.com/customlib, function: Apply, flows: []}
   - {package: example.com/customlib, function: Decode, flows: []}
+  - {package: example.com/customlib, function: Fill, flows: []}
 ";
     let text = "package app
 import \"example.com/customlib\"
 type T struct{ Name string }
+type R struct {
+\tOut *string
+\tIn  string
+}
 func cb(x string) { sink(x) }
 func pair() (func(string), string) { return cb, src() }
 func main() {
@@ -956,6 +971,10 @@ func main() {
 func one(x string) {
 	customlib.Count(x) // explained
 	customlib.Count(x, \"a\") // explained
+	customlib.Count(T{Name: x}) // explained
+	customlib.Count(&T{Name: x}) // explained
+	customlib.Count([]string{\"a\", x}) // explained
+	customlib.Count(map[string]any{\"a\": x}) // explained
 	go customlib.Count(x) // noted
 	defer customlib.Count(x) // noted
 }
@@ -970,6 +989,11 @@ func two(x string, base string, p *T, xs []string) {
 	customlib.Decode(src(), &c) // noted
 	customlib.Count(base, x) // noted
 	customlib.Count(xs...) // noted
+	var o string
+	customlib.Fill(&R{Out: &o, In: src()}) // noted
+	customlib.Apply([]any{cb, src()}) // noted
+	customlib.Count(map[string]any{\"a\": x, \"b\": base}) // noted
+	customlib.Count([]T{{Name: x}, {Name: base}}) // noted
 }
 ";
     let project = assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
@@ -977,7 +1001,12 @@ func two(x string, base string, p *T, xs []string) {
     assert_eq!(project.noted(&[]), project.noted(&["--vocab", "vocab"]));
     // The result follows the entry all the same.
     let reported = project.reported(&["vocab"]);
-    assert!(!reported.contains("a.go:18"), "{reported:?}");
+    let followed = text
+        .lines()
+        .position(|line| line == "\tsink(customlib.Count(src())) // noted")
+        .unwrap();
+    let followed = format!("a.go:{}", followed + 1);
+    assert!(!reported.contains(&followed), "{reported:?}");
 }
 
 /// An entry that says no more than the guess keeps the finding and still explains the call.
@@ -1055,6 +1084,64 @@ sink(count(src()))  # still
     let using = "from customlib import count\n\nsink(count(src()))\n";
     let other = ("mycustomlib/customlib_too.py", made);
     assert_described("python", entries, &[other, ("a.py", using)]);
+}
+
+/// A program takes what is beside its file, also where the folder is a package and the module
+/// has a longer name in the project.
+#[test]
+fn a_file_or_folder_beside_a_python_file_wins_over_an_entry_there() {
+    let entries = "  - {package: customlib, function: count, flows: []}
+  - {package: customlib.sub, function: count, flows: []}
+";
+    let using = "from customlib import count
+import customlib.sub
+
+sink(count(src()))  # still
+sink(customlib.sub.count(src()))  # still
+";
+    let away = "from customlib import count\n\nsink(count(src()))\n";
+    let files = [
+        ("svc/__init__.py", ""),
+        ("svc/customlib.py", "def count(x): return x\n"),
+        ("svc/main.py", using),
+        ("pkg/__init__.py", ""),
+        ("pkg/customlib/other.py", ""),
+        ("pkg/main.py", using),
+        ("pkg/deep/__init__.py", ""),
+        ("pkg/deep/main.py", away),
+        ("away.py", away),
+    ];
+    assert_described("python", entries, &files);
+
+    let project = Project::new();
+    project.write("vocab/python/a.yaml", &models(entries));
+    for (path, text) in files {
+        project.write(&format!("src/{path}"), text);
+    }
+    let noted = project.notes(&["--report-lost-taint", "--vocab", "vocab"]);
+    assert!(noted.contains("svc/main.py: count(src())"), "{noted:?}");
+    assert!(!noted.contains("away.py: count(src())"), "{noted:?}");
+}
+
+/// The path of a package of Go has dots that mean nothing: only the same path is that package.
+#[test]
+fn a_go_package_of_the_project_does_not_hold_one_whose_path_goes_on_after_a_dot() {
+    let entries = "  - {package: example.com/app/codec, function: Count, flows: []}
+  - {package: example.com/app/codec.v2, function: Count, flows: []}
+";
+    let using = "package app
+import (
+\t\"example.com/app/codec\"
+\textra \"example.com/app/codec.v2\"
+)
+func using() {
+\tsink(codec.Count(src())) // still
+\tsink(extra.Count(src()))
+}
+";
+    let codec = "package codec\nfunc Count(x string) string { return x }\n";
+    let files = [GO_MOD, ("using.go", using), ("codec/c.go", codec)];
+    assert_described("go", entries, &files);
 }
 
 /// The same for the packages of Go.
