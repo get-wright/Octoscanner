@@ -950,7 +950,7 @@ fn is_go_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
                     || ast.child_ids(parent).len() == 1
                     || starts_with_keyword(ast.node_text(parent), "interface")
                     || parent_is(ast, parent, |kind| kind == Loop)
-                    || first && is_selected_in_index(ast, parent)
+                    || is_in_doubled_index(ast, parent, id)
             }
             _ => true,
         },
@@ -1033,12 +1033,11 @@ fn container_kind(ast: &NormalizedAst, id: AstNodeId) -> Option<ContainerKind> {
     }
 }
 
-/// Whether this is the `a.b` of Go's `m[a.b][c]`, which may be read as a type argument.
-fn is_selected_in_index(ast: &NormalizedAst, dotted: AstNodeId) -> bool {
-    let is_dotted = matches!(ast.child_ids(dotted), [_, member]
-        if written_before(ast, *member).ends_with('.'));
-    is_dotted
-        && std::iter::successors(Some(dotted), |&id| ast.node(id).parent)
+/// Go's `m[i.x][k]` may be read as a type argument. Whether `id` is the `m` or the `i` there.
+fn is_in_doubled_index(ast: &NormalizedAst, parent: AstNodeId, id: AstNodeId) -> bool {
+    let after = ByteSpan::new(ast.node(id).span.end, ast.node(parent).span.end);
+    ast.slice(after).starts_with(['[', '.'])
+        && std::iter::successors(Some(parent), |&id| ast.node(id).parent)
             .find(|&id| !detail_is(ast, id, ContainerKind::Other))
             .is_some_and(|id| ast.node(id).kind == AstNodeKind::AmbiguousCallOrCast)
 }

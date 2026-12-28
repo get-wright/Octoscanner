@@ -2667,6 +2667,11 @@ func sized(x []int) {
 	_ = []T{{argv, 1}}     //~ report
 }
 
+func indexedThrough(x T) {
+	argv[x.a][x.b] = 1 //~ report
+	_ = argv[x.a][x.b] //~ report
+}
+
 === rule-name-of-a-type
 --- rule
 pattern: argv
