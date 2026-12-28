@@ -115,27 +115,34 @@ pub(crate) fn is_gap(pattern: &NormalizedAst, id: AstNodeId, gap: Gap) -> bool {
     }
 }
 
-/// Turns every `"$NAME"` literal of a freshly parsed pattern into a hole that binds the content
-/// of a string to `$NAME`.
+/// Whether the node is the text before, between or after the placeholders of an f-string.
+pub(crate) fn is_fstring_text(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = ast.node(id);
+    let parent = node.parent.map(|p| ast.node(p).kind);
+    node.kind == AstNodeKind::Literal && parent == Some(AstNodeKind::FormatString)
+}
+
+/// Turns every `"$NAME"` literal of a freshly parsed pattern, and every `$NAME` that is a text of
+/// an f-string, into a hole that binds the content of a string to `$NAME`.
 pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) {
     for index in 0..pattern.ast.nodes.len() {
         let id = AstNodeId(index as u32);
         let node = *pattern.ast.node(id);
-        let segment = node
-            .parent
-            .is_some_and(|p| pattern.ast.node(p).kind == AstNodeKind::FormatString);
         if node.detail != AstNodeDetail::Literal(LiteralKind::String)
             || node.kind != AstNodeKind::Literal
-            || segment
         {
             continue;
         }
-        let Some(name) = string_literal_parts(pattern.language, pattern.ast.node_text(id))
-            .and_then(|parts| match parts.as_slice() {
-                [part] if is_metavariable(&part.body) => Some(part.body.to_string()),
+        let text = pattern.ast.node_text(id);
+        let body = if is_fstring_text(&pattern.ast, id) {
+            Some(text.to_string())
+        } else {
+            string_literal_parts(pattern.language, text).and_then(|parts| match &*parts {
+                [part] => Some(part.body.to_string()),
                 _ => None,
             })
-        else {
+        };
+        let Some(name) = body.filter(|body| is_metavariable(body)) else {
             continue;
         };
         let hole = pattern.holes.len() as u32;
@@ -179,12 +186,15 @@ pub(crate) fn string_content_matches(
     source: &NormalizedAst,
     src_id: AstNodeId,
 ) -> bool {
+    // A text of an f-string is what `$NAME` in an f-string and `"$NAME"` stand for, but not what
+    // `r"$NAME"` or `b"$NAME"` do.
+    if is_fstring_text(source, src_id) {
+        let written = pattern.node_text(pat_id);
+        return !written.starts_with(|c: char| c.is_ascii_alphabetic());
+    }
     let node = source.node(src_id);
     node.kind == AstNodeKind::Literal
         && node.detail == AstNodeDetail::Literal(LiteralKind::String)
-        && !node
-            .parent
-            .is_some_and(|p| source.node(p).kind == AstNodeKind::FormatString)
         && literal_matches(
             source.language,
             &content_wildcard(pattern, pat_id),

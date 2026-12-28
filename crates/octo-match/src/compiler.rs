@@ -1003,7 +1003,7 @@ fn compile_single_rule(
             index.location_from_span(rule_node.span),
             Some(name.clone()),
             format!(
-                "using `{name}` both inside a string (`\"{name}\"`) and as code is not supported in this profile"
+                "using `{name}` both as the content of a string (`\"{name}\"`, or a text of an f-string) and as code is not supported in this profile"
             ),
         ));
     }

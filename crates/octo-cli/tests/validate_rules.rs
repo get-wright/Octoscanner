@@ -268,13 +268,15 @@ fn rejects_regex_string_patterns_in_every_language() {
 
 #[test]
 fn rejects_a_metavariable_used_both_inside_a_string_and_as_code() {
-    for pattern in [r#"f("$K", $K)"#, r#"g($K, "$K")"#] {
+    for pattern in [r#"f("$K", $K)"#, r#"g($K, "$K")"#, r#"g(f"$K{$K}")"#] {
         let error = compile_pattern("python", pattern).expect_err(pattern);
         assert_eq!(
             error.code,
             octo_core::RuleConfigErrorCode::UnsupportedOperator
         );
         assert_eq!(error.span_text.as_deref(), Some("$K"));
+        // The text of an f-string is written without quotes.
+        assert!(error.message.contains("f-string"), "{}", error.message);
     }
     compile_pattern("python", r#"f("$K", $V)"#).unwrap();
 }

@@ -6,7 +6,9 @@
 //! the call: such a binding points at the identifier and names the part of it that is meant.
 
 use crate::compiler::{CompiledFormula, CompiledRule};
-use crate::semantics::{is_ellipsis_literal, is_template_name, template_base, template_matches};
+use crate::semantics::{
+    is_ellipsis_literal, is_fstring_text, is_template_name, template_base, template_matches,
+};
 use crate::text_regex::TextRegex;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, HoleKind, LanguageId, NameId, NameUse,
@@ -95,8 +97,11 @@ pub(crate) fn is_doubted(ast: &NormalizedAst, doubts: &[Doubt], doubt: Doubt) ->
     })
 }
 
-/// What is inside the quotes of a string literal.
+/// What is inside the quotes of a string literal, or a text of an f-string.
 fn content(ast: &NormalizedAst, literal: AstNodeId) -> Option<String> {
+    if is_fstring_text(ast, literal) {
+        return Some(ast.node_text(literal).to_string());
+    }
     let parts = string_literal_parts(ast.language, ast.node_text(literal))?;
     Some(parts.iter().map(|part| part.body.as_ref()).collect())
 }

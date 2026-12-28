@@ -155,7 +155,7 @@ All languages:
 
 - `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, `pattern-not-inside`, `metavariable-regex`, and one `focus-metavariable`. `pattern-inside` may also stand under `pattern-either`, and alone in a `patterns`.
 - `fix` and `fix-regex` are checked and otherwise ignored: no code is changed, and the report says for how many rules.
-- Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
+- Metavariables, including inside a string literal (`"$X"`) and, in Python, as a text of an f-string (`f"$X{...}..."`), where `"$X"` also stands for each text of an f-string; `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
 - `...` after an operator, as in `"..." + ...`, stands for all further operands: in `a + b + c`, `a + ...` matches the whole. A taint sink that matches a chain at several links is one sink, the longest match. In C and C++, a pattern that starts with `... +` matches nothing.
 - Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator, for imports of Python, Go and C++ that rename a name, take it from a module, or take everything. A sanitizer, `pattern-not` or `pattern-not-inside` applies only where the name cannot be the project's own instead. A metavariable for the module, as in `$X.run(...)`, binds the module's name. What is still missed is listed in [Matching library names through imports](import-name-matching.md).
 - A bare expression in a statement sequence also matches inside simple statements, as far as Semgrep searches them; returned and declared values are searched throughout.
@@ -209,7 +209,7 @@ Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with kno
 `metavariable-regex` keeps a match if the text of the metavariable matches the expression, measured with Semgrep 1.178.0 and OpenGrep 2.2.0:
 
 1. The expression has to match from the start of the text, with all its alternatives, but not up to the end.
-2. The text is the code as it is written: a string has its prefix and quotes, and a name is not replaced by its value. A metavariable inside quotes (`"$X"`) has the content of the string, for Python with `\n`, `\t`, `\r`, `\\` and escaped quotes resolved.
+2. The text is the code as it is written: a string has its prefix and quotes, and a name is not replaced by its value. A metavariable inside quotes (`"$X"`) has the content of the string, for Python with `\n`, `\t`, `\r`, `\\` and escaped quotes resolved. A text of an f-string is as it is written, also under `"$X"`.
 3. A name that stands for an imported module matches as it is written and as the module: `o` in `import os as o` as `o` and as `os`. For `$M.run(...)` and an imported `run`, `$M` has the name of the module.
 4. Conditions are applied after the exclusions and before the focus. A metavariable that no positive pattern binds never matches, which is no error.
 5. Expressions are those of PCRE2, although the [documentation](https://semgrep.dev/docs/writing-rules/rule-syntax) also names Python's `re`. Letters outside ASCII are one character each, but `\w`, `\d`, `\s` and `\b` only know ASCII. `$` also matches before a line break at the end.
@@ -265,7 +265,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - Python: `$X[:$N]` also matches `a[n:]`, and `yield $X` also matches `yield from a`.
 - Python: a tuple written without parentheses as the whole pattern (`1, 2`, `$A, $B`) matches nothing, `print $X` does not match `print(x)`, and `print($X)` does not match the statement `print x`.
 - Go: `var $V struct { ... }` matches nothing, and neither do `...` or metavariables among the fields of `type $T struct { ... }`, or among the paths of `import ( ... )`.
-- Python: a metavariable for the text of an f-string with placeholders (`f"$S{...}..."`) matches nothing. `f"...{$X}..."` does.
+- Python: the texts of an f-string are not always those that both tools see. Strings written one after another are one (`"SELECT " f"{x}"` is `f"SELECT {x}"`), `{{` stays part of its text, a string in a placeholder (`{'a'}`) is not a text, and `{x:>4}` and `{x=}` add none. So `f"$A{...}"` matches `"SELECT " f"{x}"` and `f"{{}} {x}"`, and Semgrep reports neither.
 - C and C++: a call written with `;` also matches where it is part of an expression, as in `if (f(x))`.
 - C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.
 - C++: the first metavariable of a qualified name stands for one or more parts, so `$A::$B::$C(...)` also matches `a::b::c::d(x)`. For `$O::$F(...)` that is what both tools do.
