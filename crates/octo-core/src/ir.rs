@@ -153,6 +153,19 @@ impl Rval {
 }
 
 impl Rval {
+    /// The expressions that this one is made of.
+    pub fn parts(&self) -> impl Iterator<Item = &Rval> {
+        let (two, many): ([Option<&Rval>; 2], &[Rval]) = match &self.kind {
+            RvalKind::Var(_) | RvalKind::Literal => ([None, None], &[]),
+            RvalKind::Unary(inner) => ([Some(inner), None], &[]),
+            RvalKind::Binary(l, r) => ([Some(l), Some(r)], &[]),
+            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
+                ([None, None], items)
+            }
+        };
+        two.into_iter().flatten().chain(many)
+    }
+
     /// Calls `visit` with every variable read in the expression.
     pub fn for_each_var<'a>(&'a self, visit: &mut impl FnMut(&'a Rval, &'a Lval)) {
         match &self.kind {
@@ -187,6 +200,10 @@ pub enum RvalKind {
 /// Keyword name marking a call with `*`/`**` argument unpacking. Its value is a literal: the
 /// unpacked expressions stay in [`CallInstr::args`].
 pub const UNPACKED_ARGS_MARKER: &str = "*";
+
+/// Like [`UNPACKED_ARGS_MARKER`], for a C++ pack, `xs...`: one for each in the call. It only says
+/// that the number of arguments is not the number written.
+pub const PACK_MARKER: &str = "...";
 
 /// Call target inside [`CallInstr`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,6 +274,14 @@ pub struct CallInstr {
     pub receiver: Option<Rval>,
     pub args: Vec<Rval>,
     pub kwargs: Vec<(String, Rval)>,
+}
+
+impl CallInstr {
+    /// How many of the arguments are a C++ pack, `xs...`.
+    pub fn packs(&self) -> usize {
+        let marks = self.kwargs.iter().filter(|(name, _)| name == PACK_MARKER);
+        marks.count()
+    }
 }
 
 /// Linearized 3-address instruction payload.
@@ -336,6 +361,13 @@ pub struct FunctionCfg {
     /// `chain node -> (base node, base span)` for every field, subscript and dereference read,
     /// so a spec matching a base expression still binds after the chain collapses into one [`Lval`].
     pub chain_bases: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
+    /// The indexes of the elements that are read or written, by the node of the element: `i` of
+    /// `t[i]`. An element is not tainted by its index, but a sink that reads it sees the index.
+    pub indexes: FxHashMap<AstNodeId, Vec<Rval>>,
+    /// The temporaries that hold a value for later, such as an argument of a Go `defer`. They are
+    /// read without the indexes of the element that they were copied from: an index counts where the
+    /// element is read, with its value there.
+    pub staged: FxHashSet<TempId>,
     /// The chain nodes in [`Self::chain_bases`] whose value may have changed since the base was
     /// evaluated: a sanitizer that matches the base does not clean them.
     pub changed_since_base: FxHashSet<AstNodeId>,
@@ -450,6 +482,18 @@ impl FunctionCfg {
                 _ => {}
             }
         }
+        for index in self.indexes.values().flatten() {
+            index.for_each_var(&mut visit);
+        }
+    }
+
+    /// The indexes on the way to what `read` reads: `i` and `j` of `t[i].a[j]`.
+    pub fn indexes_of(&self, read: &Rval) -> impl Iterator<Item = &Rval> {
+        let is_staged = matches!(&read.kind, RvalKind::Var(Lval { base: VarBase::Temp(temp), offsets, .. })
+            if offsets.is_empty() && self.staged.contains(temp));
+        let from = read.origin_ast.filter(|_| !is_staged);
+        let chain = std::iter::successors(from, |id| Some(self.chain_bases.get(id)?.0));
+        chain.filter_map(|node| self.indexes.get(&node)).flatten()
     }
 
     /// The declared parameters and the captured variables.
@@ -535,6 +579,9 @@ impl FunctionCfg {
                 | Terminator::Throw(Some(cond)) => remap_rval_files(cond, &map_file),
                 _ => {}
             }
+        }
+        for index in self.indexes.values_mut().flatten() {
+            remap_rval_files(index, &map_file);
         }
     }
 }
@@ -658,10 +705,16 @@ impl FileCfgs {
                 bytes.saturating_add(cfg.chain_bases.capacity().saturating_mul(
                     size_of::<(AstNodeId, (AstNodeId, ByteSpan))>().saturating_add(1),
                 ));
+            for index in cfg.indexes.values().flatten() {
+                bytes = bytes
+                    .saturating_add(size_of::<(AstNodeId, Rval)>())
+                    .saturating_add(rval_extra_heap_bytes(index));
+            }
             bytes = bytes.saturating_add(
                 (cfg.whole_args.capacity())
                     .saturating_add(cfg.address_args.capacity())
                     .saturating_add(cfg.changed_since_base.capacity())
+                    .saturating_add(cfg.staged.capacity())
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
             let names = cfg.second_names.values().chain(cfg.pointees.values());
@@ -792,7 +845,8 @@ fn il_instr_extra_heap_bytes(instr: &IlInstr) -> usize {
     }
 }
 
-/// Focused sub-target produced by `focus-metavariable`.
+/// The part of a match that a clause is about: what `focus-metavariable` names, and for a sink also
+/// the metavariable that stands for all of the match, as `$Y` with `pattern: $Y`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct FocusTarget {
     pub node: AstNodeId,

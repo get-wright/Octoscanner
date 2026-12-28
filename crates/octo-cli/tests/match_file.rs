@@ -337,3 +337,80 @@ rules:
     );
     assert_eq!(out.incomplete[0].rule, Some(compiled.rules()[0].id));
 }
+
+/// The matcher called itself for each statement or element that `...` skips, and ran out of stack.
+/// Matching is given little of it here, as a function or a list can be as long as its file.
+#[test]
+fn what_an_ellipsis_skips_takes_no_stack() {
+    const MANY: usize = 10_000;
+    const STACK: usize = 256 << 10;
+    let calls = "    y()\n".repeat(MANY);
+    let ones = "1, ".repeat(MANY);
+    let function = |last: &str| format!("def f():\n    x = src()\n{calls}    {last}\n");
+    let go = |last: &str| format!("package p\nfunc f() {{\n\tx := src()\n{calls}\t{last}\n}}\n");
+    let c = |last: &str| {
+        format!("void f(void) {{\n  int x = src();\n{calls}  {last};\n}}\n")
+            .replace("y()\n", "y();\n")
+    };
+    let cases = [
+        (
+            LanguageId::Python,
+            "$X = src()\n...\nsink($X)\n",
+            function("sink(x)"),
+            function("sink(z)"),
+        ),
+        (
+            LanguageId::Go,
+            "$X := src()\n...\nsink($X)\n",
+            go("sink(x)"),
+            go("sink(z)"),
+        ),
+        (
+            LanguageId::C,
+            "$T $X = src();\n...\nsink($X);\n",
+            c("sink(x)"),
+            c("sink(z)"),
+        ),
+        (
+            LanguageId::Python,
+            "[first, ..., last]",
+            format!("x = [first, {ones}last]\n"),
+            format!("x = [first, {ones}end]\n"),
+        ),
+        (
+            LanguageId::Python,
+            "f(first, ..., last)",
+            format!("f(first, {ones}last)\n"),
+            format!("f(first, {ones}end)\n"),
+        ),
+    ];
+    let host = LanguageRegistry::new();
+    for (language, pattern, found, clean) in cases {
+        let id = match language {
+            LanguageId::Python => "python",
+            LanguageId::Go => "go",
+            _ => "c",
+        };
+        let rules = serde_json::json!({"rules": [{"id": "r", "languages": [id], "severity": "ERROR",
+            "message": "m", "pattern": pattern}]});
+        let rules = rules.to_string();
+        let source = RuleSource {
+            file: "r.yaml",
+            content: &rules,
+        };
+        let compiled = compile_rules(&[source], &host).unwrap();
+        for (code, matches) in [(found, 1), (clean, 0)] {
+            let lowered = parse_and_lower_file(FileId(0), language, Arc::from(code.as_str()));
+            let limits = MatchLimits::default();
+            let out = std::thread::scope(|scope| {
+                let thread = std::thread::Builder::new().stack_size(STACK);
+                let walk = thread.spawn_scoped(scope, || {
+                    match_file(&compiled, &lowered.ast, FileId(0), &limits)
+                });
+                walk.unwrap().join().unwrap()
+            });
+            assert!(out.incomplete.is_empty(), "{pattern}: {:?}", out.incomplete);
+            assert_eq!(out.findings.len(), matches, "{pattern}");
+        }
+    }
+}

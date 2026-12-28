@@ -4430,7 +4430,7 @@ fn a_match_in_a_header_is_reported_when_no_file_takes_it_up() {
 /// nothing about another.
 #[test]
 fn a_match_in_a_macro_is_reported_next_to_one_that_is_checked() {
-    let header = "#define RUN(a) run(a[index()], g(src()))
+    let header = "#define RUN(a) run(pick(a) ? 1 : 2, g(src()))
 static void h(char **v) {
   RUN(v);
 }
@@ -4447,7 +4447,7 @@ rules:
     severity: ERROR
     pattern-sources: [{{pattern: src()}}]
     pattern-sinks:
-      - patterns: [{{pattern: 'run($A[$X], $B)'}}, {{focus-metavariable: $X}}]
+      - patterns: [{{pattern: 'run($X ? $Y : $Z, $B)'}}, {{focus-metavariable: $X}}]
       - patterns: [{{pattern: 'run($A, g($X))'}}, {{focus-metavariable: $X}}]
 "
         );
@@ -4838,9 +4838,8 @@ fn a_focus_picks_out_a_part_of_a_nested_call() {
 fn a_focus_on_something_that_is_not_analyzed_is_reported() {
     let c_family = &["c", "cpp"][..];
     for (languages, sink, code, lost) in [
-        (&LANGUAGES[..], "run($Y[$X])", "run(a[src()])", true),
         (
-            &LANGUAGES,
+            &LANGUAGES[..],
             "run($Y[g($X)])",
             "run(a[1])\nrun(b[src()])",
             false,
@@ -4872,6 +4871,78 @@ fn a_focus_on_something_that_is_not_analyzed_is_reported() {
                 "{language}: {sink}\n{code}"
             );
         }
+    }
+}
+
+/// An element is not tainted by its index, so a source that is only an index is noted as not
+/// followed. A sink that is a value or has a focus sees it all the same, and reports it.
+#[test]
+fn a_source_that_is_only_an_index_is_noted() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [python]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - patterns: [{pattern-inside: \"def f($P):\\n  ...\\n\"}, {pattern: $P}]
+    pattern-sinks:
+      - pattern: run(...)
+      - patterns: [{pattern: 'put($A, $X)'}, {focus-metavariable: $X}]
+";
+    let code = "def f(key):\n    run(TABLE[key])\n    y = TABLE[key]\n    put(1, TABLE[key])\n";
+    let files = [("a.py", code)];
+    let out = scan(rules, &files, &[]);
+    assert_eq!(out.findings(), lines("a.py", &[4]));
+    assert_eq!(unanalyzed(&out, &files), lines("a.py", &[2, 3, 4]));
+}
+
+/// An element that is only read through, as `key[0]` of `key[0].name`, is no value of its own. A
+/// sink that matches it is noted, and the index inside it does not stand for it.
+#[test]
+fn a_sink_on_an_element_that_is_read_through_is_noted() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [python]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - patterns: [{pattern-inside: \"def f($P):\\n  ...\\n\"}, {pattern: $P}]
+    pattern-sinks:
+      - pattern: $T[$I]
+";
+    let files = [("a.py", "def f(key):\n    x = key[0].name\n")];
+    let out = scan(rules, &files, &[]);
+    assert_eq!(out.findings(), lines("a.py", &[]));
+    assert_eq!(unanalyzed(&out, &files), lines("a.py", &[2]));
+}
+
+/// What is assigned to a name that cannot be placed, as an undeclared member, is not followed any
+/// further. A sink that is a value still sees the index of an element read there.
+#[test]
+fn a_value_sink_sees_an_index_in_what_is_not_followed() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [c, cpp]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: $T[$I]
+";
+    let code =
+        "void f(void) {\n  int k = src();\n  name = table[k];\n  name = table[k].handle;\n}\n";
+    // C keeps no value for `table[k]` under `.handle`, and notes it instead.
+    for (file, found) in [("a.c", &[3][..]), ("a.cpp", &[3, 4])] {
+        let files = [(file, code)];
+        let out = scan(rules, &files, &[]);
+        assert_eq!(out.findings(), lines(file, found), "{file}");
     }
 }
 
@@ -5159,4 +5230,89 @@ fn a_method_of_an_object_with_many_subclasses_reaches_no_limit() {
         let notes = out.report["completeness"]["diagnostics"].as_array();
         assert!(notes.is_some_and(|notes| !notes.is_empty()), "{call}");
     }
+}
+
+/// `...` after an operator stands for all further operands, so a sink can match a chain at several
+/// links. It is one sink, reported once with the whole chain, and a value in any link is found.
+#[test]
+fn a_sink_that_matches_a_chain_at_several_links_is_reported_once() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [python]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: '\"$S\" + ...'
+";
+    let code = "x = src()\nrun(\"a\" + x + \"b\")\nrun(\"a\" + \"b\" + x)\n";
+    let out = scan(rules, &[("a.py", code)], &[]);
+    let found: Vec<&str> = out.report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let start = f["start_byte"].as_u64().unwrap() as usize;
+            &code[start..f["end_byte"].as_u64().unwrap() as usize]
+        })
+        .collect();
+    assert_eq!(found, ["\"a\" + x + \"b\"", "\"a\" + \"b\" + x"]);
+
+    // Two sources in two links are both on the way to the one report.
+    let code = "x = src()\ny = src()\nrun(\"a\" + x + y)\n";
+    let out = scan(rules, &[("a.py", code)], &[]);
+    let found = out.report["findings"].as_array().unwrap();
+    let sources: BTreeSet<u64> = found
+        .iter()
+        .flat_map(|f| f["trace"].as_array().unwrap())
+        .filter(|step| step["kind"] == "source")
+        .map(|step| step["start_line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sources, BTreeSet::from([1, 2]), "{found:?}");
+}
+
+/// Only a sanitizer of the same rule cleans an index, and only in the range that it cleans. An
+/// exact sanitizer cleans what it returns, not what a sink sees inside its arguments (ADR 0001).
+#[test]
+fn an_index_is_cleaned_by_a_sanitizer_of_its_own_rule() {
+    let rule = |id: &str, sink: &str, sanitizer: &str| {
+        format!(
+            "  - id: {id}\n    languages: [python]\n    mode: taint\n    message: m\n    \
+             severity: ERROR\n    pattern-sources:\n      - pattern: src()\n    \
+             pattern-sinks:\n      - patterns:\n          - pattern: {sink}\n          \
+             - focus-metavariable: $Y\n{sanitizer}"
+        )
+    };
+    let sanitizer = |body: &str| format!("    pattern-sanitizers:\n      - {body}\n");
+    let code = "i = src()\nsink(1, clean(t[i]))\nsink(1, clean(x, t[i]))\nsink(1, t[clean(i)])\n";
+    let cases = [
+        (String::new(), &[2, 3, 4][..]),
+        (sanitizer("pattern: clean(...)"), &[]),
+        (sanitizer("{pattern: clean(...), exact: true}"), &[]),
+        (
+            sanitizer("patterns: [{pattern: 'clean($A, ...)'}, {focus-metavariable: $A}]"),
+            &[3],
+        ),
+    ];
+    for (body, found) in &cases {
+        let rules = format!("rules:\n{}", rule("flow", "sink($X, $Y)", body));
+        let out = scan(&rules, &[("a.py", code)], &[]);
+        assert_eq!(out.findings(), lines("a.py", found), "{body}");
+        // A second rule with another sanitizer changes nothing.
+        let other = rule("other", "other($Y)", &sanitizer("pattern: clean(...)"));
+        let out = scan(&format!("{rules}{other}"), &[("a.py", code)], &[]);
+        assert_eq!(
+            out.findings(),
+            lines("a.py", found),
+            "{body} with another rule"
+        );
+    }
+    // The sink stands inside the sanitizer's argument, so what it returns does not matter.
+    let exact = sanitizer("{pattern: clean(...), exact: true}");
+    let rules = format!("rules:\n{}", rule("flow", "clean($Y)", &exact));
+    let out = scan(&rules, &[("a.py", "i = src()\nclean(t[i])\n")], &[]);
+    assert_eq!(out.findings(), lines("a.py", &[2]));
 }

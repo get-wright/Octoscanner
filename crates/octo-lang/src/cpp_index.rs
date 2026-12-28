@@ -47,6 +47,8 @@ pub struct CppCallHint {
     pub is_dtor: bool,
     pub is_method: bool,
     pub arg_types: Vec<Option<String>>,
+    /// How many of the arguments are a pack, `xs...`.
+    pub packs: usize,
     pub receiver_type: Option<String>,
     pub origin: OriginSpan,
 }
@@ -240,6 +242,7 @@ fn extract_summary_from_lowered(
                     is_dtor,
                     is_method,
                     arg_types,
+                    packs: call.packs(),
                     receiver_type,
                     origin: instr.origin,
                 });

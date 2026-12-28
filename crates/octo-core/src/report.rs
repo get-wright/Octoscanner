@@ -229,6 +229,52 @@ pub struct ScanReport {
     pub completeness: CompletenessReport,
 }
 
+/// Up to this many steps, comparing a new one with each is cheaper than an index.
+const SHORT_TRACE: usize = 16;
+
+fn is_same_step(a: &TraceStep, b: &TraceStep) -> bool {
+    // The file last: comparing names is the slow part.
+    (a.kind, a.start_byte, a.end_byte) == (b.kind, b.start_byte, b.end_byte) && a.file == b.file
+}
+
+/// Tells whether a long merged trace has a step, without comparing it with all the others.
+/// It is about one finding at a time, so it holds no more than the steps of one trace.
+#[derive(Default)]
+struct StepIndex {
+    finding: usize,
+    /// How many steps of its trace are in `first_at`.
+    indexed: usize,
+    first_at: FxHashMap<(TraceStepKind, u32, u32), usize>,
+}
+
+impl StepIndex {
+    /// `trace` is that of the finding at `finding`, and between two calls it only grows.
+    fn has(&mut self, finding: usize, trace: &[TraceStep], step: &TraceStep) -> bool {
+        let is_in_trace = || trace.iter().any(|s| is_same_step(s, step));
+        if trace.len() <= SHORT_TRACE {
+            return is_in_trace();
+        }
+        if self.finding != finding {
+            self.finding = finding;
+            self.indexed = 0;
+            self.first_at.clear();
+        }
+        for (at, s) in trace.iter().enumerate().skip(self.indexed) {
+            let place = (s.kind, s.start_byte, s.end_byte);
+            self.first_at.entry(place).or_insert(at);
+        }
+        self.indexed = trace.len();
+        match self
+            .first_at
+            .get(&(step.kind, step.start_byte, step.end_byte))
+        {
+            // A trace that crosses files can have the same bytes of two of them.
+            Some(&at) => is_same_step(&trace[at], step) || is_in_trace(),
+            None => false,
+        }
+    }
+}
+
 /// Builds a canonical, deduplicated, deterministically sorted [`ScanReport`].
 ///
 /// Output ordering is strictly independent of worker scheduling and input arrival order.
@@ -290,6 +336,7 @@ pub fn build_scan_report(
     let mut findings: Vec<Finding> = Vec::with_capacity(raw_findings.len());
     // The findings that got steps of others, whose traces are sorted when all are there.
     let mut to_sort: BTreeSet<usize> = BTreeSet::new();
+    let mut steps_of = StepIndex::default();
 
     let resolve_span = |file: FileId,
                         span: ByteSpan,
@@ -356,12 +403,8 @@ pub fn build_scan_report(
                         if matches!(
                             step.kind,
                             TraceStepKind::Source | TraceStepKind::Propagation
-                        ) && !existing.trace.iter().any(|s| {
-                            s.kind == step.kind
-                                && s.file == step.file
-                                && s.start_byte == step.start_byte
-                                && s.end_byte == step.end_byte
-                        }) {
+                        ) && !steps_of.has(existing_idx, &existing.trace, &step)
+                        {
                             existing.trace.push(step);
                         }
                     }

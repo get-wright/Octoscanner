@@ -11,14 +11,14 @@ use crate::c_family::{
     is_cast_to_characters, is_declaration, is_unary, joined, partly_written, without_casts,
 };
 use crate::c_lower::type_property_inputs;
-use crate::c_pointers::{FollowedWrites, keep_if_uncertain};
-use crate::chain::{not_followed, written_through};
+use crate::c_pointers::{Seen, keep_if_uncertain};
+use crate::chain::{indexes_on_the_way, not_followed, written_through};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
     FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
     LoopKind, Lval, LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
-    SymbolId, SymbolInfo, TempId, Terminator, VarBase,
+    SymbolId, SymbolInfo, TempId, Terminator, VarBase, only_reads,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -29,6 +29,14 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     let mut resolver = CSymbolResolver::new(ast);
     let mod_scope = resolver.push_scope(None, true, None);
     let root_children = ast.child_ids(ast.root).to_vec();
+    // The functions that the file defines.
+    let definitions = root_children
+        .iter()
+        .filter(|&&id| ast.node(id).kind == AstNodeKind::FunctionDef);
+    let name_of = |&kid| find_fn_declarator(ast, kid).and_then(|(name, _)| name);
+    let functions: FxHashSet<String> = definitions
+        .filter_map(|&id| ast.child_ids(id).iter().find_map(name_of))
+        .collect();
 
     // Collect top-level global variable declarations (and file-scope function-pointer initializers).
     let mut global_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>> = FxHashMap::default();
@@ -63,6 +71,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
                 mod_scope,
                 &global_fn_ptrs,
                 &global_vars,
+                &functions,
                 &mut resolver,
                 &mut incomplete,
             );
@@ -103,6 +112,7 @@ fn lower_c_function<'a>(
     mod_scope: ScopeId,
     global_fn_ptrs: &FxHashMap<FnPtrKey, Vec<String>>,
     global_vars: &FxHashSet<String>,
+    functions: &FxHashSet<String>,
     resolver: &mut CSymbolResolver<'a>,
     incomplete: &mut Vec<IncompleteSiteKey>,
 ) -> FunctionCfg {
@@ -153,6 +163,7 @@ fn lower_c_function<'a>(
         fn_scope,
         global_fn_ptrs.clone(),
         global_vars,
+        functions,
         resolver,
         incomplete,
     );
@@ -406,7 +417,7 @@ impl<'a> CSymbolResolver<'a> {
         id
     }
 
-    /// A parameter without a name.
+    /// A variable without a name, such as a parameter that has none.
     fn define_unnamed(&mut self, scope: ScopeId) -> SymbolId {
         let id = SymbolId(self.symbols.symbols.len() as u32);
         self.symbols.symbols.push(SymbolInfo {
@@ -496,15 +507,20 @@ struct CCfgBuilder<'a, 'r> {
     fn_ptrs: FxHashMap<FnPtrKey, Vec<String>>,
     /// Declared file-scope global variables (including unbound global function-pointer vars).
     global_vars: &'r FxHashSet<String>,
+    /// The functions that the file defines.
+    functions: &'r FxHashSet<String>,
     /// Local address-of aliases (`p = &x`).
     addr_of: FxHashMap<VarBase, Alias>,
     /// The aliases that were followed for the target of the current assignment, each with what it
     /// stands for.
     followed: Vec<(VarBase, Lval)>,
-    followed_writes: FollowedWrites,
+    /// What the pass over the finished graph needs.
+    seen: Seen,
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
     written_through: std::collections::BTreeSet<SymbolId>,
     unreached: Vec<ByteSpan>,
+    /// What becomes [`FunctionCfg::indexes`].
+    indexes: FxHashMap<AstNodeId, Vec<Rval>>,
 }
 
 impl<'a, 'r> CCfgBuilder<'a, 'r> {
@@ -520,6 +536,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         scope: ScopeId,
         initial_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>>,
         global_vars: &'r FxHashSet<String>,
+        functions: &'r FxHashSet<String>,
         resolver: &'r mut CSymbolResolver<'a>,
         incomplete: &'r mut Vec<IncompleteSiteKey>,
     ) -> Self {
@@ -555,12 +572,14 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             label_blocks: FxHashMap::default(),
             fn_ptrs: initial_fn_ptrs,
             global_vars,
+            functions,
             addr_of: FxHashMap::default(),
             followed: Vec::new(),
-            followed_writes: FollowedWrites::default(),
+            seen: Seen::default(),
             indirect_call_targets: BTreeMap::new(),
             written_through: Default::default(),
             unreached: Vec::new(),
+            indexes: Default::default(),
         }
     }
 
@@ -672,8 +691,12 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if !self.terminated {
             self.terminate(Terminator::Return(None));
         }
-        let (live_out_words, live_out) =
-            crate::python_cfg::compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
+        let (live_out_words, live_out) = crate::python_cfg::compute_temp_liveness(
+            &self.blocks,
+            &self.edges,
+            self.next_temp_id,
+            &self.indexes,
+        );
         let mut cfg = FunctionCfg {
             param_spans: Vec::new(),
             callable: self.callable,
@@ -690,6 +713,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: self.indirect_call_targets,
             chain_bases: Default::default(),
+            indexes: self.indexes,
+            staged: Default::default(),
             changed_since_base: Default::default(),
             second_names: Default::default(),
             pointees: Default::default(),
@@ -701,8 +726,16 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             nesting: Default::default(),
             unreached: self.unreached,
         };
-        keep_if_uncertain(self.ast, &mut cfg, &self.followed_writes);
+        let (resolver, scope) = (self.resolver, self.scope);
+        let mut new_variable = || resolver.define_unnamed(scope);
+        let next_id = &mut self.next_instr_id;
+        keep_if_uncertain(self.ast, &mut cfg, &self.seen, next_id, &mut new_variable);
         cfg
+    }
+
+    /// Whether `name` is a variable here, local or global.
+    fn is_variable(&self, name: &str) -> bool {
+        self.resolver.is_non_module_local(self.scope, name) || self.global_vars.contains(name)
     }
 
     fn lower_block_stmts(&mut self, stmts: &[AstNodeId]) {
@@ -890,13 +923,14 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     let rhs_node = ak[1];
                     self.track_assignment_side_effects(&dst, rhs_node);
                     let src = self.lower_expr(rhs_node);
-                    self.push_instr(
+                    let write = self.push_instr(
                         Some(item),
                         self.node_origin(item),
                         true,
                         false,
                         IlInstrKind::Assign { dst, src },
                     );
+                    self.see_copy(write, rhs_node);
                 }
             } else if item_node.kind == AstNodeKind::Container
                 && item_node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
@@ -951,9 +985,20 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let write = IlInstrKind::Assign { dst, src };
         let write = self.push_instr(Some(id), origin, true, false, write);
         if is_plain && !is_part && !followed.is_empty() {
-            self.followed_writes.insert(write, followed);
+            self.seen.writes.insert(write, followed);
+        }
+        if is_plain {
+            self.see_copy(write, rhs_node);
         }
         val
+    }
+
+    /// Notes that the instruction `write` assigns `value`, if that is `q` or `&*q`.
+    fn see_copy(&mut self, write: IlNodeId, value: AstNodeId) {
+        if let Some(q) = copied_variable(self.ast, value) {
+            let (_, q) = self.resolver.resolve_name(self.scope, q);
+            self.seen.copies.insert(write, q);
+        }
     }
 
     /// The place that an assignment of `value` to `target` writes to, and whether what was there
@@ -1005,9 +1050,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     self.fn_ptrs.insert(fp_key, existing);
                 } else {
                     let name = self.ast.node_text(rhs_node).to_string();
-                    if self.resolver.is_non_module_local(self.scope, &name)
-                        || self.global_vars.contains(&name)
-                    {
+                    if self.is_variable(&name) {
                         // Assigning an unbound local/param or global variable (e.g. `cb` / `g_cb`) clears any known target.
                         self.fn_ptrs.remove(&fp_key);
                     } else {
@@ -1039,9 +1082,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     }
                     if self.ast.node(inner).kind == AstNodeKind::Identifier {
                         let name = self.ast.node_text(inner).to_string();
-                        if !self.resolver.is_non_module_local(self.scope, &name)
-                            && !self.global_vars.contains(&name)
-                        {
+                        if !self.is_variable(&name) {
                             // `&sink_fn` / `&helper` is a function pointer binding in C.
                             self.fn_ptrs.insert(fp_key, vec![name]);
                         }
@@ -1489,6 +1530,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 let kids = self.ast.child_ids(id).to_vec();
                 if kids.len() == 2 {
                     if let Some(lval) = self.lower_lval(id) {
+                        self.lower_indexes(id);
                         return Rval::new(Some(id), origin, RvalKind::Var(lval));
                     }
                     let obj = self.lower_expr(kids[0]);
@@ -1499,9 +1541,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             AstNodeKind::Subscript => {
                 let kids = self.ast.child_ids(id).to_vec();
                 if let Some(lval) = self.lower_lval(id) {
-                    if let Some(&idx_node) = kids.get(1) {
-                        let _ = self.lower_expr(idx_node);
-                    }
+                    self.lower_indexes(id);
                     return Rval::new(Some(id), origin, RvalKind::Var(lval));
                 }
                 let items: Vec<Rval> = kids.iter().map(|&k| self.lower_expr(k)).collect();
@@ -1527,7 +1567,15 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 if op == "*"
                     && let Some(&inner) = kids.first()
                 {
+                    // `*&x` is `x`.
+                    if self.ast.node(inner).kind == AstNodeKind::UnaryOp
+                        && self.ast.op_text(inner) == "&"
+                        && let Some(&place) = self.ast.child_ids(inner).first()
+                    {
+                        return self.lower_expr(place);
+                    }
                     if let Some(lval) = self.lower_lval(id) {
+                        self.lower_indexes(id);
                         return Rval::new(Some(id), origin, RvalKind::Var(lval));
                     }
                     let rv = self.lower_expr(inner);
@@ -1623,6 +1671,14 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         }
     }
 
+    /// Evaluates the indexes of the elements on the way to a place that is read.
+    fn lower_indexes(&mut self, place: AstNodeId) {
+        for (element, index) in indexes_on_the_way(self.ast, place) {
+            let index = self.lower_expr(index);
+            self.indexes.entry(element).or_default().push(index);
+        }
+    }
+
     fn lower_call(&mut self, id: AstNodeId) -> Rval {
         let origin = self.node_origin(id);
         let kids = self.ast.child_ids(id).to_vec();
@@ -1677,6 +1733,16 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if let Some(targets) = bound_targets {
             self.indirect_call_targets.insert(instr_id, targets);
         }
+        // Neither a variable nor a function of this file, so the library's function if the name
+        // and the number of arguments are of one.
+        let name = self.ast.node_text(callee_id);
+        if self.ast.node(callee_id).kind == AstNodeKind::Identifier
+            && !self.is_variable(name)
+            && !self.functions.contains(name)
+            && only_reads(name, kids.len() - 1)
+        {
+            self.seen.reading_calls.insert(instr_id);
+        }
 
         Rval::new(Some(id), origin, RvalKind::Var(dst))
     }
@@ -1689,6 +1755,19 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         };
         self.fn_ptrs.get(&key).cloned()
     }
+}
+
+/// The `q` of a value `q` or `&*q`, which is the same.
+fn copied_variable(ast: &NormalizedAst, value: AstNodeId) -> Option<AstNodeId> {
+    let operand = |id: AstNodeId, op| {
+        let &inner = ast.child_ids(id).first()?;
+        is_unary(ast, id, op).then_some(without_casts(ast, inner))
+    };
+    let value = without_casts(ast, value);
+    let q = operand(value, "&")
+        .and_then(|it| operand(it, "*"))
+        .unwrap_or(value);
+    (ast.node(q).kind == AstNodeKind::Identifier).then_some(q)
 }
 
 fn unwrap_deref(ast: &NormalizedAst, id: AstNodeId) -> AstNodeId {

@@ -191,6 +191,15 @@ pub struct Meanings {
     pub(crate) of_module: BTreeMap<Box<str>, Held>,
     /// And for those that each class body binds.
     pub(crate) of_classes: FxHashMap<AstNodeId, BTreeMap<Box<str>, OfClass>>,
+    /// What a name of the module also was when the function that uses it ran while the module
+    /// loaded, beside what `imports` and `values` say.
+    pub(crate) older: FxHashMap<AstNodeId, OlderName>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OlderName {
+    pub(crate) meaning: Option<Arc<Meaning>>,
+    pub(crate) held: Held,
 }
 
 /// What a name is at the end of a class body.
