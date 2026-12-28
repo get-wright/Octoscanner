@@ -194,10 +194,12 @@ impl Vocab {
 
     /// The package of the entry that says all `call` of `cfg` does: unless the scan holds it, the
     /// call is not one that could not be resolved.
-    pub fn explaining_package(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<Box<str>> {
+    ///
+    /// Boxed twice: every call of a project keeps one, and a thin pointer is half as large.
+    pub fn explaining_package(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<Box<Box<str>>> {
         let model = self.of_full_name(cfg, call)?;
         let (package, _) = cfg.full_name(call).filter(|_| model.explains(cfg, call))?;
-        Some(package.into())
+        Some(Box::new(package.into()))
     }
 
     /// The entry for a method called `name`, whatever the type of the object is.

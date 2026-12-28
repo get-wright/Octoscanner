@@ -936,7 +936,7 @@ pub struct GoCallHint {
     pub member_name: Option<String>,
     /// The package of an entry of the vocab that says all the call does. See
     /// [`Vocab::explaining_package`].
-    pub explained_by: Option<Box<str>>,
+    pub explained_by: Option<Box<Box<str>>>,
 }
 
 /// Callable summary extracted from one Go file.
