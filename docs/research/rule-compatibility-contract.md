@@ -163,7 +163,7 @@ All languages:
 Python:
 
 - Calls (keyword arguments in any order, nothing left over without a last `...`), attributes, `...` as callee or receiver, literals, f-strings, lists, tuples, sets, dicts, comprehensions (`[...]` and `{...}` also match them), classes, imports.
-- Assignments including annotated ones; `def` and `lambda` with parameters matched by name, annotation, default and `*`/`**`; decorators (`@x` is `@x()`); `return`, `raise`.
+- Assignments including annotated ones; `def` and `lambda` with parameters matched by name, annotation, default and `*`/`**`; decorators of functions and classes (`@x` is `@x()`; those of the rule are among those of the code, in any order); `return`, `raise`.
 - `if`/`elif`/`else`, `for`, `while`, `with`, `try`/`except`/`else`/`finally`, `match`/`case` (guards are ignored, as Semgrep does; OpenGrep honours them).
 
 Go:
@@ -260,7 +260,6 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
 - The engine matches where Semgrep reports nothing for named casts to a primitive type (`static_cast<int>($X)`; Semgrep does match a template call such as `foo<int>($X)`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
-- A decorator pattern misses a function that has a second decorator.
 - Python: a subscript inside an annotation is not searched, so `List[$T]` does not match `def f(a: List[int])`.
 - Python: `$X[:$N]` also matches `a[n:]`, and `yield $X` also matches `yield from a`.
 - Python: a tuple written without parentheses as the whole pattern (`1, 2`, `$A, $B`) matches nothing, `print $X` does not match `print(x)`, and `print($X)` does not match the statement `print x`.

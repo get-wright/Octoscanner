@@ -858,3 +858,40 @@ def staff():
     app.logger.info("staff list for %s", name)
     found = ldap_connection.search_s(PEOPLE, ldap.SCOPE_ONELEVEL, filter_for("*"), [name])
     return jsonify(len(found))
+
+=== web-flask-view-behind-a-login
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: |
+          @app.route(...)
+          def $F(..., $ARG, ...):
+              ...
+      - pattern: $ARG
+pattern-sinks:
+  - pattern: os.system(...)
+--- a.py
+import os
+
+from flask import Flask
+from flask_login import login_required
+
+app = Flask(__name__)
+
+
+@app.route("/logs/<name>")
+@login_required
+def show_log(name):
+    os.system("cat /var/log/" + name) #~ report
+
+
+@login_required
+@app.route("/units/<name>")
+def show_unit(name):
+    os.system("systemctl status " + name) #~ report
+
+
+@login_required
+def rotate(name):
+    os.system("logrotate " + name)

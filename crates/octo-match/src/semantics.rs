@@ -333,6 +333,20 @@ pub(crate) fn align<'a>(
             align_go_import(pattern, pat_id, source, src_id)
         }
         AstNodeKind::If => align_if(pattern, pk, source, sk),
+        // The rule's decorators are among the code's, in any order, each one a decorator of its own.
+        AstNodeKind::Decorated => match (pk.split_last(), sk.split_last()) {
+            (Some((definition, wanted)), Some((found_definition, found))) => Shape::Steps(vec![
+                Step::List {
+                    keyed: wanted.to_vec(),
+                    ordered: Cow::Borrowed(&[]),
+                    sources: Cow::Borrowed(found),
+                    gap: Gap::Elements,
+                    open: true,
+                },
+                Step::Node(*definition, *found_definition),
+            ]),
+            _ => Shape::Exact,
+        },
         AstNodeKind::Raise => match (pk, sk) {
             // `raise E` also matches `raise E from cause`.
             ([raised], [src_raised, _]) => Shape::Steps(vec![Step::Node(*raised, *src_raised)]),
