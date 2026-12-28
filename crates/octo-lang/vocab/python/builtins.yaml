@@ -2,8 +2,8 @@
 # the top of `vocab/c/libc.yaml`.
 version: 1
 models:
-  # These change their object and return `None`. `update` stands for that of a dict and of a set,
-  # `add` for that of a set, and `__setitem__` for that of a list and of a dict.
+  # These change their object and return `None`. `dict.update` also stands for that of a set,
+  # and `dict.__setitem__` for that of a list.
   - function: list.append
     unknown_receiver: true
     flows: [{from: arg0.., to: receiver, write: append}]

@@ -13,8 +13,9 @@ models:
   - {function: make_unique, arguments: 0.., flows: unknown}
   - {function: make_shared, arguments: 0.., flows: unknown}
 
-  # Methods of `std` types of which nothing says yet what they do (#287). Each name holds for every
-  # type of `std`, as long as methods are not told apart by type.
+  # Methods of which nothing says yet what they do (#287). As long as methods are not told apart by
+  # type, each name holds for every type of `std`. Other than `unknown_receiver` says, the scanner
+  # does not use these where the type of the object is unknown.
   - {function: 'std::string::c_str', unknown_receiver: true, flows: unknown}
   - {function: 'std::string::data', unknown_receiver: true, flows: unknown}
   - {function: 'std::string::size', unknown_receiver: true, flows: unknown}

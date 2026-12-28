@@ -140,7 +140,7 @@ impl LibraryModel {
 #[derive(Clone, Debug, Default)]
 pub struct Vocab {
     functions: FxHashMap<String, LibraryModel>,
-    /// By the name of the method alone: they hold where the type of the object is not known.
+    /// By the name of the method alone, whatever the type of the object is.
     methods: FxHashMap<String, LibraryModel>,
 }
 

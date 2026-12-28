@@ -2,7 +2,7 @@
 #
 # An entry, with the parts it can have:
 #
-#   - function: name       # as C code calls it, without `std::`
+#   - function: name       # as C code calls it; `std::` may be left out
 #     arguments: 2..       # how many a call can have: `3`, `2..3`, `2..` (two or more), or a list
 #                          # of these, such as `[1, 3..4]`
 #     flows:               # all that it does with the data it is given; must be there
@@ -32,8 +32,9 @@
 #     unknown_receiver: true  # also applies where the type of the object is not known
 #     flows: [{from: arg0.., to: receiver, write: append}]
 #
-# Such an entry is found by the name of the method alone, so one method name has one entry. A
-# method without `unknown_receiver: true` is not supported yet.
+# Such an entry is found by the name of the method alone, so one method name has one entry. Its
+# `fills` do not count yet. A method without `unknown_receiver: true` is not supported yet: if no
+# flow has `receiver`, the entry is taken for that of a function, and no call of a method finds it.
 #
 # A write with `replace` always leaves a complete value: the function ends the string it writes, so
 # nothing that was there can still be read as part of it. Without it the taint the buffer had
