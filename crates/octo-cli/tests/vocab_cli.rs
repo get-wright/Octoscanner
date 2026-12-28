@@ -1,5 +1,6 @@
 //! `--vocab <folder>`: the descriptions a user gives of library functions.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -52,6 +53,48 @@ impl Project {
             .output()
             .expect("failed to execute octoscanner")
     }
+}
+
+impl Project {
+    /// Each place with a finding in `src/`, as `file:line`, with these vocab folders.
+    fn reported(&self, folders: &[&str]) -> BTreeSet<String> {
+        let mut args = vec!["scan", "--rules", "rules.yaml", "--format", "json", "src"];
+        for folder in folders {
+            args.extend(["--vocab", folder]);
+        }
+        let out = self.run(&args);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+            panic!("{err}: {}", String::from_utf8_lossy(&out.stderr));
+        });
+        let findings = report["findings"].as_array().unwrap().iter();
+        let place = |finding: &serde_json::Value| {
+            let file = finding["file"].as_str().unwrap();
+            format!("{file}:{}", finding["start_line"])
+        };
+        findings.map(place).collect()
+    }
+}
+
+/// Scans `files` with the entries of `models_yaml` for `language`. Without them every line with a
+/// sink is reported. With them, only those that end in `still`.
+fn assert_described(language: &str, models_yaml: &str, files: &[(&str, &str)]) {
+    let project = Project::new();
+    project.write(&format!("vocab/{language}/a.yaml"), &models(models_yaml));
+    let (mut sinks, mut still) = (BTreeSet::new(), BTreeSet::new());
+    for (path, text) in files {
+        project.write(&format!("src/{path}"), text);
+        for (number, line) in text.lines().enumerate() {
+            let place = format!("{path}:{}", number + 1);
+            if line.contains("sink(") {
+                sinks.insert(place.clone());
+            }
+            if line.ends_with("still") {
+                still.insert(place);
+            }
+        }
+    }
+    assert_eq!(project.reported(&[]), sinks, "without the vocab");
+    assert_eq!(project.reported(&["vocab"]), still, "with the vocab");
 }
 
 impl Drop for Project {
@@ -269,4 +312,228 @@ fn watch_refuses_a_mistake_at_its_start() {
     assert_eq!(out.status.code(), Some(2), "{errors}");
     assert!(errors.contains("a.yaml:3:5: missing `flows`"), "{errors}");
     assert!(out.stdout.is_empty());
+}
+
+const GO_MOD: (&str, &str) = ("go.mod", "module example.com/app\n\ngo 1.22\n");
+
+/// An entry names a function by the import path, whatever the file calls the package.
+#[test]
+fn a_go_entry_holds_under_each_import_form() {
+    let entries = "  - {package: example.com/customlib, function: Count, flows: []}
+  - {package: gopkg.in/yaml.v3, function: Count, flows: []}
+  - {package: example.com/go-sizes, function: Count, flows: []}
+";
+    let plain = "package app
+import (
+	\"example.com/customlib\"
+	\"gopkg.in/yaml.v3\"
+	\"example.com/go-sizes\"
+	other \"example.com/otherlib\"
+)
+func forms() {
+	sink(customlib.Count(src()))
+	sink(yaml.Count(src()))
+	sink(sizes.Count(src()))
+	sink(other.Count(src())) // still
+}
+";
+    let alias = "package app
+import c \"example.com/customlib\"
+func alias() {
+	sink(c.Count(src()))
+}
+";
+    let files = [GO_MOD, ("plain.go", plain), ("alias.go", alias)];
+    assert_described("go", entries, &files);
+}
+
+/// A method, a function of the project or a variable with the name of a described function is not
+/// that function.
+#[test]
+fn a_go_entry_does_not_touch_another_function_of_the_name() {
+    let entries = "  - {package: example.com/customlib, function: Count, flows: []}
+  - {package: example.com/app/own, function: Count, flows: []}
+";
+    let own = "package own
+func Count(x string) string { return x }
+";
+    let others = "package app
+import (
+	c \"example.com/customlib\"
+	\"example.com/app/own\"
+)
+type box struct{}
+func (box) Count(x string) string { return x }
+func Count(x string) string { return x }
+func others(b box, keep func(string) string) {
+	sink(b.Count(src())) // still
+	sink(Count(src())) // still
+	sink(own.Count(src())) // still
+	sink(keep(src())) // still
+	Count := keep
+	sink(Count(src())) // still
+}
+func hidden(c box) {
+	sink(c.Count(src())) // still
+}
+func described() {
+	sink(c.Count(src()))
+}
+";
+    let files = [GO_MOD, ("others.go", others), ("own/own.go", own)];
+    assert_described("go", entries, &files);
+}
+
+/// A flow names the arguments whose data the result gets.
+#[test]
+fn a_go_entry_names_the_arguments_that_reach_the_result() {
+    let entries = "  - {package: p, function: Second, flows: [{from: arg1, to: result}]}
+  - {package: p, function: Rest, flows: [{from: arg1.., to: result}]}
+";
+    let main = "package app
+import \"p\"
+func main() {
+	sink(p.Second(src(), 1))
+	sink(p.Second(1, src())) // still
+	sink(p.Second(1, 2, src()))
+	sink(p.Rest(src(), 1))
+	sink(p.Rest(1, 2, src())) // still
+	sink(p.Rest(1, src())) // still
+}
+";
+    assert_described("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// Without an entry a function is taken to fill what it gets the address of. One that says what the
+/// guess says of the result is believed, and fills nothing.
+#[test]
+fn a_go_entry_that_says_the_same_as_the_guess_is_believed() {
+    let entries = "  - {package: p, function: Load, flows: [{from: arg0.., to: result}]}\n";
+    let main = "package app
+import \"p\"
+func main() {
+	var out string
+	p.Load(src(), &out)
+	sink(out)
+	sink(p.Load(src(), &out)) // still
+}
+";
+    assert_described("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+#[test]
+fn an_entry_of_a_user_replaces_the_shipped_one() {
+    let project = Project::new();
+    let entry = "  - {package: unsafe, function: Sizeof, flows: [{from: arg0, to: result}]}\n";
+    project.write("vocab/go/a.yaml", &models(entry));
+    let main = "package app
+import \"unsafe\"
+func main() {
+	sink(unsafe.Sizeof(src()))
+}
+";
+    project.write("src/main.go", main);
+    assert!(project.reported(&[]).is_empty());
+    assert_eq!(
+        project.reported(&["vocab"]),
+        BTreeSet::from(["main.go:4".to_string()])
+    );
+}
+
+#[test]
+fn several_folders_count_together_and_jobs_change_nothing() {
+    let project = Project::new();
+    for (folder, package) in [("first", "a"), ("second", "b")] {
+        let entry = format!("  - {{package: {package}, function: Count, flows: []}}\n");
+        project.write(&format!("{folder}/go/a.yaml"), &models(&entry));
+    }
+    for name in ["x", "y", "z", "w"] {
+        let text = format!(
+            "package app
+import (
+	\"a\"
+	\"b\"
+	\"c\"
+)
+func {name}() {{
+	sink(a.Count(src()))
+	sink(b.Count(src()))
+	sink(c.Count(src()))
+}}
+"
+        );
+        project.write(&format!("src/{name}.go"), &text);
+    }
+    let report = |jobs| {
+        let args = [
+            "scan",
+            "--rules",
+            "rules.yaml",
+            "--format",
+            "json",
+            "--report-lost-taint",
+            "--jobs",
+            jobs,
+            "--vocab",
+            "first",
+            "--vocab",
+            "second",
+            "src",
+        ];
+        String::from_utf8(project.run(&args).stdout).unwrap()
+    };
+    let one = report("1");
+    assert_eq!(one, report("8"));
+    let found = project.reported(&["first", "second"]);
+    let expected = ["w.go:10", "x.go:10", "y.go:10", "z.go:10"].map(String::from);
+    assert_eq!(found, BTreeSet::from(expected));
+}
+
+/// A vocab folder in the scanned project counts only if it is named.
+#[test]
+fn a_vocab_folder_in_the_project_is_ignored_unless_named() {
+    let project = Project::new();
+    let entry = "  - {package: p, function: Count, flows: []}\n";
+    project.write("src/vocab/go/a.yaml", &models(entry));
+    project.write(
+        "src/main.go",
+        "package app\nimport \"p\"\nfunc main() {\n\tsink(p.Count(src()))\n}\n",
+    );
+    let found = BTreeSet::from(["main.go:4".to_string()]);
+    assert_eq!(project.reported(&[]), found);
+    assert!(project.reported(&["src/vocab"]).is_empty());
+}
+
+/// `watch` scans with the entries it read at its start.
+#[test]
+fn watch_uses_the_entries() {
+    let project = Project::new();
+    let entry = "  - {package: p, function: Count, flows: []}\n";
+    project.write("vocab/go/a.yaml", &models(entry));
+    project.write(
+        "src/main.go",
+        "package app\nimport \"p\"\nfunc main() {\n\tsink(p.Count(src()))\n\tsink(src())\n}\n",
+    );
+    let args = [
+        "watch",
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--format",
+        "json",
+        "--timeout",
+        "2",
+        "src",
+    ];
+    let out = project.run(&args);
+    let first = String::from_utf8(out.stdout).unwrap();
+    let report: serde_json::Value = serde_json::Deserializer::from_str(&first)
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    let lines: Vec<_> = report["findings"].as_array().unwrap().iter().collect();
+    assert_eq!(lines.len(), 1, "{first}");
+    assert_eq!(lines[0]["start_line"], 5, "{first}");
 }

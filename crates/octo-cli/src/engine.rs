@@ -38,7 +38,8 @@ use octo_lang::{
     extract_go_file_summary, file_name, is_c_header_path, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
     parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
-    preprocess_and_lower_cpp_file, vocab,
+    preprocess_and_lower_cpp_file,
+    vocab::{self, Vocabs},
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
@@ -431,6 +432,9 @@ pub struct EngineConfig {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub include_tests: bool,
+    /// What is known of library functions, the entries of `--vocab` among them. It does not
+    /// change while the engine lives.
+    pub vocabs: Vocabs,
     pub strict_complete: bool,
     /// Run the lost-taint pass, as `strict_complete` also does.
     pub report_lost_taint: bool,
@@ -464,6 +468,7 @@ impl Default for EngineConfig {
             include: Vec::new(),
             exclude: Vec::new(),
             include_tests: false,
+            vocabs: Vocabs::default(),
             strict_complete: false,
             report_lost_taint: false,
             jobs: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
@@ -3066,7 +3071,7 @@ impl WorkspaceEngine {
                         cfgs: &cfg_map,
                         raw_specs_by_file: &raw_specs_by_file,
                         rule_id: job.rule_id,
-                        library_models: vocab::python(),
+                        library_models: &self.config.vocabs.python,
                         limits: &taint_limits,
                         dirty_files: dirty_for_rule,
                         changed_span_maps: &changed_span_refs,
@@ -3282,7 +3287,7 @@ impl WorkspaceEngine {
                     self.pool.as_ref(),
                     &self.go_program_model,
                     &files,
-                    vocab::go(),
+                    &self.config.vocabs.go,
                     LostTaint::FoundBySolve,
                     &taint_limits,
                 );
@@ -3731,10 +3736,11 @@ impl WorkspaceEngine {
     ) {
         // Set aside while loading files borrows the engine.
         let model = std::mem::take(&mut self.program_model);
+        let vocab = self.config.vocabs.python.clone();
         let mut passes: Vec<(RuleId, LostTaintPass<'_>)> = solved
             .iter_mut()
             .map(|(_, rule_id, cache, ..)| {
-                let pass = cache.lost_taint_pass(&model, vocab::python(), *limits, dirty_files);
+                let pass = cache.lost_taint_pass(&model, &vocab, *limits, dirty_files);
                 (*rule_id, pass)
             })
             .collect();

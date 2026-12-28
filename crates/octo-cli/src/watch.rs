@@ -1020,7 +1020,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         }
     };
 
-    let _vocabs = match read_vocab_folders(&config.scan.vocab) {
+    let vocabs = match read_vocab_folders(&config.scan.vocab) {
         Ok(vocabs) => vocabs,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -1075,6 +1075,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         include: config.scan.include.clone(),
         exclude: config.scan.exclude.clone(),
         include_tests: config.scan.include_tests,
+        vocabs,
         strict_complete: config.scan.strict_complete,
         report_lost_taint: config.scan.report_lost_taint,
         jobs: config.scan.jobs,

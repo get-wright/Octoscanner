@@ -908,7 +908,7 @@ pub fn run_scan_with_cfg_threshold(
         }
     };
 
-    let _vocabs = match read_vocab_folders(&config.vocab) {
+    let vocabs = match read_vocab_folders(&config.vocab) {
         Ok(vocabs) => vocabs,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -1812,7 +1812,7 @@ pub fn run_scan_with_cfg_threshold(
                 &two_pass_files,
                 &relower,
                 two_pass_threshold.max(1),
-                vocab::python(),
+                &vocabs.python,
                 &mut interproc_acc,
             ) {
                 eprintln!("cancelled: scan interrupted by signal");
@@ -1832,7 +1832,7 @@ pub fn run_scan_with_cfg_threshold(
                 &program_model,
                 &entries,
                 &all_raw_specs,
-                vocab::python(),
+                &vocabs.python,
                 LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );
@@ -1885,7 +1885,7 @@ pub fn run_scan_with_cfg_threshold(
                 &two_pass_files,
                 &relower,
                 two_pass_threshold.max(1),
-                vocab::go(),
+                &vocabs.go,
                 &mut interproc_acc,
             ) {
                 eprintln!("cancelled: scan interrupted by signal");
@@ -1905,7 +1905,7 @@ pub fn run_scan_with_cfg_threshold(
                 &program_model,
                 &entries,
                 &all_raw_specs,
-                vocab::go(),
+                &vocabs.go,
                 LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );
