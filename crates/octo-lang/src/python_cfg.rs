@@ -673,9 +673,8 @@ struct CfgBuilder<'a, 'r> {
     /// The number of `finally` clauses around the current code.
     finally_depth: u32,
     unreached: Vec<ByteSpan>,
-    /// The calls on an import, each with the temporary for its result. See
-    /// [`FunctionCfg::used_calls_on_imports`].
-    calls_on_imports: Vec<(TempId, IlNodeId)>,
+    /// What becomes [`FunctionCfg::calls_on_imports`].
+    calls_on_imports: FxHashSet<IlNodeId>,
     /// What becomes [`FunctionCfg::indexes`].
     indexes: FxHashMap<AstNodeId, Vec<Rval>>,
 }
@@ -722,7 +721,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             seen_by: None,
             finally_depth: 0,
             unreached: Vec::new(),
-            calls_on_imports: Vec::new(),
+            calls_on_imports: Default::default(),
             indexes: Default::default(),
         }
     }
@@ -894,7 +893,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         let (live_out_words, live_out) =
             compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id, &self.indexes);
-        let mut cfg = FunctionCfg {
+        FunctionCfg {
             param_spans: Vec::new(),
             callable: self.callable,
             file: self.file_id,
@@ -918,14 +917,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             written_deeper: Default::default(),
             address_args: Default::default(),
             whole_args: Default::default(),
-            used_calls_on_imports: Default::default(),
+            calls_on_imports: self.calls_on_imports,
             written_through: Default::default(),
             unfollowed: Default::default(),
             nesting,
             unreached: self.unreached,
-        };
-        cfg.used_calls_on_imports = with_used_results(&cfg, &self.calls_on_imports);
-        cfg
+        }
     }
 
     fn lower_block_stmts(&mut self, stmts: &[AstNodeId]) {
@@ -2375,7 +2372,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             })),
         );
         if callee_kind == AstNodeKind::Attribute && self.starts_at_import(callee_node) {
-            self.calls_on_imports.push((t, instr));
+            self.calls_on_imports.insert(instr);
         }
 
         Rval::new(
@@ -2384,16 +2381,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             RvalKind::Var(Lval::temp(t, Some(call_id), origin)),
         )
     }
-}
-
-/// Those of `calls`, each with the temporary for its result, whose result `cfg` uses.
-fn with_used_results(cfg: &FunctionCfg, calls: &[(TempId, IlNodeId)]) -> FxHashSet<IlNodeId> {
-    if calls.is_empty() {
-        return FxHashSet::default();
-    }
-    let read = cfg.read_temps();
-    let used = calls.iter().filter(|(result, _)| read.contains(result));
-    used.map(|&(_, call)| call).collect()
 }
 
 /// Whether `target` takes the elements of a value: `a, b`, `[a, b]` or `*a`. As they are not told

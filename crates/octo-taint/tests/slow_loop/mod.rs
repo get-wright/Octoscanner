@@ -138,7 +138,7 @@ impl SlowLoop {
             written_deeper: Default::default(),
             address_args: Default::default(),
             whole_args: Default::default(),
-            used_calls_on_imports: Default::default(),
+            calls_on_imports: Default::default(),
             written_through: Default::default(),
         };
         let model = ProgramModel {

@@ -210,18 +210,18 @@ impl<'a> LibraryCalls<'a> {
         let model = self
             .entry(call)
             .filter(|model| model.says_more_than_the_guess())?;
-        if self.is_function_of_that_name(instr, model) {
-            return None;
-        }
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
-    /// Whether the call `instr` shows that it is not one of the method that `model` describes but
-    /// of a function with its name: the entry has no flow to the result, so nothing is returned,
-    /// and the result of this [call on an import](FunctionCfg::used_calls_on_imports) is used.
-    fn is_function_of_that_name(&self, instr: IlNodeId, model: &LibraryModel) -> bool {
-        self.cfg.used_calls_on_imports.contains(&instr)
-            && model.flows_to(Place::Result).next().is_none()
+    /// The model that says what the call `instr` returns, out of `model`, the one that says what
+    /// it does. None for a [call on an import](FunctionCfg::calls_on_imports): the result is then
+    /// guessed, as `model` may be that of a method and the call one of a function.
+    pub(crate) fn result_model(
+        &self,
+        instr: IlNodeId,
+        model: Option<&'a LibraryModel>,
+    ) -> Option<&'a LibraryModel> {
+        model.filter(|_| !self.cfg.calls_on_imports.contains(&instr))
     }
 
     /// The entry for what `call` names: that of a method if it has a receiver, or else that of a
