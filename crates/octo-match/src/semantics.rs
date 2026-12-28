@@ -379,6 +379,16 @@ pub(crate) fn align<'a>(
         {
             Shape::Mismatch
         }
+        AstNodeKind::Assign
+            if pattern.language == LanguageId::Go
+                && source.node(src_id).detail == AstNodeDetail::VarDecl
+                && pk.first().and_then(|&c| only_entry(pattern, c)).is_some() =>
+        {
+            align_go_definitions(pattern, pk, source, sk)
+        }
+        AstNodeKind::Declaration if pattern.language == LanguageId::Go => {
+            align_go_names(pk, source, sk)
+        }
         AstNodeKind::Try if pattern.language == LanguageId::Python => {
             align_python_try(pattern, pk, source, sk)
         }
@@ -1279,11 +1289,102 @@ fn align_go_spec<'a>(
     if is_group(src_id) {
         return Some(Shape::Mismatch);
     }
+    let parent = source.node(src_id).parent;
+    let declaration = parent.filter(|&id| is_group(id)).unwrap_or(src_id);
+    if starts_with_keyword(pattern.node_text(pat_id), "const")
+        && source.node(declaration).kind == AstNodeKind::Declaration
+        && !starts_with_keyword(source.node_text(declaration), "const")
+    {
+        return Some(Shape::Mismatch);
+    }
     source
         .node(src_id)
         .parent
         .is_some_and(is_group)
         .then(|| Shape::Steps(vec![Step::Node(pattern.child_ids(pat_id)[0], src_id)]))
+}
+
+/// Whether two nodes of one kind are written alike. An assignment of a Go rule that writes one name
+/// also matches `var x = v` and `const x = v`.
+pub(crate) fn details_agree(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    src_id: AstNodeId,
+) -> bool {
+    let (wanted, found) = (pattern.node(pat_id), source.node(src_id));
+    let writes_one_name = || {
+        let name = pattern.child_ids(pat_id).first();
+        name.is_some_and(|&name| only_entry(pattern, name).is_some())
+    };
+    let is_declared_assignment = pattern.language == LanguageId::Go
+        && wanted.kind == AstNodeKind::Assign
+        && wanted.detail == AstNodeDetail::None
+        && found.detail == AstNodeDetail::VarDecl
+        && writes_one_name();
+    wanted.detail == found.detail || is_declared_assignment
+}
+
+/// The names or values of a Go assignment: those of its list, or the one there is.
+fn entries(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
+    match detail_is(ast, id, ContainerKind::Tuple) {
+        true => ast.child_ids(id).to_vec(),
+        false => vec![id],
+    }
+}
+
+fn only_entry(ast: &NormalizedAst, id: AstNodeId) -> Option<AstNodeId> {
+    match entries(ast, id)[..] {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+/// Each name of `var a, b = f(), g()` is a definition of its own. The type, if the rule writes
+/// none, is left out.
+fn align_go_definitions<'a>(
+    pattern: &NormalizedAst,
+    pk: &[AstNodeId],
+    source: &NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    let (&[name, .., value], &[names, .., values]) = (pk, sk) else {
+        return Shape::Exact;
+    };
+    let types = match (pk, sk) {
+        ([_, wanted, _], [_, found, _]) => Some((*wanted, *found)),
+        ([_, _, _], _) => return Shape::Mismatch,
+        _ => None,
+    };
+    let (Some(name), Some(value)) = (only_entry(pattern, name), only_entry(pattern, value)) else {
+        return Shape::Exact;
+    };
+    let definitions = entries(source, names)
+        .into_iter()
+        .zip(entries(source, values));
+    let steps = definitions.map(|(source_name, source_value)| {
+        let mut steps = vec![Step::Node(name, source_name)];
+        steps.extend(types.map(|(wanted, found)| Step::Node(wanted, found)));
+        steps.push(Step::Node(value, source_value));
+        steps
+    });
+    Shape::Any(steps.collect())
+}
+
+/// `var $X T` matches each name of `var a, b T`.
+fn align_go_names<'a>(pk: &[AstNodeId], source: &NormalizedAst, sk: &[AstNodeId]) -> Shape<'a> {
+    let (&[name, wanted_type], Some((&found_type, names))) = (pk, sk.split_last()) else {
+        return Shape::Exact;
+    };
+    let is_name = |&id: &AstNodeId| source.node(id).kind == AstNodeKind::Identifier;
+    if names.len() < 2 || !names.iter().all(is_name) {
+        return Shape::Exact;
+    }
+    let steps = names.iter().map(|&found| {
+        let written_type = Step::Node(wanted_type, found_type);
+        vec![Step::Node(name, found), written_type]
+    });
+    Shape::Any(steps.collect())
 }
 
 /// A prototype also matches a member function declared in a class, unless it is pure virtual.
@@ -2951,6 +3052,12 @@ pub(crate) fn statement_alternatives(
     if let Some(inner) = wrapped_statement(source, src_stmt) {
         out.push((pat_stmt, inner));
         out.extend(statement_alternatives(pattern, pat_stmt, source, inner));
+    }
+    // Each line of a Go `var` or `const` is a statement of its own.
+    if source.language == LanguageId::Go && source.node(src_stmt).kind == AstNodeKind::Declaration {
+        let lines = source.child_ids(src_stmt).iter();
+        let lines = lines.filter(|&&c| source.node(c).detail == AstNodeDetail::VarDecl);
+        out.extend(lines.map(|&line| (pat_stmt, line)));
     }
     match (node.kind, pattern.child_ids(pat_stmt)) {
         // A lone `$S` stands for any statement.

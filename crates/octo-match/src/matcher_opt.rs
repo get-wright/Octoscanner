@@ -10,11 +10,11 @@ use crate::names::{
     same_import, text_matches,
 };
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, drop_shorter_sinks, has_statement_gap, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
-    is_template_name, keywords_allow, literal_nodes_match, match_span, matched_declarator,
-    metavariable_target, shorter_chains, statement_alternatives, string_content_matches,
-    template_base, wildcard_container_matches, written_around_children,
+    Gap, Shape, Step, align, align_loose, details_agree, drop_shorter_sinks, has_statement_gap,
+    identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
+    is_placeholder, is_searched, is_template_name, keywords_allow, literal_nodes_match, match_span,
+    matched_declarator, metavariable_target, shorter_chains, statement_alternatives,
+    string_content_matches, template_base, wildcard_container_matches, written_around_children,
 };
 use octo_core::limits::REGEX_BYTES_PER_STATE;
 use octo_core::{
@@ -1065,7 +1065,9 @@ impl<'a> OptRuleMatcher<'a> {
 
         let compat = (is_call_node(pnode.kind) && is_call_node(snode.kind))
             || (is_decl_node(pnode.kind) && is_decl_node(snode.kind));
-        if (pnode.kind != snode.kind && !compat) || pnode.detail != snode.detail {
+        if (pnode.kind != snode.kind && !compat)
+            || !details_agree(&pat.ast, pat_id, self.ast, src_id)
+        {
             return;
         }
 

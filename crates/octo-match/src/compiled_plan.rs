@@ -607,12 +607,8 @@ impl PlanBuilder {
                 let k = pat.ast.node(id).kind;
                 match k {
                     AstNodeKind::Hole { .. } | AstNodeKind::ExprStmt => None,
-                    // A C or C++ assignment also matches a declaration's initializer.
-                    AstNodeKind::Assign
-                        if matches!(pat.language, LanguageId::C | LanguageId::Cpp) =>
-                    {
-                        None
-                    }
+                    // An assignment also matches a declaration: a C or C++ initializer, a Go `var`.
+                    AstNodeKind::Assign if pat.language != LanguageId::Python => None,
                     other => Some(other),
                 }
             });

@@ -1742,3 +1742,246 @@ func both() {
 	two(x)
 	_ = i
 }
+
+=== rule-assignment-and-var
+--- rule
+pattern: $X = src()
+--- a.go
+package m
+
+var top = src() //~ report
+const fixed = src() //~ report
+
+var (
+	first  = src() //~ report
+	second int = src() //~ report
+	third  = other()
+)
+
+func f() {
+	var a = src() //~ report
+	var b string = src() //~ report
+	c := src() //~ report
+	var d int
+	d = src() //~ report
+	var e, g = other(), src() //~ report
+	var h, i = src() //~ report
+	var j, k = other(), other()
+	var l = other()
+	use(a, b, c, d, e, g, h, i, j, k, l)
+}
+
+=== rule-short-assignment-is-no-var
+--- rule
+pattern: $X := src()
+--- a.go
+package m
+
+var top = src()
+
+func f() {
+	var a = src()
+	b := src() //~ report
+	use(a, b)
+}
+
+=== rule-var-with-two-names
+--- rule
+pattern: var $X = src()
+--- a.go
+package m
+
+func f() {
+	var a, b = other(), src() //~ report
+	var c, d = other(), other()
+	use(a, b, c, d)
+}
+
+=== rule-var-with-a-type
+--- rule
+pattern: var $X $T = src()
+--- a.go
+package m
+
+func f() {
+	var a int = src() //~ report
+	var b = src()
+	var c, d int = other(), src() //~ report
+	var e int = other()
+	use(a, b, c, d, e)
+}
+
+=== rule-var-without-a-value
+--- rule
+pattern: var $X error
+--- a.go
+package m
+
+func f() {
+	var a error //~ report
+	var b, c error //~ report
+	var d int
+	var e, g string
+	var h error = other()
+	use(a, b, c, d, e, g, h)
+}
+
+=== rule-const-is-no-var
+--- rule
+pattern: const $X = "admin"
+--- a.go
+package m
+
+const a = "admin" //~ report
+const b = "guest"
+
+const (
+	c = "admin" //~ report
+)
+
+var d = "admin"
+
+var (
+	e = "admin"
+)
+
+=== rule-var-is-also-const
+--- rule
+pattern: var $X = "admin"
+--- a.go
+package m
+
+const a = "admin" //~ report
+var b = "admin" //~ report
+var c = "guest"
+
+=== rule-var-in-statements
+--- rule
+pattern: |
+  $X = src()
+  ...
+  sink($X)
+--- a.go
+package m
+
+func a() {
+	var x = src() //~ report
+	other()
+	sink(x)
+}
+
+func b() {
+	var ( //~ clean, gap no-issue: a match of statements that starts in a `var` group is reported where the group starts
+		y = src() //~ report, gap no-issue: the same
+		z = other()
+	)
+	sink(y)
+}
+
+func c() {
+	var v, w = other(), src() //~ report
+	sink(w)
+}
+
+func d() {
+	var x = other()
+	sink(x)
+}
+
+=== rule-var-excludes-a-finding
+--- rule
+patterns:
+  - pattern: sink($V)
+  - pattern-not-inside: |
+      $V = safe()
+      ...
+--- a.go
+package m
+
+func a() {
+	var x = safe()
+	sink(x)
+}
+
+func b() {
+	var x = other()
+	sink(x) //~ report
+}
+
+func c() {
+	var y, x = other(), safe()
+	sink(x)
+	sink(y) //~ report
+}
+
+=== rule-var-is-excluded
+--- rule
+patterns:
+  - pattern: $X = $V
+  - pattern-not: $X = safe()
+--- a.go
+package m
+
+func f() {
+	var a = safe()
+	var b = other() //~ report
+	var c, d = other(), safe() //~ report
+	use(a, b, c, d)
+}
+
+=== var-is-a-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $X = input()
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	var a = input()
+	sink(a) //~ report
+	var b int = input()
+	sink(b) //~ report
+	var c = other()
+	sink(c)
+}
+
+=== var-is-a-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: $X = $V
+      - focus-metavariable: $V
+--- a.go
+package m
+
+func f() {
+	var a = src() //~ report
+	var b int = src() //~ report
+	var c = other()
+	use(a, b, c)
+}
+
+=== var-is-a-sanitizer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: $X = src()
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	var a = src()
+	sink(a)
+	var b = pass(src())
+	sink(b) //~ report
+}
