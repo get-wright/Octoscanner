@@ -61,7 +61,8 @@ struct WatchArgs {
 }
 
 const WATCH_TIMEOUT: &str = "Stop watching after this many seconds (supports fractional values). \
-    A report that is being made is finished first; `--file-timeout` limits the time for each file";
+    Checked between reports: changes already noticed still get theirs. `--file-timeout` limits the \
+    time for each file";
 
 /// Help group for the limits that only the full help lists.
 const ADVANCED_LIMITS: &str = "Advanced limits";
