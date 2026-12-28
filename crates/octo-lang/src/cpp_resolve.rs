@@ -642,7 +642,7 @@ impl Resolver<'_> {
         // Whether one of the names is of a library function that can take the arguments.
         let written = call.arg_types.len();
         let is_library = call.callee_names.iter().any(|name| {
-            vocab::cpp_functions()
+            vocab::cpp()
                 .get(strip_template_args(name))
                 .is_some_and(|function| function.may_take(written, call.packs))
         });
@@ -1195,5 +1195,5 @@ fn is_known_library_name(call: &CppCallHint, name: &str) -> bool {
                 "c_str" | "data" | "size" | "length" | "empty" | "begin" | "end" | "substr"
             );
     }
-    vocab::cpp_functions().get(name).is_some()
+    vocab::cpp().get(name).is_some()
 }

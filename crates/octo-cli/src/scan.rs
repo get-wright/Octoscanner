@@ -1036,8 +1036,8 @@ pub fn run_scan_with_cfg_threshold(
         cancel: Some(cancel.as_ref()),
     };
     let library_models = LibraryModelCatalog::default_python();
-    let c_models = LibraryModelCatalog::of_functions(octo_lang::vocab::c_functions().clone());
-    let cpp_models = LibraryModelCatalog::of_functions(octo_lang::vocab::cpp_functions().clone());
+    let c_models = LibraryModelCatalog::of_functions(octo_lang::vocab::c());
+    let cpp_models = LibraryModelCatalog::of_functions(octo_lang::vocab::cpp());
     let go_models = LibraryModelCatalog::default_go();
     let probe_root = discovery.probe_root.clone();
     let explicit_python_roots = resolve_explicit_python_roots(&config.python_roots, &probe_root);

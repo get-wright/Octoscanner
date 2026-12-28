@@ -1,17 +1,17 @@
 //! The reader of vocab files, and the shipped ones.
 
-use octo_core::{Fill, Flow, FunctionModels, LibraryModel, Place, Write};
+use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write};
 use octo_lang::vocab::{self, VocabError};
 
-fn read(source: &str) -> Result<FunctionModels, VocabError> {
-    let mut functions = FunctionModels::default();
-    vocab::read(&mut functions, "v.yaml", source)?;
-    Ok(functions)
+fn read(source: &str) -> Result<Vocab, VocabError> {
+    let mut entries = Vocab::default();
+    vocab::read(&mut entries, "v.yaml", source)?;
+    Ok(entries)
 }
 
 #[test]
 fn an_entry_says_what_a_function_does() {
-    let functions = read(
+    let entries = read(
         "version: 1
 models:
   - function: sprintf
@@ -38,14 +38,14 @@ models:
         ]),
         fills: Vec::new(),
     };
-    assert_eq!(functions.get("std::sprintf"), Some(&sprintf));
-    let fgets = functions.get("::fgets").unwrap();
+    assert_eq!(entries.get("std::sprintf"), Some(&sprintf));
+    let fgets = entries.get("::fgets").unwrap();
     let filled = Fill {
         to: Place::Arg(0),
         write: Write::Part,
     };
     assert_eq!(fgets.fills, [filled]);
-    let moves = functions.get("move").unwrap();
+    let moves = entries.get("move").unwrap();
     assert_eq!(moves.arguments, [1..=1, 3..=4]);
     assert_eq!(moves.flows, None);
 }
@@ -53,14 +53,14 @@ models:
 /// `std::` and `::` before a name mean the C function, in an entry as in a call.
 #[test]
 fn a_name_may_be_written_with_std() {
-    let entries = "version: 1
+    let source = "version: 1
 models:
   - {function: 'std::getline', flows: []}
   - {function: '::abort', flows: []}
 ";
-    let functions = read(entries).unwrap();
+    let entries = read(source).unwrap();
     for name in ["getline", "std::getline", "abort", "::abort"] {
-        assert!(functions.get(name).is_some(), "{name}");
+        assert!(entries.get(name).is_some(), "{name}");
     }
 }
 
@@ -228,8 +228,8 @@ fn a_mistake_is_reported_with_its_place() {
 #[test]
 fn a_function_of_an_earlier_file_cannot_have_a_second_entry() {
     let entry = "version: 1\nmodels:\n  - {function: f, flows: []}\n";
-    let mut functions = read(entry).unwrap();
-    let error = vocab::read(&mut functions, "w.yaml", entry).unwrap_err();
+    let mut entries = read(entry).unwrap();
+    let error = vocab::read(&mut entries, "w.yaml", entry).unwrap_err();
     assert_eq!(
         error.to_string(),
         "w.yaml:3:16: the function `f` has an entry already"
@@ -239,7 +239,7 @@ fn a_function_of_an_earlier_file_cannot_have_a_second_entry() {
 /// A mistake in a shipped file fails here: they are read when first asked for.
 #[test]
 fn the_shipped_files_load() {
-    let (c, cpp) = (vocab::c_functions(), vocab::cpp_functions());
+    let (c, cpp) = (vocab::c(), vocab::cpp());
     assert!(c.get("strcpy").is_some());
     assert!(c.get("move").is_none());
     assert!(cpp.get("strcpy").is_some() && cpp.get("move").is_some());

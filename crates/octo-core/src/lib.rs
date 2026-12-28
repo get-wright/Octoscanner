@@ -33,7 +33,7 @@ pub use ir::{
     RvalKind, ScopeInfo, SecondNames, SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase,
     is_result_number, without_std_prefix,
 };
-pub use library::{Fill, Flow, FunctionModels, LibraryModel, Place, Write, may_take, passes_more};
+pub use library::{Fill, Flow, LibraryModel, Place, Vocab, Write};
 pub use names::{FullName, ImportedNames, ImportedNamesBuilder, NameId, NameUse};
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,

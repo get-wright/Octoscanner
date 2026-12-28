@@ -876,12 +876,8 @@ impl WorkspaceEngine {
             compiled,
             rule_meta_by_name,
             library_models_py: LibraryModelCatalog::default_python(),
-            library_models_c: LibraryModelCatalog::of_functions(
-                octo_lang::vocab::c_functions().clone(),
-            ),
-            library_models_cpp: LibraryModelCatalog::of_functions(
-                octo_lang::vocab::cpp_functions().clone(),
-            ),
+            library_models_c: LibraryModelCatalog::of_functions(octo_lang::vocab::c()),
+            library_models_cpp: LibraryModelCatalog::of_functions(octo_lang::vocab::cpp()),
             library_models_go: LibraryModelCatalog::default_go(),
             next_file_id: 0,
             path_to_id: BTreeMap::new(),

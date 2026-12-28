@@ -2,69 +2,60 @@
 //! built in.
 
 use octo_core::yaml::{SourceIndex, as_str};
-use octo_core::{
-    Fill, Flow, FunctionModels, LibraryModel, Place, Write, YamlLocation, without_std_prefix,
-};
+use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write, YamlLocation, without_std_prefix};
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use saphyr_parser::Marker;
-use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::LazyLock;
+use thiserror::Error;
 
 /// The format of the files that are read.
 const VERSION: i64 = 1;
 
-static C: LazyLock<FunctionModels> = LazyLock::new(|| {
+static C: LazyLock<Vocab> = LazyLock::new(|| {
     let source = include_str!("../vocab/c/libc.yaml");
-    shipped(FunctionModels::default(), "vocab/c/libc.yaml", source)
+    shipped(Vocab::default(), "vocab/c/libc.yaml", source)
 });
-static CPP: LazyLock<FunctionModels> = LazyLock::new(|| {
+static CPP: LazyLock<Vocab> = LazyLock::new(|| {
     let source = include_str!("../vocab/cpp/std.yaml");
     shipped(C.clone(), "vocab/cpp/std.yaml", source)
 });
 
 /// The shipped entries for C.
-pub fn c_functions() -> &'static FunctionModels {
+pub fn c() -> &'static Vocab {
     &C
 }
 
 /// The shipped entries for C++, which are those for C and more.
-pub fn cpp_functions() -> &'static FunctionModels {
+pub fn cpp() -> &'static Vocab {
     &CPP
 }
 
 /// Whether a call of `name` with `written` arguments can mean a C function that changes nothing
 /// the program has.
 pub(crate) fn only_reads(name: &str, written: usize) -> bool {
-    let function = c_functions().get(name);
+    let function = c().get(name);
     function.is_some_and(|function| function.only_reads() && function.may_take(written, 0))
 }
 
-/// `functions` and the entries of a shipped file.
-fn shipped(mut functions: FunctionModels, path: &str, source: &str) -> FunctionModels {
+/// `vocab` and the entries of a shipped file.
+fn shipped(mut vocab: Vocab, path: &str, source: &str) -> Vocab {
     // A test reads them, so a mistake in one does not reach a user.
-    read(&mut functions, path, source).expect("a shipped vocab file");
-    functions
+    read(&mut vocab, path, source).expect("a shipped vocab file");
+    vocab
 }
 
 /// A mistake in a vocab file.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[error("{location}: {message}")]
 pub struct VocabError {
     pub location: YamlLocation,
     pub message: String,
 }
 
-impl fmt::Display for VocabError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.location, self.message)
-    }
-}
-
-impl std::error::Error for VocabError {}
-
-/// Adds the entries of the vocab file `file`, whose text is `source`, to `functions`. A function
+/// Adds the entries of the vocab file `file`, whose text is `source`, to `vocab`. A function
 /// that has an entry there already is a mistake, like anything that is not understood.
-pub fn read(functions: &mut FunctionModels, file: &str, source: &str) -> Result<(), VocabError> {
+pub fn read(vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
     let reader = Reader {
         index: SourceIndex::new(file, source),
     };
@@ -85,7 +76,7 @@ pub fn read(functions: &mut FunctionModels, file: &str, source: &str) -> Result<
     }
     let models = models.ok_or_else(|| reader.missing(root, "models"))?;
     for entry in reader.list(models)? {
-        reader.add_model(functions, entry)?;
+        reader.add_model(vocab, entry)?;
     }
     Ok(())
 }
@@ -141,11 +132,7 @@ impl Reader<'_> {
         }
     }
 
-    fn add_model(
-        &self,
-        functions: &mut FunctionModels,
-        node: &MarkedYaml<'_>,
-    ) -> Result<(), VocabError> {
+    fn add_model(&self, vocab: &mut Vocab, node: &MarkedYaml<'_>) -> Result<(), VocabError> {
         let [function, arguments, flows, fills] =
             self.mapping(node, ["function", "arguments", "flows", "fills"])?;
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
@@ -160,7 +147,7 @@ impl Reader<'_> {
             flows: self.flows(flows)?,
             fills: fills.transpose()?.unwrap_or_default(),
         };
-        if !functions.add(name, model) {
+        if !vocab.add(name, model) {
             let message = format!("the function `{name}` has an entry already");
             return Err(self.error(function, message));
         }

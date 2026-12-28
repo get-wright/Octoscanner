@@ -3,9 +3,9 @@
 
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
-    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, Flow,
-    FunctionCfg, IlNodeId, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind, SecondNames,
-    SelfArg, SymbolId, VarBase, Write,
+    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
+    IlNodeId, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind, SecondNames, SelfArg, SymbolId,
+    VarBase, Write,
 };
 use std::collections::BTreeMap;
 
@@ -324,27 +324,10 @@ impl<'a, T> CallValues<'a, T> {
     }
 }
 
-/// The flows of `model` whose data goes to `place`.
-pub(crate) fn flows_to(model: &LibraryModel, place: Place) -> impl Iterator<Item = &Flow> {
-    let flows = model.flows.iter().flatten();
-    flows.filter(move |flow| flow.to == place)
-}
-
-/// Whether `model` says that what is passed at `position` is written into an argument.
-pub(crate) fn writes_from(model: &LibraryModel, position: usize) -> bool {
-    let mut flows = model.flows.iter().flatten();
-    flows.any(|flow| flow.to != Place::Result && flow.from.has_arg(position))
-}
-
 /// Whether `model` says what `call` does. A method that is called without a receiver is another
 /// function.
 pub(crate) fn is_modeled(model: Option<&LibraryModel>, call: &CallInstr) -> bool {
-    model.is_some_and(|model| !stores_in_receiver(model) || filled_receiver(model, call).is_some())
-}
-
-/// Whether the function stores what it gets in its receiver (`got.append(x)`).
-pub(crate) fn stores_in_receiver(model: &LibraryModel) -> bool {
-    flows_to(model, Place::Receiver).next().is_some()
+    model.is_some_and(|model| !model.stores_in_receiver() || filled_receiver(model, call).is_some())
 }
 
 /// The variable a passed value names, directly or behind `&`.
@@ -358,7 +341,8 @@ pub(crate) fn passed_lval(rv: &Rval) -> Option<Lval> {
 
 /// The variable that is the receiver `call` stores in.
 pub(crate) fn filled_receiver(model: &LibraryModel, call: &CallInstr) -> Option<Lval> {
-    stores_in_receiver(model)
+    model
+        .stores_in_receiver()
         .then(|| call.receiver.as_ref().and_then(passed_lval))?
         .filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
 }

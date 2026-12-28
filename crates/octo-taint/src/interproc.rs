@@ -8,8 +8,8 @@
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::call::{
-    Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, filled_receiver, flows_to,
-    is_modeled, passed_lval, stores_in_receiver, writes_from,
+    Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, filled_receiver, is_modeled,
+    passed_lval,
 };
 use crate::env::{Change, Env, Value};
 use crate::groups::call_groups;
@@ -4076,7 +4076,7 @@ impl<'a> InterprocTransferCtx<'a> {
     /// What `model` says the result of a call gets of the values that the call passes.
     fn result_of(&mut self, model: &LibraryModel, values: &CallValues<'_, SymShape>) -> SymShape {
         let mut result = SymShape::bot();
-        for flow in flows_to(model, Place::Result) {
+        for flow in model.flows_to(Place::Result) {
             for value in values.at(flow.from) {
                 if flow.write == Write::Append {
                     let element = value.clone();
@@ -5254,11 +5254,11 @@ impl<'a> InterprocTransferCtx<'a> {
                 // write, or the write would copy it.
                 if dst.is_none()
                     && let Some(model) = call_model
-                    && !stores_in_receiver(model)
+                    && !model.stores_in_receiver()
                 {
                     let mut given = arg_shapes;
                     for (position, value) in given.iter_mut().enumerate() {
-                        if !writes_from(model, position) {
+                        if !model.writes_from(position) {
                             *value = SymShape::bot();
                         }
                     }
@@ -5287,7 +5287,7 @@ impl<'a> InterprocTransferCtx<'a> {
                 if let Some(model) = call_model
                     && let Some(recv_lval) = filled_receiver(model, call)
                 {
-                    let flows = flows_to(model, Place::Receiver);
+                    let flows = model.flows_to(Place::Receiver);
                     let stored = self.joined(flows.flat_map(|flow| values.at(flow.from)));
                     if !stored.is_empty() {
                         env.update(recv_lval.base, |value| {

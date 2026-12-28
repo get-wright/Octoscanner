@@ -255,7 +255,7 @@ fn whole_args(
 /// a macro may stand for several.
 fn can_call_library(ast: &NormalizedAst, name: &str, args: &[AstNodeId]) -> bool {
     let packs = args.iter().filter(|&&arg| is_pack(ast, arg)).count();
-    let function = vocab::c_functions().get(name);
+    let function = vocab::c().get(name);
     function.is_some_and(|function| !function.passes_more(args.len(), packs))
 }
 

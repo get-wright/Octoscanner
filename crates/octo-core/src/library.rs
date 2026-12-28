@@ -78,16 +78,34 @@ pub struct LibraryModel {
 }
 
 impl LibraryModel {
-    /// Whether a call passes more arguments than the function can have. See [`passes_more`].
+    /// Whether a call passes more arguments than the function can have. `written` counts the
+    /// arguments of the call, of which `packs` are `xs...`: each passes any number, also none.
     pub fn passes_more(&self, written: usize, packs: usize) -> bool {
-        let mut ranges = self.arguments.iter().peekable();
-        ranges.peek().is_some() && ranges.all(|takes| passes_more(takes, written, packs))
+        let more = |takes| passes_more(takes, written, packs);
+        !self.arguments.is_empty() && self.arguments.iter().all(more)
     }
 
-    /// Whether a call can mean the function. See [`may_take`].
+    /// Whether a call can mean the function, counted as for [`Self::passes_more`].
     pub fn may_take(&self, written: usize, packs: usize) -> bool {
-        let mut ranges = self.arguments.iter();
-        self.arguments.is_empty() || ranges.any(|takes| may_take(takes, written, packs))
+        let may = |takes| may_take(takes, written, packs);
+        self.arguments.is_empty() || self.arguments.iter().any(may)
+    }
+
+    /// The flows whose data goes to `place`.
+    pub fn flows_to(&self, place: Place) -> impl Iterator<Item = &Flow> {
+        let flows = self.flows.iter().flatten();
+        flows.filter(move |flow| flow.to == place)
+    }
+
+    /// Whether what is passed at `position` is written somewhere, and not only to the result.
+    pub fn writes_from(&self, position: usize) -> bool {
+        let mut flows = self.flows.iter().flatten();
+        flows.any(|flow| flow.to != Place::Result && flow.from.has_arg(position))
+    }
+
+    /// Whether the function stores what it gets in its receiver (`got.append(x)`).
+    pub fn stores_in_receiver(&self) -> bool {
+        self.flows_to(Place::Receiver).next().is_some()
     }
 
     /// Whether the entry says anything of the taint that is not guessed of a call without one:
@@ -112,44 +130,41 @@ impl LibraryModel {
     }
 }
 
-/// The functions of a language that have an entry, by name.
+/// The library models of a language, by the names of the functions.
 #[derive(Clone, Debug, Default)]
-pub struct FunctionModels {
-    by_name: FxHashMap<String, LibraryModel>,
+pub struct Vocab {
+    functions: FxHashMap<String, LibraryModel>,
 }
 
-impl FunctionModels {
+impl Vocab {
     /// The entry of the function `name`, which may be written with `std::` or `::`.
     pub fn get(&self, name: &str) -> Option<&LibraryModel> {
-        self.by_name.get(without_std_prefix(name))
+        self.functions.get(without_std_prefix(name))
     }
 
     /// Adds the entry of `name`, stored as [`Self::get`] looks it up, or returns false if it has
     /// one.
     pub fn add(&mut self, name: &str, model: LibraryModel) -> bool {
         let name = without_std_prefix(name);
-        let is_new = !self.by_name.contains_key(name);
+        let is_new = !self.functions.contains_key(name);
         if is_new {
-            self.by_name.insert(name.to_string(), model);
+            self.functions.insert(name.to_string(), model);
         }
         is_new
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &LibraryModel)> {
-        let entries = self.by_name.iter();
+        let entries = self.functions.iter();
         entries.map(|(name, model)| (name.as_str(), model))
     }
 }
 
-/// Whether a call passes more arguments than a function that takes `takes` can have. `written`
-/// counts the arguments of the call, of which `packs` are `xs...`: each passes any number, also
-/// none.
-pub fn passes_more(takes: &RangeInclusive<usize>, written: usize, packs: usize) -> bool {
+/// [`LibraryModel::passes_more`] for one of the ranges.
+fn passes_more(takes: &RangeInclusive<usize>, written: usize, packs: usize) -> bool {
     written.saturating_sub(packs) > *takes.end()
 }
 
-/// Whether a call can mean a function that takes `takes` arguments, counted as for
-/// [`passes_more`].
-pub fn may_take(takes: &RangeInclusive<usize>, written: usize, packs: usize) -> bool {
+/// [`LibraryModel::may_take`] for one of the ranges.
+fn may_take(takes: &RangeInclusive<usize>, written: usize, packs: usize) -> bool {
     !passes_more(takes, written, packs) && (packs > 0 || written >= *takes.start())
 }

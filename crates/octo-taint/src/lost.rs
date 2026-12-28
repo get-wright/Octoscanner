@@ -9,7 +9,7 @@
 
 use crate::bind::BoundTaintSpecs;
 use crate::call::{
-    Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, filled_receiver, flows_to,
+    Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, filled_receiver,
 };
 use crate::env::{Change, Env, Value};
 use crate::groups::call_groups;
@@ -989,7 +989,7 @@ impl Function<'_> {
                         let given_at = |place| values.at(place).fold(0, |acc, &o| acc | o);
                         if let Some(model) = model {
                             if let Some(lval) = filled_receiver(model, call) {
-                                let flows = flows_to(model, Place::Receiver);
+                                let flows = model.flows_to(Place::Receiver);
                                 let stored = flows.fold(0, |acc, flow| acc | given_at(flow.from));
                                 self.store(instr, lval.base, stored, env);
                             }
@@ -999,7 +999,8 @@ impl Function<'_> {
                             }
                         }
                         match (model, &call.callee) {
-                            (Some(model), _) => flows_to(model, Place::Result)
+                            (Some(model), _) => model
+                                .flows_to(Place::Result)
                                 .fold(result, |acc, flow| acc | given_at(flow.from)),
                             (None, CallTarget::Dynamic(callee)) => {
                                 result | inputs | self.eval(callee, env)

@@ -4,7 +4,7 @@
 //! unless overridden by a rule **Sanitizer** or an entry in [`LibraryModelCatalog`].
 
 use octo_core::{
-    CallInstr, CallTarget, Flow, FunctionModels, LibraryModel, Lval, Place, Rval, RvalKind, Write,
+    CallInstr, CallTarget, Flow, LibraryModel, Lval, Place, Rval, RvalKind, Vocab, Write,
 };
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 pub struct LibraryModelCatalog {
     methods: BTreeMap<String, LibraryModel>,
     /// Functions by their plain name, as they are called without a receiver.
-    functions: FunctionModels,
+    functions: Vocab,
 }
 
 /// A model of any number of arguments that passes data on as `flows` say.
@@ -32,15 +32,15 @@ const ARGUMENTS: Place = Place::ArgsFrom(0);
 impl LibraryModelCatalog {
     /// Creates an empty catalog (pure conservative arg/receiver-to-return propagation).
     pub fn empty() -> Self {
-        Self::of_functions(FunctionModels::default())
+        Self::of_functions(&Vocab::default())
     }
 
     /// Creates a catalog of functions that are called by their plain names, as those of a vocab
     /// for C or C++ are.
-    pub fn of_functions(functions: FunctionModels) -> Self {
+    pub fn of_functions(functions: &Vocab) -> Self {
         Self {
             methods: BTreeMap::new(),
-            functions,
+            functions: functions.clone(),
         }
     }
 
