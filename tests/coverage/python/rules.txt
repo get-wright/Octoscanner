@@ -226,9 +226,124 @@ pattern: |
   def $F(...):
       ...
 --- a.py
-@login #~ report, gap #45
+def login(f):
+    return f
+def route(path):
+    return login
+@login #~ report
 @route("/a")
 def f():
+    pass
+@route("/b") #~ report
+@login
+def g():
+    pass
+@login
+def h():
+    pass
+
+=== rule-two-decorators-in-any-order
+--- rule
+pattern: |
+  @audit
+  @login
+  def $F(...):
+      ...
+--- a.py
+def login(f):
+    return f
+def audit(f):
+    return f
+def other(f):
+    return f
+@audit #~ report
+@login
+def f():
+    pass
+@login #~ report
+@audit
+def g():
+    pass
+@login #~ report
+@other
+@audit
+def h():
+    pass
+@login
+@other
+def i():
+    pass
+
+=== rule-the-same-decorator-twice
+--- rule
+pattern: |
+  @allow($A)
+  @allow($B)
+  def $F(...):
+      ...
+--- a.py
+def allow(role):
+    return lambda f: f
+def cached(f):
+    return f
+@allow("admin") #~ report
+@cached
+@allow("staff")
+def f():
+    pass
+@allow("admin") #~ report
+@allow("admin")
+def g():
+    pass
+@allow("admin")
+@cached
+def h():
+    pass
+
+=== rule-decorator-named-by-a-metavariable
+--- rule
+pattern: |
+  @$APP.route(...)
+  def $F(...):
+      ...
+--- a.py
+class App:
+    def route(self, path):
+        return lambda f: f
+app = App()
+def login(f):
+    return f
+def route(path):
+    return login
+@login #~ report
+@app.route("/a")
+def f():
+    pass
+@login
+@route("/b")
+def g():
+    pass
+
+=== rule-decorated-class
+--- rule
+pattern: |
+  @register
+  class $C:
+      ...
+--- a.py
+def register(c):
+    return c
+def final(c):
+    return c
+@final #~ report
+@register
+class A:
+    pass
+@register #~ report
+class B:
+    pass
+@final
+class C:
     pass
 
 === rule-import
@@ -1697,3 +1812,158 @@ def f(t, w):
     sink(1, t[i] or (v := 1)) #~ report
     sink(1, 1 if (t[i] or (v := 1)) else 2)
     sink(1, 1 if t[i] > 0 else 2)
+
+=== rule-metavariable-as-fstring-text
+--- rule
+patterns:
+  - pattern: f"$SQL{...}..."
+  - metavariable-regex:
+      metavariable: $SQL
+      regex: '(?i)\s*(select|delete)\b'
+--- a.py
+a = f"SELECT * FROM t WHERE a = {x}" #~ report
+b = f"  delete from t where a = {x} and b = {y}" #~ report
+c = f"""SELECT * FROM t WHERE a = {x}""" #~ report
+d = rF'select {x}' #~ report
+e = f"UPDATE t SET a = {x}"
+f = f"{x} SELECT"
+g = "SELECT * FROM t"
+h = f"SELECT 1"
+i = "SELECT %s" % x
+
+=== rule-metavariable-as-fstring-text-after-a-placeholder
+--- rule
+patterns:
+  - pattern: f"...{$X}$A"
+  - metavariable-regex:
+      metavariable: $A
+      regex: '/admin$'
+--- a.py
+a = f"{host}/admin" #~ report
+b = f"http://{host}:{port}/admin" #~ report
+c = f"{host}/admin/{x}"
+d = f"/admin{x}"
+
+=== rule-string-metavariable-matches-fstring-texts
+--- rule
+patterns:
+  - pattern: '"$URL"'
+  - metavariable-regex:
+      metavariable: $URL
+      regex: '^http://'
+--- a.py
+a = "http://a.example" #~ report
+b = f"http://{host}/x" #~ report
+c = f"{scheme}http://{host}" #~ report
+d = f"https://{host}"
+e = f"{host}"
+g = b"ftp://{host}"
+
+=== rule-metavariable-as-fstring-text-twice
+--- rule
+pattern: f(f"$K{...}...", "$K")
+--- a.py
+f(f"id-{x}", "id-") #~ report
+f(f"id-{x}", "key-")
+f("id-", "id-")
+
+=== rule-metavariable-as-fstring-text-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - patterns:
+      - pattern: f"$SQL{...}..."
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: '(?i)select\b'
+--- a.py
+def f():
+    q = src()
+    a = f"SELECT * FROM t WHERE a = {q}" #~ report
+    b = f"SELECT * FROM t WHERE a = {1}"
+    c = f"{q}"
+    d = f"DROP TABLE {q}"
+    run(a)
+
+=== rule-metavariable-as-fstring-text-in-pattern-not
+--- rule
+patterns:
+  - pattern: log(f"...")
+  - pattern-not: log(f"$A{...}...")
+--- a.py
+log(f"{x}") #~ report
+log(f"plain") #~ report
+log(f"user {x}")
+log("user")
+
+=== rule-fstring-text-of-strings-written-one-after-another
+--- rule
+patterns:
+  - pattern: f"$SQL{...}..."
+  - metavariable-regex:
+      metavariable: $SQL
+      regex: '(?i)(select\b|.*\bwhere\b)'
+--- a.py
+a = ("SELECT * " #~ report
+     f"FROM t WHERE a = {x}")
+b = ("DELETE FROM t " #~ report
+     "WHERE "
+     f"a = {x}")
+c = ("DELETE FROM t "
+     f"ORDER BY {x}")
+
+=== rule-string-metavariable-as-source-on-fstring-text
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: '"$A"'
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^token='
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(name):
+    sink(f"token={name}") #~ report
+    sink(f"user={name}")
+
+=== rule-metavariable-as-fstring-text-sanitizer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - patterns:
+      - pattern: f"$A{$X}"
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^id-'
+--- a.py
+def f():
+    q = src()
+    sink(f"id-{q}")
+    sink(f"name-{q}") #~ report
+
+=== rule-metavariable-as-fstring-text-focus
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: f"$A{$X}..."
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^token='
+      - focus-metavariable: $A
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(x):
+    a = f"token={x}"
+    b = f"user={x}"
+    sink(a) #~ report
+    sink(b)

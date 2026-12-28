@@ -22,6 +22,8 @@ For test-corpus selection or copied OSS fixtures, read `docs/research/python-oss
 
 For rule compilation or compatibility testing, read `docs/research/rule-compatibility-contract.md` and `tests/conformance/reference/README.md` for the reference evidence and the known exact-sanitizer disagreement. Both predate the Rust engine and describe it as not yet built; `crates/octo-match/` shows which rule features it supports.
 
+For running the scanner in a CI job (exit codes, memory to plan, how to measure it, building it), read `docs/ci-guide.md`; keep its numbers and commands true when you change one of these.
+
 ## Implementation discipline
 
 - Assess the smallest viable change. In the first normal progress update for implementation work, briefly identify existing code to reuse, genuinely new persistent facts, expected affected areas, and optional work to defer. Challenge costly architecture suggestions when a smaller solution meets the approved outcomes.

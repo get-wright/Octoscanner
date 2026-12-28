@@ -1,0 +1,74 @@
+# The rules of the memory table in ci-guide.md. They take many common inputs as sources, so
+# that the table shows a demanding scan. They are for measuring, not for finding flaws.
+rules:
+  - id: python-input
+    languages: [python]
+    mode: taint
+    severity: ERROR
+    message: input reaches a command, a query, a file or a page
+    pattern-sources:
+      - pattern: request.$A
+      - pattern: request.$A.$B
+      - pattern: self.request.$A
+      - pattern: input(...)
+      - pattern: os.environ.get(...)
+      - pattern: os.environ[...]
+      - pattern: sys.argv
+    pattern-sinks:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: os.system(...)
+      - pattern: subprocess.$F(...)
+      - pattern: $C.execute(...)
+      - pattern: open(...)
+      - pattern: mark_safe(...)
+      - pattern: redirect(...)
+  - id: go-input
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: input reaches a command, a query, a file or a page
+    pattern-sources:
+      - pattern: $R.FormValue(...)
+      - pattern: $R.URL.Query()
+      - pattern: $R.URL.Path
+      - pattern: $R.Header.Get(...)
+      - pattern: $R.Body
+      - pattern: io.ReadAll(...)
+      - pattern: os.ReadFile(...)
+      - pattern: os.Getenv(...)
+      - pattern: os.Args
+    pattern-sinks:
+      - pattern: exec.Command(...)
+      - pattern: $DB.Query(...)
+      - pattern: $DB.Exec(...)
+      - pattern: os.Open(...)
+      - pattern: os.WriteFile(...)
+      - pattern: os.Remove(...)
+      - pattern: http.Get(...)
+      - pattern: $W.Write(...)
+  - id: c-input
+    languages: [c, cpp]
+    mode: taint
+    severity: ERROR
+    message: input reaches a command, a file or a copy
+    pattern-sources:
+      - pattern: getenv(...)
+      - pattern: argv[$I]
+      - pattern: fgets(...)
+      - pattern: read(...)
+      - pattern: recv(...)
+      - pattern: fread(...)
+      - pattern: getline(...)
+    pattern-sinks:
+      - pattern: system(...)
+      - pattern: popen(...)
+      - pattern: execvp(...)
+      - pattern: open(...)
+      - pattern: fopen(...)
+      - pattern: unlink(...)
+      - pattern: memcpy(...)
+      - pattern: strcpy(...)
+      - pattern: strcat(...)
+      - pattern: sprintf(...)
+      - pattern: printf(...)

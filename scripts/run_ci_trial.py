@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Measure a scan the way a CI job runs it: in a cgroup of its own, watched from outside.
 
-Every binary is run with every --jobs and --format. Each binary is first run once
-without being measured and without --memory-max, which puts its program and the
-sources into the cache; if that run fails, so do all settings of the binary.
+Every binary is run with every --jobs and --format, on each of the sources by itself.
+On each, a binary is first run once without being measured and without --memory-max,
+which puts its program and the sources into the cache; if that run fails, so do all
+its settings there.
 
-  run_ci_trial.py SOURCES --rules r.yaml --binary old --binary new --jobs default,1 -- --no-gitignore
+  run_ci_trial.py SOURCES... --rules r.yaml --binary old --binary new --jobs default,1 -- --no-gitignore
 
 Columns in MiB, the worst of the repeats (time: the median):
   group peak    everything the job holds, counted by the system; but not what the
@@ -255,11 +256,12 @@ def disagreements(formats: list[str], rows: list[dict]) -> list[str]:
     return different
 
 
-def render_table(settings: list[tuple[str, str, str]], rows: list[dict]) -> str:
+def render_table(columns: list[str], settings: list[tuple[str, ...]], rows: list[dict]) -> str:
+    """`columns` names the parts of a setting."""
     def mib(row, name, digits=0):
         return f"{row[name] / (1 << 20):.{digits}f}" if name in row else "-"
 
-    header = ["binary", "jobs", "format", "result", "group peak", "anon (sampled)", "file (sampled)",
+    header = [*columns, "result", "group peak", "anon (sampled)", "file (sampled)",
               "process peak", "report", "time s", "findings", "degradations"]
     lines = [header, ["---"] * len(header)]
     for setting, row in zip(settings, rows):
@@ -272,24 +274,39 @@ def render_table(settings: list[tuple[str, str, str]], rows: list[dict]) -> str:
     return "\n".join(f"| {' | '.join(line)} |" for line in lines)
 
 
-def print_results(settings: list[tuple[str, str, str]], rows: list[dict]) -> int:
-    """Prints the table, or why there is none. Returns the exit code of the script."""
-    different = disagreements([format for _, _, format in settings], rows)
-    if not different:
-        print(render_table(settings, rows))
-        return 1 if any(row["failure"] for row in rows) else 0
-    print(f"NOT COMPARABLE: {'; '.join(different)}")
-    for setting, row in zip(settings, rows):
-        outcome = row["failure"] or (
-            f"exit {row['exit']}, {row['findings']} findings, {row['degradations']} degradations")
-        print(f"  {' '.join(setting)}: {outcome}")
-    return 1
+def print_results(sources: list[tuple[str, int]], settings: list[tuple[str, str, str]],
+                  results: list[list[dict]]) -> int:
+    """Prints one table, and for sources whose settings cannot be compared why not.
+
+    `sources` are the folders and their counts of source files, `results` the rows of each.
+    Returns the exit code of the script.
+    """
+    several = len(sources) > 1
+    lines, table, code = [], [], 0
+    for (source, files), rows in zip(sources, results):
+        different = disagreements([format for _, _, format in settings], rows)
+        if different:
+            code = 1
+            lines.append(f"NOT COMPARABLE{f' on {source}' if several else ''}: {'; '.join(different)}")
+            for setting, row in zip(settings, rows):
+                outcome = row["failure"] or (
+                    f"exit {row['exit']}, {row['findings']} findings, {row['degradations']} degradations")
+                lines.append(f"  {' '.join(setting)}: {outcome}")
+            continue
+        code = 1 if any(row["failure"] for row in rows) else code
+        first = (source, str(files)) if several else ()
+        table += [((*first, *setting), row) for setting, row in zip(settings, rows)]
+    if table:
+        columns = [*(["sources", "files"] if several else []), "binary", "jobs", "format"]
+        lines.append(render_table(columns, *zip(*table)))
+    print("\n".join(lines))
+    return code
 
 
 def parse_arguments(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     cut = argv.index("--") if "--" in argv else len(argv)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("sources", type=Path, help="folder or file to scan")
+    parser.add_argument("sources", type=Path, nargs="+", help="folders or files, each scanned by itself")
     parser.add_argument("--binary", action="append", required=True, help="scanner to run (repeatable)")
     parser.add_argument("--rules", action="append", required=True, type=Path, help="rules (repeatable)")
     parser.add_argument("--jobs", default="default", help="comma separated; `default` passes no --jobs")
@@ -298,7 +315,7 @@ def parse_arguments(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--memory-max", help="memory limit of the job, such as 512M")
     parser.add_argument("--work-dir", type=Path, default=Path("/var/tmp"),
                         help="where reports are written; a disk, not a file system in memory")
-    args = parser.parse_args(argv[:cut])
+    args = parser.parse_intermixed_args(argv[:cut])
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
     return args, argv[cut + 1:]
@@ -320,29 +337,35 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="ci-trial-", dir=args.work_dir) as folder:
         report = Path(folder) / "report"
 
-        def scan(name, jobs, format, memory_max):
+        def scan(source, name, jobs, format, memory_max):
             command = [binaries[name], "scan", "--format", format, "--output", str(report)]
             for rules in args.rules:
                 command += ["--rules", str(rules)]
             if jobs != "default":
                 command += ["--jobs", jobs]
-            return run_once([*command, *extra, str(args.sources)], report, format, memory_max, not no_cgroup)
+            return run_once([*command, *extra, str(source)], report, format, memory_max, not no_cgroup)
 
-        # Not measured. Whoever reads a file into the cache first is charged for it, so a run
-        # that stops half way leaves a bill for the next. The limit must not stop this one.
-        broken = {}
-        for name in binaries:
-            failure = scan(name, jobs_wanted[0], formats[0], None)["failure"]
-            if failure:
-                broken[name] = {"failure": f"the warm-up failed: {failure}"}
-        runs = [[] for _ in settings]
-        for _ in range(args.repeat):
-            for setting, results in zip(settings, runs):
-                if setting[0] not in broken:
-                    results.append(scan(*setting, args.memory_max))
+        def measure(source):
+            """A row for each setting on this source."""
+            # Not measured. Whoever reads a file into the cache first is charged for it, so a
+            # run that stops half way leaves a bill for the next. The limit must not stop this one.
+            broken = {}
+            for name in binaries:
+                failure = scan(source, name, jobs_wanted[0], formats[0], None)["failure"]
+                if failure:
+                    broken[name] = {"failure": f"the warm-up failed: {failure}"}
+            runs = [[] for _ in settings]
+            for _ in range(args.repeat):
+                for setting, results in zip(settings, runs):
+                    if setting[0] not in broken:
+                        results.append(scan(source, *setting, args.memory_max))
+            return [broken.get(setting[0]) or combine(results) for setting, results in zip(settings, runs)]
 
-    print(f"sources: {args.sources} ({count_source_files(args.sources)} source files); "
-          f"rules: {', '.join(map(str, args.rules))}; scan flags: {' '.join(extra) or '-'}")
+        results = [measure(source) for source in args.sources]
+
+    sources = [(str(source), count_source_files(source)) for source in args.sources]
+    listed = ", ".join(f"{source} ({files} source files)" for source, files in sources)
+    print(f"sources: {listed}; rules: {', '.join(map(str, args.rules))}; scan flags: {' '.join(extra) or '-'}")
     # The CPUs say what `default` workers means.
     print(f"runs per setting: {args.repeat}; memory limit: {args.memory_max or 'none'}; "
           f"CPUs: {len(os.sched_getaffinity(0))}; MiB unless said otherwise")
@@ -351,8 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     if no_cgroup:
         print(f"NO CGROUP ({no_cgroup}): these are the numbers of the scanner process only, no memory kills")
     print()
-    rows = [broken.get(setting[0]) or combine(results) for setting, results in zip(settings, runs)]
-    return print_results(settings, rows)
+    return print_results(sources, settings, results)
 
 
 if __name__ == "__main__":

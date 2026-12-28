@@ -2046,12 +2046,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
             AstNodeKind::FormatString | AstNodeKind::FormatInterpolation => {
                 let kids = self.ast.child_ids(id).to_vec();
-                let mut parts = Vec::new();
-                for k in kids {
-                    if self.ast.node(k).kind != AstNodeKind::Literal {
-                        parts.push(self.lower_expr(k, false));
-                    }
-                }
+                // The fixed texts too: a source or a sink can be one of them.
+                let parts = kids
+                    .into_iter()
+                    .map(|k| self.lower_expr(k, false))
+                    .collect();
                 Rval::new(Some(id), origin, RvalKind::Format(parts))
             }
             AstNodeKind::Container => {

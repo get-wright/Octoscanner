@@ -1337,6 +1337,88 @@ def a():
 def b():
     pass
 
+=== range-inside-a-function-with-a-further-decorator
+--- rule
+patterns:
+  - pattern-inside: |
+      @route(...)
+      def $F(...):
+          ...
+  - pattern: sink($X)
+--- a.py
+def login(f):
+    return f
+def route(path):
+    return login
+def sink(x):
+    pass
+@login
+@route("/a")
+def a(x):
+    sink(x) #~ report
+@route("/b")
+@login
+def b(x):
+    sink(x) #~ report
+@login
+def c(x):
+    sink(x)
+
+=== range-not-inside-a-function-with-a-further-decorator
+--- rule
+patterns:
+  - pattern: sink($X)
+  - pattern-not-inside: |
+      @login
+      def $F(...):
+          ...
+--- a.py
+def login(f):
+    return f
+def route(path):
+    return login
+def sink(x):
+    pass
+@login
+@route("/a")
+def a(x):
+    sink(x)
+@route("/b")
+@login
+def b(x):
+    sink(x)
+@route("/c")
+def c(x):
+    sink(x) #~ report
+
+=== range-not-a-function-with-a-further-decorator
+--- rule
+patterns:
+  - pattern: |
+      @route(...)
+      def $F(...):
+          ...
+  - pattern-not: |
+      @login
+      def $F(...):
+          ...
+--- a.py
+def login(f):
+    return f
+def route(path):
+    return login
+@login
+@route("/a")
+def a():
+    pass
+@route("/b")
+@login
+def b():
+    pass
+@route("/c") #~ report
+def c():
+    pass
+
 === range-same-code-plain-then-focus
 --- rule
 mode: taint

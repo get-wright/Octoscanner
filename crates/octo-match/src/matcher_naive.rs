@@ -9,7 +9,7 @@ use crate::semantics::{
     Gap, Shape, Step, align, align_loose, details_agree, drop_shorter_sinks, has_statement_gap,
     hole_names, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
     is_placeholder, is_searched, keywords_allow, literal_nodes_match, match_span,
-    matched_declarator, metavariable_target, shorter_chains, statement_alternatives,
+    matched_declarator, metavariable_target, shorter_chains, sources_taken, statement_alternatives,
     string_content_matches, wildcard_container_matches, written_around_children,
 };
 use octo_core::{
@@ -771,12 +771,15 @@ impl<'a> RuleMatcher<'a> {
             }
             return out;
         }
-        let Some((&first_s, rest_s)) = sk.split_first() else {
+        if sk.is_empty() {
             return Vec::new();
-        };
+        }
+        let (taken, rest_s) = sk.split_at(sources_taken(&pat.ast, first_p, self.ast, sk));
         let mut out = Vec::new();
-        for next_env in self.match_node(pat, first_p, first_s, env) {
-            out.extend(self.match_seq_with_ellipsis(pat, rest_p, rest_s, gap, open, &next_env));
+        for &source in taken {
+            for next_env in self.match_node(pat, first_p, source, env) {
+                out.extend(self.match_seq_with_ellipsis(pat, rest_p, rest_s, gap, open, &next_env));
+            }
         }
         out
     }

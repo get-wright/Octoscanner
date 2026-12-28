@@ -590,6 +590,80 @@ f(b"c")
 }
 
 #[test]
+fn a_metavariable_can_be_a_text_of_an_f_string() {
+    let py = LanguageId::Python;
+    let src = r#"f(f"SELECT {x}")
+f(f"SELECT x where {x} and {y}")
+f(f"{x}")
+f(f"{x} UPDATE")
+f(f"plain")
+f("SELECT")
+f(rf"delete {x}")
+f(F"""SELECT
+{x}""")
+f(f"a {x} b {y} a")
+f(f"a\n{x}")
+f(f"-{x}-")
+"#;
+    assert_lines(
+        py,
+        r#"pattern: f(f"$A{...}...")"#,
+        src,
+        &[1, 2, 7, 8, 10, 11, 12],
+    );
+    assert_lines(py, r#"pattern: f(f"$A{$X}")"#, src, &[1, 7, 8, 11]);
+    // A text after the last placeholder.
+    assert_lines(py, r#"pattern: f(f"...{$X}$A")"#, src, &[4, 10, 12]);
+    assert_lines(py, r#"pattern: f(f"$A{...}$B")"#, src, &[12]);
+    // The same name twice stands for the same text.
+    assert_lines(py, r#"pattern: f(f"$A{...}$A")"#, src, &[12]);
+    // `"$A"` stands for each text as well, `b"$A"` and `r"$A"` do not.
+    assert_lines(py, r#"pattern: f("$A")"#, src, &[5, 6]);
+    assert_lines(
+        py,
+        r#"pattern: '"$A"'"#,
+        src,
+        &[1, 2, 4, 5, 6, 7, 8, 10, 11, 12],
+    );
+    assert_lines(py, r#"pattern: 'r"$A"'"#, src, &[]);
+    // A condition reads the text as it is written.
+    for (regex, lines) in [
+        ("^SELECT", &[1, 2, 8][..]),
+        ("(?i)^delete", &[7]),
+        (r"a\\n", &[11]),
+        ("^[\"']", &[]),
+    ] {
+        let formula = format!(
+            "patterns:\n- pattern: f(f\"$A{{...}}...\")\n- metavariable-regex:\n    metavariable: $A\n    regex: '{}'",
+            regex.replace('\'', "''")
+        );
+        assert_lines(py, &formula, src, lines);
+    }
+    // Strings written one after another are one string, as in Python: `$A` stands for any of the
+    // texts in a row. Semgrep does not join them: it matches the f-string among them on its own.
+    let joined =
+        "q = (\"SELECT * \"\n     f\"FROM t WHERE a = {x}\")\nr = f\"a {x} b \" f\"c {y}\"\n";
+    let regex = |pattern: &str, regex: &str| {
+        format!(
+            "patterns:\n- pattern: f\"{pattern}\"\n- metavariable-regex:\n    metavariable: $A\n    regex: '{regex}'"
+        )
+    };
+    assert_lines(py, &regex("$A{...}...", "^SELECT"), joined, &[1]);
+    assert_lines(py, &regex("$A{...}...", ".*WHERE"), joined, &[1]);
+    assert_lines(py, &regex("...{...}$A{...}", "^c"), joined, &[3]);
+    assert_lines(py, &regex("...{...}$A{...}", "^ b"), joined, &[3]);
+    assert_lines(py, &regex("$A{...}...", "^c"), joined, &[]);
+    // A pattern of several strings: each `$A` before another text is one text.
+    let pieces = "f(f\"id\" f\" of {x}\")\nf(f\"id{x}\")\nf(f\"id\" f\" by {x}\")\n";
+    assert_lines(py, r#"pattern: f(f"$A" f" of {x}")"#, pieces, &[1]);
+    assert_lines(py, r#"pattern: f(f"$A" f"$B{x}")"#, pieces, &[1, 3]);
+    // A text is equal to another text and to a string with the same content.
+    let pairs = "g(\"k\", f\"k{x}\")\ng(\"k\", f\"other{x}\")\ng(f\"id{x}\", f\"id{y}\")\n";
+    assert_lines(py, r#"pattern: g("$K", f"$K{...}...")"#, pairs, &[1]);
+    assert_lines(py, r#"pattern: g(f"$K{...}", f"$K{...}")"#, pairs, &[3]);
+}
+
+#[test]
 fn f_string_segments_accept_ellipses() {
     let py = LanguageId::Python;
     let src = "f(f\"a{b}c\")\nf(f\"a\")\nf(f\"{b}\")\nf(\"a\")\nf(f\"x {b} y\")\n";
@@ -3370,15 +3444,6 @@ fn throw_tuple_and_range_patterns_match_as_semgrep_does() {
 #[test]
 fn known_limits_of_the_supported_forms() {
     let python = LanguageId::Python;
-    // [1, 5, 10] and [5, 10]: a function with a second decorator.
-    assert_each(
-        python,
-        "@app.route(\"/\")\ndef a():\n    pass\n\n@login\n@app.route(\"/\")\ndef b():\n    pass\n\n@app.route(\"/\")\n@login\ndef c():\n    pass\n",
-        &[
-            ("@app.route(...)\ndef $F(...):\n    ...", &[1]),
-            ("@login\ndef $F(...):\n    ...", &[]),
-        ],
-    );
     // [1] and [2]: subscripts inside annotations.
     let annotated = "def f(a: List[int]):\n    x: Tuple[int] = y\n";
     assert_each(python, annotated, &[("List[$T]", &[]), ("Tuple[$T]", &[])]);
@@ -3431,6 +3496,25 @@ fn a_switch_with_an_elided_body_matches_though_semgrep_reports_nothing() {
     for lang in [LanguageId::C, LanguageId::Cpp] {
         assert_each(lang, src, &[("switch ($X) { ... }", &[2])]);
     }
+}
+
+// The lines are those Semgrep 1.178.0 and OpenGrep 2.2.0 report.
+#[test]
+fn the_decorators_of_a_rule_are_among_those_of_the_code() {
+    let src = "@a\n@b\ndef f():\n    pass\n\n@b\n@a\ndef g():\n    pass\n\n@a\ndef h():\n    pass\n\n@b\ndef i():\n    pass\n\n@a\n@z(1)\n@b\ndef j():\n    pass\n\n@a\n@a\ndef k():\n    pass\n";
+    assert_each(
+        LanguageId::Python,
+        src,
+        &[
+            ("@a\ndef $F(...):\n    ...", &[1, 6, 11, 19, 25]),
+            ("@a\n@b\ndef $F(...):\n    ...", &[1, 6, 19]),
+            ("@b\n@a\ndef $F(...):\n    ...", &[1, 6, 19]),
+            ("@a\n@a\ndef $F(...):\n    ...", &[25]),
+            ("@$D\ndef $F(...):\n    ...", &[1, 6, 11, 15, 19, 25]),
+            ("@$D($N)\ndef $F(...):\n    ...", &[19]),
+            ("@z(...)\n@$D\ndef $F(...):\n    ...", &[19]),
+        ],
+    );
 }
 
 #[test]

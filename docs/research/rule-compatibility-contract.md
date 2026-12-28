@@ -155,7 +155,7 @@ All languages:
 
 - `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, `pattern-not-inside`, `metavariable-regex`, and one `focus-metavariable`. `pattern-inside` may also stand under `pattern-either`, and alone in a `patterns`.
 - `fix` and `fix-regex` are checked and otherwise ignored: no code is changed, and the report says for how many rules.
-- Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
+- Metavariables, including inside a string literal (`"$X"`) and, in Python, as a literal segment of an f-string (`f"$X{...}..."`), where `"$X"` also stands for each literal segment of an f-string; `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
 - `...` after an operator, as in `"..." + ...`, stands for all further operands: in `a + b + c`, `a + ...` matches the whole. A taint sink that matches a chain at several links is one sink, the longest match. In C and C++, a pattern that starts with `... +` matches nothing.
 - Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator, for imports of Python, Go and C++ that rename a name, take it from a module, or take everything. A sanitizer, `pattern-not` or `pattern-not-inside` applies only where the name cannot be the project's own instead. A metavariable for the module, as in `$X.run(...)`, binds the module's name. What is still missed is listed in [Matching library names through imports](import-name-matching.md).
 - A bare expression in a statement sequence also matches inside simple statements, as far as Semgrep searches them; returned and declared values are searched throughout.
@@ -163,7 +163,7 @@ All languages:
 Python:
 
 - Calls (keyword arguments in any order, nothing left over without a last `...`), attributes, `...` as callee or receiver, literals, f-strings, lists, tuples, sets, dicts, comprehensions (`[...]` and `{...}` also match them), classes, imports.
-- Assignments including annotated ones; `def` and `lambda` with parameters matched by name, annotation, default and `*`/`**`; decorators (`@x` is `@x()`); `return`, `raise`.
+- Assignments including annotated ones; `def` and `lambda` with parameters matched by name, annotation, default and `*`/`**`; decorators of functions and classes (`@x` is `@x()`; those of the rule are among those of the code, in any order); `return`, `raise`.
 - `if`/`elif`/`else`, `for`, `while`, `with`, `try`/`except`/`else`/`finally`, `match`/`case` (guards are ignored, as Semgrep does; OpenGrep honours them).
 
 Go:
@@ -209,7 +209,7 @@ Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with kno
 `metavariable-regex` keeps a match if the text of the metavariable matches the expression, measured with Semgrep 1.178.0 and OpenGrep 2.2.0:
 
 1. The expression has to match from the start of the text, with all its alternatives, but not up to the end.
-2. The text is the code as it is written: a string has its prefix and quotes, and a name is not replaced by its value. A metavariable inside quotes (`"$X"`) has the content of the string, for Python with `\n`, `\t`, `\r`, `\\` and escaped quotes resolved.
+2. The text is the code as it is written: a string has its prefix and quotes, and a name is not replaced by its value. A metavariable inside quotes (`"$X"`) has the content of the string, for Python with `\n`, `\t`, `\r`, `\\` and escaped quotes resolved. A literal segment of an f-string is as it is written, also under `"$X"`.
 3. A name that stands for an imported module matches as it is written and as the module: `o` in `import os as o` as `o` and as `os`. For `$M.run(...)` and an imported `run`, `$M` has the name of the module.
 4. Conditions are applied after the exclusions and before the focus. A metavariable that no positive pattern binds never matches, which is no error.
 5. Expressions are those of PCRE2, although the [documentation](https://semgrep.dev/docs/writing-rules/rule-syntax) also names Python's `re`. Letters outside ASCII are one character each, but `\w`, `\d`, `\s` and `\b` only know ASCII. `$` also matches before a line break at the end.
@@ -236,6 +236,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 
 - Text the language parser rejects, including these forms, some of which Semgrep accepts: `<... ...>`; Go type declarations, `switch $X { ... }`, `select { ... }` and function literals with an unparenthesized result; `...` inside a `case` of a C or C++ `switch`, `{...}` initializers, compound literals and `enum` bodies.
 - `...` as lambda parameters, a case pattern, the members of an aggregate type, or a Go function name.
+- `$_`, `$_NAME` and `$...NAME` in code. As a string, `$_` and `$_NAME` anywhere, and `$...NAME` as a whole f-string or a literal segment of one; in other strings `$...NAME` is plain text, as for both tools.
 
 `E_FOCUS_UNBOUND` covers a focus on a metavariable that a positive term does not bind, C++ template arguments included. A formula instead of a pattern in `pattern-inside` is `E_RULE_SHAPE`. So is `constant-propagation` in a `metavariable-regex`. `E_RULE_SHAPE`, `E_DUPLICATE_RULE_ID` and `E_UNSUPPORTED_OPTION` are as described above.
 
@@ -263,13 +264,12 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
 - The engine matches where Semgrep reports nothing for named casts to a primitive type (`static_cast<int>($X)`; Semgrep does match a template call such as `foo<int>($X)`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
-- A decorator pattern misses a function that has a second decorator.
 - Python: a subscript inside an annotation is not searched, so `List[$T]` does not match `def f(a: List[int])`.
 - Python: `$X[:$N]` also matches `a[n:]`, and `yield $X` also matches `yield from a`.
 - Python: a tuple written without parentheses as the whole pattern (`1, 2`, `$A, $B`) matches nothing, `print $X` does not match `print(x)`, and `print($X)` does not match the statement `print x`.
 - Go: a rule's struct fields are found among those of the struct in any order. A field with several names, `a, b string`, matches a line with as many names in that order, and two fields of a rule need two lines: `$F int` and `$G int` do not both match `x, y int`. Both tools match the names one by one. A struct or an import block has one finding; the tools report each field or entry.
 - Go: the entries of an `import ( )` rule stand next to each other in one declaration. `...` between them is read over, as in the tools. `type $T struct { ... }` written on one line needs a newline after it.
-- Python: a metavariable for the text of an f-string with placeholders (`f"$S{...}..."`) matches nothing. `f"...{$X}..."` does.
+- Python: the literal segments of an f-string are not always the ones that both tools see. Strings written one after another are one string, and `$A` in `f"$A{...}..."` stands for any of the literal segments in a row, so the pattern matches all of `("SELECT " f"FROM {x}")`, at its first line; both tools match the f-string in it on its own, at its own line. `{{` stays part of its segment, a string in a placeholder (`{'a'}`) is not a segment, and `{x:>4}` and `{x=}` add none. So `f"$A{...}"` matches `"SELECT " f"{x}"` and `f"{{}} {x}"`, where Semgrep reports neither, and a `pattern-not` or sanitizer of that form removes them.
 - C and C++: a call written with `;` also matches where it is part of an expression, as in `if (f(x))`.
 - C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.
 - C++: the first metavariable of a qualified name stands for one or more parts, so `$A::$B::$C(...)` also matches `a::b::c::d(x)`. For `$O::$F(...)` that is what both tools do.

@@ -12,10 +12,10 @@ use crate::names::{
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, details_agree, drop_shorter_sinks, has_statement_gap,
     identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_go_declaration,
-    is_loop_else, is_placeholder, is_searched, is_template_name, keywords_allow,
+    is_loop_else, is_placeholder, is_searched, is_template_name, is_text_hole, keywords_allow,
     literal_nodes_match, match_span, matched_declarator, metavariable_target, shorter_chains,
-    statement_alternatives, string_content_matches, template_base, wildcard_container_matches,
-    written_around_children,
+    sources_taken, statement_alternatives, string_content_matches, template_base,
+    wildcard_container_matches, written_around_children,
 };
 use octo_core::limits::REGEX_BYTES_PER_STATE;
 use octo_core::{
@@ -1370,8 +1370,9 @@ impl<'a> OptRuleMatcher<'a> {
         open: bool,
         cont: &mut dyn FnMut(&mut Self),
     ) {
-        let has_ellipsis = pk.iter().any(|&p| is_gap(&pat.ast, p, gap));
-        if !has_ellipsis && !open {
+        // Neither `...` nor a text of an f-string takes exactly one source.
+        let is_wide = |&p: &AstNodeId| is_gap(&pat.ast, p, gap) || is_text_hole(&pat.ast, p);
+        if !pk.iter().any(is_wide) && !open {
             if !self.tick() {
                 return;
             }
@@ -1434,22 +1435,24 @@ impl<'a> OptRuleMatcher<'a> {
             if s_pos == sk.len() {
                 return;
             }
-            let first_s = sk[s_pos];
-            self.match_node(pat, first_p, first_s, &mut |this| {
-                if !this.aborted() {
-                    this.match_seq_with_ellipsis(
-                        pat,
-                        pk,
-                        p_pos + 1,
-                        sk,
-                        s_pos + 1,
-                        gap,
-                        open,
-                        memo,
-                        cont,
-                    );
-                }
-            });
+            let end = s_pos + sources_taken(&pat.ast, first_p, self.ast, &sk[s_pos..]);
+            for &source in &sk[s_pos..end] {
+                self.match_node(pat, first_p, source, &mut |this| {
+                    if !this.aborted() {
+                        this.match_seq_with_ellipsis(
+                            pat,
+                            pk,
+                            p_pos + 1,
+                            sk,
+                            end,
+                            gap,
+                            open,
+                            memo,
+                            cont,
+                        );
+                    }
+                });
+            }
             return;
         }
     }

@@ -115,29 +115,89 @@ pub(crate) fn is_gap(pattern: &NormalizedAst, id: AstNodeId, gap: Gap) -> bool {
     }
 }
 
-/// Turns every `"$NAME"` literal of a freshly parsed pattern into a hole that binds the content
-/// of a string to `$NAME`.
-pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) {
+/// Whether the node is the text before, between or after the placeholders of an f-string.
+pub(crate) fn is_fstring_text(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = ast.node(id);
+    let parent = node.parent.map(|p| ast.node(p).kind);
+    node.kind == AstNodeKind::Literal && parent == Some(AstNodeKind::FormatString)
+}
+
+/// Whether the pattern node is a `$NAME` hole that stands for a text of an f-string.
+pub(crate) fn is_text_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = pattern.node(id);
+    let is_hole = matches!(
+        node.kind,
+        AstNodeKind::Hole {
+            kind: HoleKind::StringContent,
+            ..
+        }
+    );
+    let parent = node.parent.map(|p| pattern.node(p).kind);
+    is_hole && parent == Some(AstNodeKind::FormatString)
+}
+
+/// How many of `sources` the pattern node at `pat_id` of a sequence takes up, one of which it
+/// matches: all the texts in a row for a text of an f-string, else one. Strings written one after
+/// another are one string, so `$NAME` stands for any of their texts up to the next placeholder. If
+/// the pattern writes another text after it, as in `f"$NAME" f"id {x}"`, it takes one.
+pub(crate) fn sources_taken(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    sources: &[AstNodeId],
+) -> usize {
+    let siblings = pattern.node(pat_id).parent.map(|p| pattern.child_ids(p));
+    let mut following = siblings
+        .into_iter()
+        .flatten()
+        .skip_while(|&&id| id != pat_id);
+    let is_text = |&id: &AstNodeId| is_fstring_text(pattern, id) || is_text_hole(pattern, id);
+    if !is_text_hole(pattern, pat_id) || following.nth(1).is_some_and(is_text) {
+        return 1;
+    }
+    let texts = sources
+        .iter()
+        .take_while(|&&id| is_fstring_text(source, id));
+    texts.count().max(1)
+}
+
+/// A name that is refused as a string, as it is in code.
+pub(crate) struct Refused {
+    pub(crate) name: String,
+    /// What the parser calls such a name.
+    pub(crate) kind: &'static str,
+}
+
+/// Turns every `"$NAME"` literal of a freshly parsed pattern, and every `$NAME` that is a text of
+/// an f-string, into a hole that binds the content of a string to `$NAME`. Fails with the first
+/// name that Semgrep reads as a metavariable here and that is not supported.
+pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) -> Result<(), Refused> {
     for index in 0..pattern.ast.nodes.len() {
         let id = AstNodeId(index as u32);
         let node = *pattern.ast.node(id);
-        let segment = node
-            .parent
-            .is_some_and(|p| pattern.ast.node(p).kind == AstNodeKind::FormatString);
         if node.detail != AstNodeDetail::Literal(LiteralKind::String)
             || node.kind != AstNodeKind::Literal
-            || segment
         {
             continue;
         }
-        let Some(name) = string_literal_parts(pattern.language, pattern.ast.node_text(id))
-            .and_then(|parts| match parts.as_slice() {
-                [part] if is_metavariable(&part.body) => Some(part.body.to_string()),
+        let text = pattern.ast.node_text(id);
+        let body = if is_fstring_text(&pattern.ast, id) {
+            Some((text.to_string(), true))
+        } else {
+            string_literal_parts(pattern.language, text).and_then(|parts| match &*parts {
+                [part] => Some((part.body.to_string(), part.prefix.contains(['f', 'F']))),
                 _ => None,
             })
-        else {
+        };
+        let Some((name, is_fstring)) = body else {
             continue;
         };
+        if let Some(kind) = refused_kind(&name, is_fstring) {
+            return Err(Refused { name, kind });
+        }
+        if !is_metavariable(&name) {
+            continue;
+        }
         let hole = pattern.holes.len() as u32;
         let span: ByteSpan = node.span;
         pattern.holes.push(PatternHole {
@@ -153,15 +213,29 @@ pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) {
             pattern.bound_metavars.push(name);
         }
     }
+    Ok(())
 }
 
 fn is_metavariable(text: &str) -> bool {
     text.strip_prefix('$').is_some_and(|name| {
-        name.starts_with(|c: char| c.is_ascii_uppercase())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        name.starts_with(|c: char| c.is_ascii_uppercase()) && is_name_rest(name)
     })
+}
+
+/// `$_` and `$_NAME` match any string in Semgrep. `$...NAME` is plain text there, except in an
+/// f-string.
+fn refused_kind(text: &str, is_fstring: bool) -> Option<&'static str> {
+    if text.strip_prefix("$_").is_some_and(is_name_rest) {
+        return Some("anonymous or underscore-prefixed");
+    }
+    let rest = text.strip_prefix("$...").filter(|_| is_fstring)?;
+    let starts = rest.starts_with(|c: char| c.is_ascii_uppercase() || c == '_');
+    (starts && is_name_rest(rest)).then_some("ellipsis")
+}
+
+fn is_name_rest(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// The `"..."` literal, with the pattern's own prefix, that a [`HoleKind::StringContent`] hole
@@ -179,12 +253,15 @@ pub(crate) fn string_content_matches(
     source: &NormalizedAst,
     src_id: AstNodeId,
 ) -> bool {
+    // A text of an f-string is what `$NAME` in an f-string and `"$NAME"` stand for, but not what
+    // `r"$NAME"` or `b"$NAME"` do.
+    if is_fstring_text(source, src_id) {
+        let written = pattern.node_text(pat_id);
+        return !written.starts_with(|c: char| c.is_ascii_alphabetic());
+    }
     let node = source.node(src_id);
     node.kind == AstNodeKind::Literal
         && node.detail == AstNodeDetail::Literal(LiteralKind::String)
-        && !node
-            .parent
-            .is_some_and(|p| source.node(p).kind == AstNodeKind::FormatString)
         && literal_matches(
             source.language,
             &content_wildcard(pattern, pat_id),
@@ -333,6 +410,20 @@ pub(crate) fn align<'a>(
             align_go_import(pattern, pat_id, source, src_id)
         }
         AstNodeKind::If => align_if(pattern, pk, source, sk),
+        // The rule's decorators are among the code's, in any order, each one a decorator of its own.
+        AstNodeKind::Decorated => match (pk.split_last(), sk.split_last()) {
+            (Some((definition, wanted)), Some((found_definition, found))) => Shape::Steps(vec![
+                Step::List {
+                    keyed: wanted.to_vec(),
+                    ordered: Cow::Borrowed(&[]),
+                    sources: Cow::Borrowed(found),
+                    gap: Gap::Elements,
+                    open: true,
+                },
+                Step::Node(*definition, *found_definition),
+            ]),
+            _ => Shape::Exact,
+        },
         AstNodeKind::Raise => match (pk, sk) {
             // `raise E` also matches `raise E from cause`.
             ([raised], [src_raised, _]) => Shape::Steps(vec![Step::Node(*raised, *src_raised)]),
@@ -3201,7 +3292,6 @@ pub(crate) fn statement_alternatives(
         out.push((pat_stmt, inner));
         out.extend(statement_alternatives(pattern, pat_stmt, source, inner));
     }
-    // Each line of a Go `var`, `const` or `type` is a statement of its own.
     // Each line of a Go `var`, `const` or `type` is a statement of its own.
     if go_keyword(source, src_stmt).is_some()
         && !starts_in_package_group(pattern, pat_stmt, source, src_stmt)
