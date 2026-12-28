@@ -1985,3 +1985,126 @@ func f() {
 	var b = pass(src())
 	sink(b) //~ report
 }
+
+=== rule-import-in-a-block
+--- rule
+patterns:
+  - pattern-inside: |
+      import (
+        ...
+        "$I"
+      )
+      ...
+  - pattern: connect()
+  - metavariable-regex:
+      metavariable: $I
+      regex: .*driver
+--- a.go
+package m
+
+import (
+	"fmt"
+	"example.com/driver"
+	"os"
+)
+
+func f() {
+	connect() //~ report
+	fmt.Println(os.Args)
+}
+--- b.go
+package n
+
+import (
+	"fmt"
+	"os"
+)
+
+func g() {
+	connect()
+	fmt.Println(os.Args)
+}
+
+=== rule-import-with-entries-around
+--- rule
+pattern: |
+  import (
+    ...
+    "os"
+    ...
+  )
+--- a.go
+package m
+
+import ( //~ report
+	"fmt"
+	"os"
+	"net"
+)
+--- b.go
+package n
+
+import "os" //~ report
+--- c.go
+package o
+
+import (
+	"fmt"
+	"net"
+)
+
+=== rule-import-of-two-in-order
+--- rule
+pattern: |
+  import (
+    "fmt"
+    "os"
+  )
+--- a.go
+package m
+
+import ( //~ report
+	"bytes"
+	"fmt"
+	"os"
+	"net"
+)
+--- b.go
+package n
+
+import (
+	"fmt"
+	"net"
+	"os"
+)
+--- c.go
+package o
+
+import (
+	"os"
+	"fmt"
+)
+
+=== rule-import-of-two-with-dots-between
+--- rule
+pattern: |
+  import (
+    "fmt"
+    ...
+    "os"
+  )
+--- a.go
+package m
+
+import ( //~ report
+	"fmt"
+	"os"
+)
+--- b.go
+package n
+
+import (
+	"fmt"
+	"net"
+	"os"
+)

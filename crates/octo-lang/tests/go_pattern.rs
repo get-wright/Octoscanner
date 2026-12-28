@@ -165,6 +165,7 @@ fn fails_closed_with_mapped_spans_on_invalid_go_patterns() {
         ("exec.Command(\"sh\",", "syntax"),
         ("x := 1 }\nfunc escape() { y := 2", "unbalanced"),
         ("if $C {", "syntax"),
+        ("import (\n  ...\n)\n", "needs a path"),
     ];
 
     for (src, expected_substr) in invalid_cases {

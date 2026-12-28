@@ -345,6 +345,7 @@ fn rewrite_go_pattern(
     let mut func_state = FuncState::None;
     let mut prev_can_call = false;
     let mut frames: Vec<FrameKind> = Vec::new();
+    let mut import_block_end = 0usize;
 
     let push_verbatim =
         |out: &mut String, segs: &mut Vec<SpanSegment>, start: usize, end: usize| {
@@ -495,6 +496,12 @@ fn rewrite_go_pattern(
         {
             let next_b = next_non_ws_byte(bytes, i + 3);
             let prev_b = prev_non_ws_byte(bytes, i);
+            // In `import ( ... )` the reference tools read over `...`: the entries that are
+            // written stand next to each other.
+            if i < import_block_end {
+                i += 3;
+                continue;
+            }
             let is_native_array_len = prev_b == Some(b'[') && next_b == Some(b']');
             let is_native_variadic_arg = matches!(
                 frames.last(),
@@ -715,6 +722,19 @@ fn rewrite_go_pattern(
             }
             let ident = &source[start..i];
             push_verbatim(&mut rewritten, &mut segments, start, i);
+            let after = source[i..].trim_start();
+            if ident == "import"
+                && after.starts_with('(')
+                && let Some(close) = find_matching_paren(after)
+            {
+                if !after[..close].contains(['"', '`']) {
+                    return Err(PatternParseError::new(
+                        "an import pattern needs a path",
+                        ByteSpan::new(start as u32, i as u32),
+                    ));
+                }
+                import_block_end = source.len() - after.len() + close;
+            }
             if ident == "func" {
                 func_state = FuncState::AfterFunc;
                 prev_can_call = false;

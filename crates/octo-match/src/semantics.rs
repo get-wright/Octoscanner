@@ -2992,19 +2992,22 @@ fn align_go_import<'a>(
     src_id: AstNodeId,
 ) -> Shape<'a> {
     if starts_with_keyword(pattern.node_text(pat_id), "import") {
-        let [spec] = go_import_specs(pattern, pat_id) else {
-            return Shape::Exact;
-        };
         if !starts_with_keyword(source.node_text(src_id), "import") {
             return Shape::Mismatch;
         }
-        return Shape::Steps(vec![Step::List {
-            keyed: vec![*spec],
-            ordered: Cow::Borrowed(&[]),
-            sources: Cow::Borrowed(go_import_specs(source, src_id)),
-            gap: Gap::Arguments,
-            open: true,
-        }]);
+        let specs = go_import_specs(pattern, pat_id);
+        let sources = go_import_specs(source, src_id);
+        // Several entries stand next to each other, in the order written.
+        let from = |start: usize| {
+            vec![Step::List {
+                keyed: Vec::new(),
+                ordered: Cow::Borrowed(specs),
+                sources: Cow::Borrowed(&sources[start..]),
+                gap: Gap::Arguments,
+                open: true,
+            }]
+        };
+        return Shape::Any((0..sources.len()).map(from).collect());
     }
     match (pattern.child_ids(pat_id), source.child_ids(src_id)) {
         ([path], [.., src_path]) => Shape::Steps(vec![Step::Node(*path, *src_path)]),
