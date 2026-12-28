@@ -130,7 +130,7 @@ impl Functions {
                 written_deeper: Default::default(),
                 address_args: Default::default(),
                 whole_args: Default::default(),
-                calls_on_imports: Default::default(),
+                imported_receivers: Default::default(),
                 written_through: Default::default(),
             });
             funcs.push(FuncMeta {

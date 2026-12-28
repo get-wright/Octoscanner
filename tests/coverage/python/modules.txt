@@ -2391,10 +2391,92 @@ def hidden():
     sink(lib.add(src()))
     sink(lib) #~ report
 def imported():
-    sink(box.add(src())) #~ clean, gap not-planned: an import may give a module or an object
+    sink(box.add(src())) #~ clean, gap no-issue: `from` may give a module or an object, so the result is guessed
     sink(box) #~ report
 --- vendor/lib.py
 box = set()
+
+=== call-on-a-name-that-can-only-be-a-module
+--- a.py
+import vendor.lib
+import vendor.lib as short
+def main():
+    joined()
+    second()
+    submodule()
+def joined():
+    x = short.append([], src())
+    sink(x) #~ report
+def second():
+    x = short.append([], src())
+    y = short.append([1], [2])
+    sink(y)
+    sink(short.zeros(3))
+def submodule():
+    vendor.lib.append([], src())
+    sink(vendor.lib.zeros(3))
+--- vendor/lib.py
+# A folder `vendor` is not scanned: these are functions of a library.
+def append(a, b):
+    return a + [b]
+def zeros(n):
+    return [0] * n
+
+=== call-on-an-imported-name-that-may-be-an-object
+--- a.py
+import sys
+from vendor.lib import cache, items
+def main():
+    lock()
+    used()
+    either()
+    of_a_module()
+def lock():
+    if cache.add("k", src()):
+        sink(cache.get("k")) #~ report
+def used():
+    n = items.append(src())
+    sink(items) #~ report
+def either():
+    if src() == "":
+        import vendor.lib as bag
+    else:
+        bag = []
+    bag.append(src())
+    sink(bag) #~ report
+def of_a_module():
+    sys.path.append(src())
+    sink(sys.path) #~ report
+--- vendor/lib.py
+class Cache(dict):
+    def add(self, key, value):
+        self[key] = value
+        return True
+cache = Cache()
+items = []
+
+=== module-name-that-held-an-object-while-the-module-loaded
+--- a.py
+ops = []
+def f():
+    ops.append(src())
+    sink(ops) #~ report
+f()
+import vendor.lib as ops
+--- vendor/lib.py
+
+=== module-that-stores-what-it-is-given
+--- a.py
+import vendor.registry
+def main():
+    vendor.registry.add(src())
+    sink(vendor.registry.get()) #~ report, gap no-issue: what a module outside the scan stores is not known
+--- vendor/registry.py
+stored = []
+def add(value):
+    stored.append(value)
+def get():
+    return stored
 
 === container-method-on-a-name-from-an-import-of-all
 --- a.py

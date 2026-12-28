@@ -508,6 +508,18 @@ pub(crate) fn resolve(
     })
 }
 
+/// `a.b` and `b` if `node` is the `a` in it.
+fn read_from(ast: &NormalizedAst, node: AstNodeId) -> Option<(AstNodeId, &str)> {
+    let outer = ast.node(node).parent?;
+    let is_attribute = ast.node(outer).kind == AstNodeKind::Attribute;
+    match *ast.child_ids(outer) {
+        [base, attribute] if is_attribute && base == node => {
+            Some((outer, ast.node_text(attribute)))
+        }
+        _ => None,
+    }
+}
+
 /// The name an import has if nothing is known about its module. `import *` only makes that a
 /// guess, and none for a private name.
 pub(crate) fn name_alone(import: &Import) -> Option<FullName> {
@@ -1839,7 +1851,8 @@ impl<'a> Resolver<'a> {
             self.meanings.values.insert(id, held);
         }
         let meaning = self.meaning(at, values);
-        if let Some(was) = self.older(at).filter(|&was| was != values) {
+        let was = self.older(at).filter(|&was| was != values);
+        if let Some(was) = was {
             self.use_older(id, at, was, &meaning);
         }
         if meaning.imports.is_empty() {
@@ -1849,6 +1862,30 @@ impl<'a> Resolver<'a> {
         let meaning = &known.map_or_else(|| Arc::new(meaning), |(known, _)| Arc::clone(known));
         self.meanings.imports.insert(id, Arc::clone(meaning));
         self.publish(id, meaning, None);
+        self.publish_modules(id, at, was.map_or(values, |was| values.or(was)));
+    }
+
+    /// Notes where the name at `id` and what is read from it can only be a module, whatever of
+    /// `values` the name has.
+    fn publish_modules(&mut self, id: AstNodeId, at: usize, values: Values) {
+        let meaning = self.meaning(at, values);
+        if !meaning.is_only_module() {
+            return;
+        }
+        self.names.insert_module(id);
+        let mut attributes = String::new();
+        let mut node = id;
+        while let Some((outer, attribute)) = read_from(self.ast, node) {
+            if !attributes.is_empty() {
+                attributes.push('.');
+            }
+            attributes.push_str(attribute);
+            if !meaning.has_loaded(&attributes) {
+                break;
+            }
+            self.names.insert_module(outer);
+            node = outer;
+        }
     }
 
     /// Publishes what `meaning` names at the name `id` and at what is read from it: in
@@ -1873,20 +1910,14 @@ impl<'a> Resolver<'a> {
                 let name = self.names.intern(&name);
                 self.names.insert(node, name);
             }
-            let outer = ast.node(node).parent;
-            if let Some(outer) = outer
-                && ast.node(outer).kind == AstNodeKind::Attribute
-                && let [base, attribute] = *ast.child_ids(outer)
-                && base == node
-            {
-                if !attributes.is_empty() {
-                    attributes.push('.');
-                }
-                attributes.push_str(ast.node_text(attribute));
-                node = outer;
-            } else {
+            let Some((outer, attribute)) = read_from(ast, node) else {
                 break;
+            };
+            if !attributes.is_empty() {
+                attributes.push('.');
             }
+            attributes.push_str(attribute);
+            node = outer;
         }
         if !self.uses.contains_key(meaning) {
             self.uses.insert(Arc::clone(meaning), BTreeSet::new());

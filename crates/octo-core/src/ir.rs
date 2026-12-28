@@ -334,6 +334,18 @@ pub struct BasicBlock {
     pub terminator: Terminator,
 }
 
+/// What imports say about the object `a` of a call `a.f(x)` of Python. An entry for a method is
+/// found by the name `f` alone, and a module may have a function of that name.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ImportedReceiver {
+    /// Only a module, as `np` after `import numpy as np`. A function in it is called, so no entry
+    /// of a method applies.
+    Module,
+    /// A module or an object, as after `from a import b`. The entry of `f` says what is stored in
+    /// the object, and the result is guessed, as for a function.
+    ModuleOrObject,
+}
+
 /// See [`FunctionCfg::second_names`].
 pub type SecondNames = BTreeMap<VarBase, BTreeSet<VarBase>>;
 
@@ -381,11 +393,9 @@ pub struct FunctionCfg {
     /// Call arguments of Go that are an address, `&x`, or a pointer that surely has the address of
     /// something that this callable made. A call that cannot be followed may write there.
     pub address_args: FxHashSet<AstNodeId>,
-    /// Calls of Python `a.f(x)` and `a.b.f(x)` where an import binds `a`. The receiver may be a
-    /// module, and `f` then a function of it, so an entry for a method `f` does not say what the
-    /// call returns: `set.add` returns nothing, `operator.add` the sum. It cannot be told apart
-    /// from an object, since `from a import b` may give either.
-    pub calls_on_imports: FxHashSet<IlNodeId>,
+    /// The calls of Python `a.f(x)` and `a.b.f(x)` where an import binds `a`, each with what that
+    /// says about the object of the call.
+    pub imported_receivers: FxHashMap<IlNodeId, ImportedReceiver>,
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
@@ -720,7 +730,7 @@ impl FileCfgs {
                     .saturating_add(cfg.address_args.capacity())
                     .saturating_add(cfg.changed_since_base.capacity())
                     .saturating_add(cfg.staged.capacity())
-                    .saturating_add(cfg.calls_on_imports.capacity())
+                    .saturating_add(cfg.imported_receivers.capacity())
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
             let names = cfg.second_names.values().chain(cfg.pointees.values());

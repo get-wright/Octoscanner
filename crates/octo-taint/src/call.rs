@@ -3,8 +3,8 @@
 
 use octo_core::{
     CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CallTarget, CapturedVar,
-    FunctionCfg, IlNodeId, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind, SecondNames,
-    SelfArg, SymbolId, VarBase, Vocab, Write,
+    FunctionCfg, IlNodeId, ImportedReceiver, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind,
+    SecondNames, SelfArg, SymbolId, VarBase, Vocab, Write,
 };
 use std::collections::BTreeMap;
 
@@ -205,6 +205,10 @@ impl<'a> LibraryCalls<'a> {
         if self.cfg.nesting.called.contains_key(&instr) {
             return None;
         }
+        // A function in a module has nothing to do with the method of that name.
+        if self.cfg.imported_receivers.get(&instr) == Some(&ImportedReceiver::Module) {
+            return None;
+        }
         // With more arguments than the library function takes, it is another one. Fewer may be
         // all that is written: a macro of a header that was not found may stand for several.
         let model = self
@@ -214,14 +218,14 @@ impl<'a> LibraryCalls<'a> {
     }
 
     /// The model that says what the call `instr` returns, out of `model`, the one that says what
-    /// it does. None for a [call on an import](FunctionCfg::calls_on_imports): the result is then
-    /// guessed, as `model` may be that of a method and the call one of a function.
+    /// it does. None for a call on an [imported receiver](ImportedReceiver), whose result is
+    /// guessed.
     pub(crate) fn result_model(
         &self,
         instr: IlNodeId,
         model: Option<&'a LibraryModel>,
     ) -> Option<&'a LibraryModel> {
-        model.filter(|_| !self.cfg.calls_on_imports.contains(&instr))
+        model.filter(|_| !self.cfg.imported_receivers.contains_key(&instr))
     }
 
     /// The entry for what `call` names: that of a method if it has a receiver, or else that of a
