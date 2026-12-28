@@ -2555,3 +2555,18 @@ func g() {
 	b := load()
 	sink(b)
 }
+
+=== rule-sequence-from-a-package-variable-into-a-function
+--- rule
+pattern: |
+  $X = load()
+  ...
+  sink($X)
+--- a.go
+package main
+
+var a = load() //~ gap #210
+
+func f() {
+	sink(a)
+}

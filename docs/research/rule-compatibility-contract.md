@@ -260,7 +260,8 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - Go: `return $X` does not match a return of several values.
 - Go: the pairs of a line with several names and several values, `var a, b = f(), g()`, are not matched one by one, as both tools do: a match is the whole line, so a source or a sanitizer of one pair would act on the other. A rule that names two variables matches the line, and so does a `var` rule whose value is a metavariable or `...`, as `var $X = $V`. A `var` rule also matches a `const`, as in the tools.
 - Go: two statements of one `var ( )` group are not matched as a sequence, and a match that starts in a group is reported on the line of the group.
-- Go: names are compared as text. After a package-level `var a = f()`, a `pattern-not-inside` also excludes a function that declares its own `a`.
+- Go: a sequence that starts with an assignment, `$X = load()` and `...`, does not start in a package-level `var a = load()`; both tools report it there. With `var` in the rule it does.
+- Go: names are compared as text. After `var a = load()`, a `pattern-not-inside` also excludes an inner block that declares its own `a`.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
 - The engine matches where Semgrep reports nothing for named casts to a primitive type (`static_cast<int>($X)`; Semgrep does match a template call such as `foo<int>($X)`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
