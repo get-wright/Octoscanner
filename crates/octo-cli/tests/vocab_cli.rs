@@ -799,3 +799,23 @@ fn a_call_with_more_arguments_than_the_entry_says_keeps_its_note() {
     let found = BTreeSet::from(["a.py:5".to_string()]);
     assert_eq!(project.reported(&["vocab"]), found);
 }
+
+/// An entry that says no more than the guess keeps the finding and still explains the call.
+#[test]
+fn a_python_entry_that_says_the_same_as_the_guess_explains_the_call() {
+    let project = Project::new();
+    let entry = "  - {package: customlib, function: same, flows: [{from: arg0.., to: result}]}\n";
+    project.write("vocab/python/a.yaml", &models(entry));
+    project.write(
+        "src/a.py",
+        "from customlib import same\n\nsame(src())\nsink(same(src()))\n",
+    );
+    let found = BTreeSet::from(["a.py:4".to_string()]);
+    assert_eq!(project.reported(&[]), found);
+    assert_eq!(project.reported(&["vocab"]), found);
+    for flags in [&[][..], &["--report-lost-taint"]] {
+        assert!(!project.notes(flags).is_empty(), "{flags:?}");
+        let described = [flags, &["--vocab", "vocab"]].concat();
+        assert_eq!(project.notes(&described), BTreeSet::new(), "{flags:?}");
+    }
+}
