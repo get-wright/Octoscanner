@@ -1753,7 +1753,17 @@ fn compile_pattern_scalar(
     for &lang in ctx.languages {
         match ctx.host.parse_pattern(lang, raw) {
             Ok(mut parsed) => {
-                lift_string_metavariables(&mut parsed);
+                if let Err((name, kind)) = lift_string_metavariables(&mut parsed) {
+                    let start = raw.find(&name).unwrap_or(0);
+                    let span = ByteSpan::new(start as u32, (start + name.len()) as u32);
+                    ctx.push_error(
+                        RuleConfigErrorCode::PatternParse,
+                        ctx.index.location_in_scalar(value_node.span, raw, span),
+                        Some(name.clone()),
+                        format!("failed to parse {lang} pattern: {kind} metavariable `{name}` is not supported in this profile"),
+                    );
+                    return None;
+                }
                 if let Some(literal) = find_regex_string(&parsed.ast) {
                     let start = raw.find(literal).unwrap_or(0);
                     let span = ByteSpan::new(start as u32, (start + literal.len()) as u32);

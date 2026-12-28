@@ -123,8 +123,11 @@ pub(crate) fn is_fstring_text(ast: &NormalizedAst, id: AstNodeId) -> bool {
 }
 
 /// Turns every `"$NAME"` literal of a freshly parsed pattern, and every `$NAME` that is a text of
-/// an f-string, into a hole that binds the content of a string to `$NAME`.
-pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) {
+/// an f-string, into a hole that binds the content of a string to `$NAME`. Fails with a `$_NAME` or
+/// `$...NAME` there, and what the parser calls it where it refuses it in code.
+pub(crate) fn lift_string_metavariables(
+    pattern: &mut ParsedPattern,
+) -> Result<(), (String, &'static str)> {
     for index in 0..pattern.ast.nodes.len() {
         let id = AstNodeId(index as u32);
         let node = *pattern.ast.node(id);
@@ -142,9 +145,20 @@ pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) {
                 _ => None,
             })
         };
-        let Some(name) = body.filter(|body| is_metavariable(body)) else {
+        let Some(name) = body else {
             continue;
         };
+        if name.strip_prefix("$_").is_some_and(is_name_rest) {
+            return Err((name, "anonymous or underscore-prefixed"));
+        }
+        if let Some(rest) = name.strip_prefix("$...")
+            && is_metavariable(&format!("${rest}"))
+        {
+            return Err((name, "ellipsis"));
+        }
+        if !is_metavariable(&name) {
+            continue;
+        }
         let hole = pattern.holes.len() as u32;
         let span: ByteSpan = node.span;
         pattern.holes.push(PatternHole {
@@ -160,15 +174,18 @@ pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) {
             pattern.bound_metavars.push(name);
         }
     }
+    Ok(())
 }
 
 fn is_metavariable(text: &str) -> bool {
     text.strip_prefix('$').is_some_and(|name| {
-        name.starts_with(|c: char| c.is_ascii_uppercase())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        name.starts_with(|c: char| c.is_ascii_uppercase()) && is_name_rest(name)
     })
+}
+
+fn is_name_rest(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// The `"..."` literal, with the pattern's own prefix, that a [`HoleKind::StringContent`] hole

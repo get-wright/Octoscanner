@@ -236,6 +236,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 
 - Text the language parser rejects, including these forms, some of which Semgrep accepts: `<... ...>`; Go type declarations, `switch $X { ... }`, `select { ... }` and function literals with an unparenthesized result; `...` inside a `case` of a C or C++ `switch`, `{...}` initializers, compound literals and `enum` bodies.
 - `...` as lambda parameters, a case pattern, the members of an aggregate type, or a Go function name.
+- `$_`, `$_NAME` and `$...NAME`, in code, as a whole string or as a text of an f-string.
 
 `E_FOCUS_UNBOUND` covers a focus on a metavariable that a positive term does not bind, C++ template arguments included. A formula instead of a pattern in `pattern-inside` is `E_RULE_SHAPE`. So is `constant-propagation` in a `metavariable-regex`. `E_RULE_SHAPE`, `E_DUPLICATE_RULE_ID` and `E_UNSUPPORTED_OPTION` are as described above.
 

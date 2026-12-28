@@ -336,6 +336,32 @@ fn rejects_python_forms_that_have_no_meaning() {
 }
 
 #[test]
+fn rejects_anonymous_and_ellipsis_metavariables_as_strings() {
+    let code = octo_core::RuleConfigErrorCode::PatternParse;
+    // A whole string or a text of an f-string: the same names are refused as in code.
+    let python = [
+        r#"f("$_")"#,
+        r#"f("$_A")"#,
+        r#"f("$...A")"#,
+        r#"f"$_{...}...""#,
+        r#"f"...{$X}$...A""#,
+    ];
+    assert_rejected("python", code, &python);
+    for language in ["go", "c", "cpp"] {
+        assert_rejected(language, code, &[r#"f("$_")"#, r#"f("$...A")"#]);
+    }
+    // Inside a longer text it is text.
+    for pattern in [
+        r#"f("a $_")"#,
+        r#"f("$...")"#,
+        r#"f("$_a")"#,
+        r#"f"$... {$X}""#,
+    ] {
+        compile_pattern("python", pattern).expect(pattern);
+    }
+}
+
+#[test]
 fn rejects_forms_this_profile_cannot_match() {
     let code = octo_core::RuleConfigErrorCode::UnsupportedOperator;
     for language in ["python", "go", "c", "cpp"] {
