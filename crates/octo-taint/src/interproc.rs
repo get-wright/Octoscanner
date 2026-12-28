@@ -2292,7 +2292,7 @@ pub struct IncrementalRuleCache {
     prev_is_cyclic: BTreeMap<(FileId, CallableId), bool>,
     lost: LostTaintMemo,
     /// The packages of entries that the scan held.
-    held_packages: BTreeSet<String>,
+    held_packages: BTreeSet<(String, Option<String>)>,
 }
 
 impl IncrementalRuleCache {
@@ -2786,9 +2786,11 @@ pub fn solve_taint_flows_incremental(
 
     // A module that comes or goes may take the package of an entry into the scan, or out of it,
     // and that changes what its calls do but not how they resolve.
-    let held = library_models.packages();
-    let held = held.filter(|package| model.own_packages.holds(package));
-    let held: BTreeSet<String> = held.map(String::from).collect();
+    let held = library_models.packages().flat_map(|package| {
+        let holders = model.own_packages.holders(package);
+        holders.map(move |holder| (package.to_string(), holder.map(String::from)))
+    });
+    let held: BTreeSet<_> = held.collect();
     if cache.initialized && cache.held_packages != held {
         cache.forget_solve();
         cache.lost = LostTaintMemo::default();

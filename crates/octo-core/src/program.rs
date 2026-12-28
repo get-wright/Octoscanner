@@ -227,13 +227,43 @@ pub struct ProgramModel {
 /// The packages and modules that the scan holds. An entry of a vocab for one of them does not
 /// count: their source says what they do.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct OwnPackages(pub BTreeSet<String>);
+pub struct OwnPackages {
+    /// Those with these names, whichever file imports them.
+    pub names: BTreeSet<String>,
+    /// The folder of each file of Python, as `a/b/`.
+    pub folders: BTreeMap<FileId, String>,
+    /// Each file of Python without its ending, and each folder around one.
+    pub paths: BTreeSet<String>,
+}
 
 impl OwnPackages {
-    /// Whether the scan holds `package`, or a module that it is in.
-    pub fn holds(&self, package: &str) -> bool {
+    /// Whether the scan holds `package` for `file`.
+    pub fn holds(&self, package: &str, file: FileId) -> bool {
+        // Only Python has modules inside modules, and takes what is beside a file for one.
+        let Some(folder) = self.folders.get(&file) else {
+            return self.names.contains(package);
+        };
+        let first = package.split('.').next().unwrap_or(package);
+        self.is_named(package) || self.paths.contains(&[folder, first].concat())
+    }
+
+    fn is_named(&self, package: &str) -> bool {
         let mut around = package.match_indices('.').map(|(at, _)| &package[..at]);
-        self.0.contains(package) || around.any(|outer| self.0.contains(outer))
+        self.names.contains(package) || around.any(|outer| self.names.contains(outer))
+    }
+
+    /// All that makes the scan hold `package` for some file: `None` if it does by name, and the
+    /// folders where something is beside their files.
+    pub fn holders<'a>(&'a self, package: &'a str) -> impl Iterator<Item = Option<&'a str>> {
+        let first = package.split('.').next().unwrap_or(package);
+        let beside = self.paths.iter().filter_map(move |path| {
+            let (folder, name) = path.split_at(path.rfind('/').map_or(0, |at| at + 1));
+            (name == first).then_some(Some(folder))
+        });
+        self.is_named(package)
+            .then_some(None)
+            .into_iter()
+            .chain(beside)
     }
 }
 

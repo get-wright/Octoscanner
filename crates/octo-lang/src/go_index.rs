@@ -2174,7 +2174,7 @@ pub fn build_go_program_model_from_summaries(
                 &mut probed_missing,
             ) {
                 ImportResolveResult::Local(target_dir) => {
-                    model.own_packages.0.insert(imp.path.clone());
+                    model.own_packages.names.insert(imp.path.clone());
                     match &imp.alias {
                         GoImportAlias::Default => {
                             let qual = pkg_names
@@ -2325,7 +2325,7 @@ pub fn build_go_program_model_from_summaries(
 
             let own = &model.own_packages;
             let explained = call.explained_by.as_deref();
-            let is_explained = explained.is_some_and(|package| !own.holds(package))
+            let is_explained = explained.is_some_and(|package| !own.holds(package, s.file_id))
                 && matches!(raw_resolution, CallResolution::Unresolved(_));
             if let Some(code) = diag.filter(|_| !is_explained) {
                 incomplete_set.insert(IncompleteSiteKey::new(

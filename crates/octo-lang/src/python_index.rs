@@ -2634,7 +2634,7 @@ fn report(call: &PyCallHint, code: IncompleteCode, resolver: &mut PyResolver<'_>
     // A call that an entry of the vocab explains is no call that could not be resolved.
     let own = &resolver.modules.own;
     let explained = call.explained_by.as_deref();
-    let is_explained = explained.is_some_and(|package| !own.holds(package));
+    let is_explained = explained.is_some_and(|package| !own.holds(package, call.origin.file));
     if is_explained && code != IncompleteCode::PolymorphicTargetBudgetExceeded {
         return;
     }

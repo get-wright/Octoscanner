@@ -61,7 +61,7 @@ pub(crate) struct PythonModules {
     roots: Vec<PythonRoot>,
     by_name: FxHashMap<String, Vec<Entry>>,
     places: FxHashMap<FileId, ModulePlace>,
-    /// The names that a file of the scan has under a root.
+    /// What the scan holds, for the entries of a vocab.
     pub(crate) own: OwnPackages,
 }
 
@@ -96,6 +96,12 @@ impl PythonModules {
 
     /// `around` are the roots `file` is under.
     fn add(&mut self, rel_path: &str, file: FileId, around: &[usize]) {
+        let folder = &rel_path[..rel_path.rfind('/').map_or(0, |at| at + 1)];
+        self.own.folders.insert(file, folder.into());
+        let stem = rel_path.rsplit_once('.').map_or(rel_path, |(stem, _)| stem);
+        let ends = stem.match_indices('/').map(|(at, _)| at);
+        let paths = ends.chain([stem.len()]).map(|end| stem[..end].to_string());
+        self.own.paths.extend(paths);
         let mut place = None;
         for &root in around {
             let Some((name, is_package)) = path_to_module_name(rel_path, &self.roots[root].dir)
@@ -130,7 +136,7 @@ impl PythonModules {
             return;
         }
         if file.is_some() {
-            self.own.0.insert(name.into());
+            self.own.names.insert(name.into());
         }
         let entry = Entry {
             root,
