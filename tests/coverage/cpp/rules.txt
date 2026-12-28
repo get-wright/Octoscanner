@@ -1313,6 +1313,19 @@ class D1 : public argv {};
 class D2 : argv {};
 enum class argv { A };
 enum E { argv };
+enum F { aa, argv };
+union argv u;
+union argv { int a; };
+enum argv e;
+class argv *p;
+class argv;
+using namespace argv;
+using argv::m;
+typename argv::x y;
+extern "C" { argv q; }
+template class argv<int>;
+template <class... argv> struct P {};
+int *const argv2 = 0, *const argv;
 template <typename argv> void t1() {}
 template <class argv> struct S1 {};
 template <int argv> void t2() {}
@@ -1335,6 +1348,7 @@ struct L { static int argv; };
 auto g4() -> argv;
 void f() {
     Z argv;
+    argv a(1);
     [argv]() {};
     [&argv]() {};
     [](int argv) {};

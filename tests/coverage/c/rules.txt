@@ -1109,6 +1109,8 @@ int x = argv; //~ report
 int a[argv]; //~ report
 enum E { C = argv }; //~ report
 struct S { int x : argv; };  //~ report
+struct B { int argv : 1; }; //~ report
+int y = sizeof(int[argv]); //~ report
 struct S s = { .x = argv }; //~ report
 void f(void) {
     argv; //~ report
@@ -1185,6 +1187,10 @@ static int argv;
 struct T { int argv; };
 struct U { int *argv; int argv[2]; };
 struct S s = { .argv = 1 };
+struct O o = { .argv.x = 1, .y.argv = 2 };
+enum F2 { aa, argv };
+int *const argv;
+int (*const argv)(int);
 int a[] = { [argv] = 1 };
 void f(void) {
     x.argv;

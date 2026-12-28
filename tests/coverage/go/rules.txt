@@ -2661,6 +2661,12 @@ func asserted(argv any) int {
 	return argv.(int) //~ report
 }
 
+func sized(x []int) {
+	var buf [argv]byte     //~ report
+	_ = T{argv}            //~ report
+	_ = []T{{argv, 1}}     //~ report
+}
+
 === rule-name-of-a-type
 --- rule
 pattern: argv
@@ -2694,6 +2700,18 @@ func f(x any) {
 }
 
 func g() argv { return T5{} }
+
+var b [3]argv
+
+type S struct {
+	x argv.T
+	y []argv.T
+}
+
+func h(p unsafe.Pointer) {
+	_ = (*struct{ argv int })(p)
+	_ = f[struct{ argv, b int }](p)
+}
 
 === rule-name-of-a-member
 --- rule
@@ -2797,6 +2815,7 @@ type argv interface{ m() }
 type T1 struct{ argv } //~ report
 type I interface {
 	argv //~ report
+	m()
 }
 
 === rule-string-where-it-is-a-value
