@@ -64,7 +64,7 @@ An entry holds for every rule, however the function is imported: `import customl
 `from customlib import count as n`, a Go package alias, or a dot import if only one package is
 imported that way. Not followed yet: a module of your project that passes the function on. After
 `from customlib import count` in `util.py`, the entry does not count for `from util import count`.
-In Go, a package whose name is not what its path ends in (leaving out a version and `go-`) is
+In Go, a package whose name is not what its path ends in (leaving out a version, `go-` and `-go`) is
 found only under an alias.
 
 - Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
