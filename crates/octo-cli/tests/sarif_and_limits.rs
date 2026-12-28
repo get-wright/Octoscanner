@@ -1005,6 +1005,36 @@ fn short_help_leaves_out_the_expert_limits() {
 }
 
 #[test]
+fn watch_accepts_strict_complete_without_listing_it() {
+    let dir = TempDir::new("watch_strict");
+    let rule = dir.write(
+        "rule.yaml",
+        "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: ERROR\n    pattern: sink(...)\n",
+    );
+    let target = dir.write("a.py", "sink(1)\n");
+    let run = |args: &[&str]| {
+        let mut command = Command::new(bin());
+        command.arg("watch").args(args);
+        command.arg("--rules").arg(&rule).arg(&target);
+        command.output().unwrap()
+    };
+    let help = String::from_utf8(run(&["--help"]).stdout).unwrap();
+    assert!(!help.contains("--strict-complete"), "{help}");
+    assert!(help.contains("--report-lost-taint"), "{help}");
+    let strict = run(&["--timeout", "0.2", "--format", "json", "--strict-complete"]);
+    let report = run(&[
+        "--timeout",
+        "0.2",
+        "--format",
+        "json",
+        "--report-lost-taint",
+    ]);
+    assert_eq!(strict.status.code(), Some(0));
+    assert!(!strict.stdout.is_empty());
+    assert_eq!(strict.stdout, report.stdout);
+}
+
+#[test]
 fn every_limit_rejects_zero() {
     let dir = TempDir::new("zero_limits");
     let rule = dir.write(
