@@ -31,6 +31,21 @@ pub(crate) fn written_through(
     }
 }
 
+/// The elements on the way to the place `id` with their indexes, the innermost first: `a[i]` and
+/// `a[i].b[j]` of the latter.
+pub(crate) fn indexes_on_the_way(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+) -> Vec<(AstNodeId, AstNodeId)> {
+    let path = std::iter::successors(Some(id), |&node| chain_base(ast, node));
+    let elements = path.filter(|&node| ast.node(node).kind == AstNodeKind::Subscript);
+    let mut found: Vec<_> = elements
+        .filter_map(|element| Some((element, *ast.child_ids(element).get(1)?)))
+        .collect();
+    found.reverse();
+    found
+}
+
 /// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::nesting`], [`FunctionCfg::unfollowed`],
 /// [`FunctionCfg::whole_args`] and, for every chain read by `cfgs`,
 /// [`FunctionCfg::chain_bases`]. Adds to the instructions what calls leave behind

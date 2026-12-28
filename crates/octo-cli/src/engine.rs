@@ -441,6 +441,8 @@ pub struct EngineConfig {
     pub max_syntax_nodes: u32,
     pub max_match_states: u64,
     pub max_cfg_iters: u32,
+    /// Not an option of the program: only tests set another limit than the default.
+    pub max_function_memory: usize,
     pub max_scc_rounds: u32,
     pub max_shape_depth: u32,
     pub max_polymorphic_targets: u32,
@@ -471,6 +473,7 @@ impl Default for EngineConfig {
             max_syntax_nodes: limits::MAX_SYNTAX_NODES,
             max_match_states: limits::MAX_MATCH_STATES,
             max_cfg_iters: limits::MAX_CFG_ITERS,
+            max_function_memory: limits::MAX_FUNCTION_MEMORY,
             max_scc_rounds: limits::MAX_SCC_ROUNDS,
             max_shape_depth: limits::MAX_SHAPE_DEPTH,
             max_polymorphic_targets: limits::MAX_POLYMORPHIC_TARGETS,
@@ -1845,6 +1848,7 @@ impl WorkspaceEngine {
         let taint_limits = TaintLimits {
             find_lost_taint: self.config.report_lost_taint || self.config.strict_complete,
             max_cfg_iters: self.config.max_cfg_iters,
+            max_function_memory: self.config.max_function_memory,
             max_scc_rounds: self.config.max_scc_rounds,
             max_shape_depth: self.config.max_shape_depth,
             max_polymorphic_targets: self.config.max_polymorphic_targets,

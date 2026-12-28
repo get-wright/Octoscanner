@@ -5,7 +5,8 @@
 //! the statements are followed in order, so `f = None` after `from a import f` ends the import,
 //! while an import in one branch leaves a name that may be either. A function body runs later:
 //! it sees the module as it is in the end, and every value the functions around it ever give a
-//! name.
+//! name. One that a call may have run while the module loads also gets, beside that, what a name
+//! of the module was before a statement replaced it.
 //!
 //! The same walk finds where a parameter may still have the default value it is defined with. An
 //! inner function cannot find that where it was replaced before the function was created.
@@ -13,7 +14,8 @@
 use crate::ParseLimits;
 use crate::chain::subtree;
 use crate::names::{
-    Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, OfClass, ResolvedNames, Star,
+    Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, OfClass, OlderName, ResolvedNames,
+    Star,
 };
 use crate::python_cfg::{assigns, is_annotation, is_filled_literal};
 use crate::python_index::{
@@ -25,6 +27,7 @@ use octo_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -237,6 +240,13 @@ impl Binding<'_> {
     }
 }
 
+/// What a name of the module was until a statement replaced it.
+struct Older {
+    /// How many functions of `later` a call may have run by then.
+    functions: usize,
+    was: Values,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum ScopeKind {
     Module,
@@ -408,6 +418,14 @@ struct Resolver<'a> {
     scopes: Vec<Scope>,
     /// Functions to follow when the module's own statements are done.
     later: Vec<Later<'a>>,
+    /// While the module's own statements are followed, how many functions of `later` there were
+    /// at its last call.
+    functions_at_call: usize,
+    /// What names of the module were until a statement replaced them after such a call, in the
+    /// order of the statements. After the module, each has what all later ones have as well.
+    older: FxHashMap<usize, Vec<Older>>,
+    /// The function of `later` that is being followed.
+    following: Option<usize>,
     names: ImportedNamesBuilder,
     uses: BTreeMap<Arc<Meaning>, BTreeSet<Box<str>>>,
     meanings: Meanings,
@@ -436,6 +454,9 @@ pub(crate) fn resolve(
         statements: FxHashMap::default(),
         scopes: Vec::new(),
         later: Vec::new(),
+        functions_at_call: 0,
+        older: FxHashMap::default(),
+        following: None,
         names: ImportedNamesBuilder::default(),
         uses: BTreeMap::new(),
         meanings: Meanings::default(),
@@ -461,8 +482,14 @@ pub(crate) fn resolve(
         let names = 0..resolver.tracked.len();
         let held = names.filter_map(|at| resolver.held_as(at, resolver.lookup(at)));
         resolver.meanings.of_module = held.collect();
-        for function in std::mem::take(&mut resolver.later) {
+        for older in resolver.older.values_mut() {
+            for next in (1..older.len()).rev() {
+                older[next - 1].was = older[next - 1].was.join(older[next].was);
+            }
+        }
+        for (number, function) in std::mem::take(&mut resolver.later).into_iter().enumerate() {
             resolver.scopes.truncate(1);
+            resolver.following = Some(number);
             resolver.scopes.extend(function.around);
             resolver.walk_body(&function.body, &function.parameters);
             resolver.free_numbers(0);
@@ -1116,6 +1143,18 @@ impl<'a> Resolver<'a> {
         None
     }
 
+    /// What the name of the module `at` also was when the function that is followed may have run.
+    fn older(&self, at: usize) -> Option<Values> {
+        let number = self.following?;
+        let older = self.older.get(&at)?;
+        self.find(at)
+            .filter(|(scope, _)| scope.kind == ScopeKind::Module)?;
+        // The function must have been there at the call.
+        let first = older.partition_point(|older| older.functions <= number);
+        let was = older.get(first)?.was.bound();
+        was.is_bound().then_some(was)
+    }
+
     /// Whether the name that `binding` binds may be that import already, perhaps in another
     /// spelling: `from a import b` and `import a.b as b`.
     fn may_be_already(&self, binding: &Binding<'a>) -> bool {
@@ -1135,8 +1174,41 @@ impl<'a> Resolver<'a> {
     fn bind_all(&mut self, bindings: &[Binding<'a>]) {
         for binding in bindings {
             if let Some(change) = self.change(binding) {
-                self.scope().now.change(change, |_, after| after);
+                self.replace(change);
             }
+        }
+    }
+
+    /// Makes `change` in the scope, and keeps what a function may have seen before it.
+    fn replace(&mut self, change: Change) {
+        self.keep_older(match change {
+            Change::Name(at, _) => at..at + 1,
+            // An `import *` may replace any name.
+            Change::Star(_) => 0..self.tracked.len(),
+        });
+        self.scope().now.change(change, |_, after| after);
+    }
+
+    /// Called before the module no longer has what these names are now.
+    fn keep_older(&mut self, names: Range<usize>) {
+        if self.scopes.len() > 1 {
+            return;
+        }
+        for at in names {
+            self.keep(at, self.scopes[0].now.get(at));
+        }
+    }
+
+    /// Keeps `was` as what the name `at` of the module was, if a function may have seen it.
+    fn keep(&mut self, at: usize, was: Values) {
+        let functions = self.functions_at_call;
+        if self.scopes.len() > 1 || functions == 0 {
+            return;
+        }
+        let older = self.older.entry(at).or_default();
+        match older.last_mut() {
+            Some(last) if last.functions == functions => last.was = last.was.join(was),
+            _ => older.push(Older { functions, was }),
         }
     }
 
@@ -1180,6 +1252,25 @@ impl<'a> Resolver<'a> {
         let children = ast.child_ids(id);
         match node.kind {
             AstNodeKind::Identifier => self.use_name(id),
+            // A function of the module may run here.
+            AstNodeKind::Call => {
+                self.walk_all(children);
+                self.functions_at_call = self.later.len();
+            }
+            // A decorator is called without a `Call`, after the function or class is made and
+            // before its name is bound.
+            AstNodeKind::Decorated => {
+                let name = children
+                    .last()
+                    .and_then(|&made| ast.child_ids(made).first());
+                let at = name.and_then(|&name| self.index.get(ast.node_text(name)).copied());
+                let before = at.map(|at| (at, self.scope().now.get(at)));
+                self.walk_all(children);
+                self.functions_at_call = self.later.len();
+                if let Some((at, was)) = before {
+                    self.keep(at, was);
+                }
+            }
             // Only what an attribute is read from is a name here.
             AstNodeKind::Attribute => self.walk_all(children.get(..1).unwrap_or_default()),
             AstNodeKind::KeywordArg => {
@@ -1202,6 +1293,10 @@ impl<'a> Resolver<'a> {
                 );
                 if node.kind != AstNodeKind::ControlJump {
                     self.walk_all(children);
+                }
+                if node.kind == AstNodeKind::Raise {
+                    // What a function that was called on this way saw is lost with it.
+                    self.keep_older(0..self.tracked.len());
                 }
                 if ends {
                     // Nothing after this in the block runs, so it adds nothing where paths meet.
@@ -1254,7 +1349,7 @@ impl<'a> Resolver<'a> {
                 };
                 for name in names {
                     if let Some(Change::Name(at, _)) = self.change(&name) {
-                        self.scope().now.set(at, gone);
+                        self.replace(Change::Name(at, gone));
                     }
                 }
             }
@@ -1744,33 +1839,54 @@ impl<'a> Resolver<'a> {
             self.meanings.values.insert(id, held);
         }
         let meaning = self.meaning(at, values);
+        if let Some(was) = self.older(at).filter(|&was| was != values) {
+            self.use_older(id, at, was, &meaning);
+        }
         if meaning.imports.is_empty() {
             return;
         }
         let known = self.uses.get_key_value(&meaning);
         let meaning = &known.map_or_else(|| Arc::new(meaning), |(known, _)| Arc::clone(known));
         self.meanings.imports.insert(id, Arc::clone(meaning));
-        for name in meaning.names(self.targets, name_alone) {
-            let name = self.names.intern(&name);
-            self.names.insert(id, name);
-        }
-        // `name.a.b`: a module of the project may pass on what it imported.
+        self.publish(id, meaning, None);
+    }
+
+    /// Publishes what `meaning` names at the name `id` and at what is read from it: in
+    /// `name.a.b`, a module of the project may pass on what it imported. With `beside`, `meaning`
+    /// is what the name also was, and only what `beside` does not give at a place is added there.
+    fn publish(&mut self, id: AstNodeId, meaning: &Arc<Meaning>, beside: Option<&Meaning>) {
+        let (ast, targets) = (self.ast, self.targets);
         let mut attributes = String::new();
-        let mut inner = id;
-        while let Some(outer) = ast.node(inner).parent
-            && ast.node(outer).kind == AstNodeKind::Attribute
-            && let [base, attribute] = *ast.child_ids(outer)
-            && base == inner
-        {
-            if !attributes.is_empty() {
-                attributes.push('.');
+        let mut node = id;
+        loop {
+            let names_of = |of: &Meaning| match attributes.as_str() {
+                "" => of.names(targets, name_alone),
+                attributes => targets.get(of, attributes).unwrap_or_default().to_vec(),
+            };
+            let known = beside.map(names_of).unwrap_or_default();
+            for mut name in names_of(meaning) {
+                if known.iter().any(|known| known.text == name.text) {
+                    continue;
+                }
+                // It may be what the name is at the end instead, so it makes nothing sure.
+                name.or_own |= beside.is_some();
+                let name = self.names.intern(&name);
+                self.names.insert(node, name);
             }
-            attributes.push_str(ast.node_text(attribute));
-            for name in self.targets.get(meaning, &attributes).unwrap_or_default() {
-                let name = self.names.intern(name);
-                self.names.insert(outer, name);
+            let outer = ast.node(node).parent;
+            if let Some(outer) = outer
+                && ast.node(outer).kind == AstNodeKind::Attribute
+                && let [base, attribute] = *ast.child_ids(outer)
+                && base == node
+            {
+                if !attributes.is_empty() {
+                    attributes.push('.');
+                }
+                attributes.push_str(ast.node_text(attribute));
+                node = outer;
+            } else {
+                break;
             }
-            inner = outer;
         }
         if !self.uses.contains_key(meaning) {
             self.uses.insert(Arc::clone(meaning), BTreeSet::new());
@@ -1780,6 +1896,20 @@ impl<'a> Resolver<'a> {
         {
             known.insert(attributes.into());
         }
+    }
+
+    /// Records what the name at `id` also was, beside what it `is`.
+    fn use_older(&mut self, id: AstNodeId, at: usize, was: Values, is: &Meaning) {
+        let meaning = self.meaning(at, was);
+        let meaning = (!meaning.imports.is_empty()).then(|| Arc::new(meaning));
+        if let Some(meaning) = &meaning {
+            self.publish(id, meaning, Some(is));
+        }
+        let held = self.held_by(at, was).unwrap_or_else(|| Held {
+            values: Vec::new(),
+            other: was.named & OTHER != 0,
+        });
+        self.meanings.older.insert(id, OlderName { meaning, held });
     }
 
     /// Which values the name `at` may hold; `None` if it holds none that is written as a name.

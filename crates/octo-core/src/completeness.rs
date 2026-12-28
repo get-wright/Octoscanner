@@ -46,6 +46,7 @@ pub enum IncompleteCode {
     SyntaxNodeBudgetExceeded,
     MatchStateBudgetExceeded,
     LocalFixpointBudgetExceeded,
+    FunctionMemoryBudgetExceeded,
     SccFixpointBudgetExceeded,
     ShapeDepthBudgetExceeded,
     PolymorphicTargetBudgetExceeded,
@@ -77,6 +78,7 @@ impl IncompleteCode {
             | Self::SyntaxNodeBudgetExceeded
             | Self::MatchStateBudgetExceeded
             | Self::LocalFixpointBudgetExceeded
+            | Self::FunctionMemoryBudgetExceeded
             | Self::SccFixpointBudgetExceeded
             | Self::ShapeDepthBudgetExceeded
             | Self::PolymorphicTargetBudgetExceeded
@@ -108,6 +110,7 @@ impl IncompleteCode {
             Self::SyntaxNodeBudgetExceeded => "SYNTAX_NODE_BUDGET_EXCEEDED",
             Self::MatchStateBudgetExceeded => "MATCH_STATE_BUDGET_EXCEEDED",
             Self::LocalFixpointBudgetExceeded => "LOCAL_FIXPOINT_BUDGET_EXCEEDED",
+            Self::FunctionMemoryBudgetExceeded => "FUNCTION_MEMORY_BUDGET_EXCEEDED",
             Self::SccFixpointBudgetExceeded => "SCC_FIXPOINT_BUDGET_EXCEEDED",
             Self::ShapeDepthBudgetExceeded => "SHAPE_DEPTH_BUDGET_EXCEEDED",
             Self::PolymorphicTargetBudgetExceeded => "POLYMORPHIC_TARGET_BUDGET_EXCEEDED",
@@ -140,6 +143,9 @@ impl IncompleteCode {
             Self::LocalFixpointBudgetExceeded => {
                 "intraprocedural taint CFG iteration budget exceeded"
             }
+            Self::FunctionMemoryBudgetExceeded => {
+                "taint analysis of a function ended early because it needs too much memory; findings and notes in it and its callers may be missing; split the function or exclude the file (--verbose-incomplete shows where)"
+            }
             Self::SccFixpointBudgetExceeded => "interprocedural SCC round budget exceeded",
             Self::ShapeDepthBudgetExceeded => "taint path depth or count limit exceeded (folded)",
             Self::PolymorphicTargetBudgetExceeded => "polymorphic call target limit exceeded",
@@ -148,7 +154,7 @@ impl IncompleteCode {
                 "an imported name may stand for more names than are followed"
             }
             Self::PreprocBudgetExceeded => {
-                "preprocessor macro recursion or expansion budget exceeded"
+                "preprocessor budget exceeded (macro recursion or expansion, or depth of an #if condition)"
             }
             Self::BuildMetadataError => "failed to load or parse project build metadata",
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",

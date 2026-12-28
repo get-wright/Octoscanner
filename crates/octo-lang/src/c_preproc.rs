@@ -343,17 +343,17 @@ struct MacroTest<'t> {
 }
 
 /// The macro that alone decides the condition of a directive, if there is one.
-fn tested_macro<'t>(directive: &str, args: &'t [PpToken]) -> Option<MacroTest<'t>> {
+fn tested_macro<'t>(directive: &str, mut args: &'t [PpToken]) -> Option<MacroTest<'t>> {
+    // Each `!` in front turns the test around.
+    let mut is_negated = false;
+    while let ("if" | "elif", [not, rest @ ..]) = (directive, args)
+        && not.text == "!"
+    {
+        (is_negated, args) = (!is_negated, rest);
+    }
     let (name, defined) = match (directive, args) {
         ("ifdef", [name, ..]) => (name, true),
         ("ifndef", [name, ..]) => (name, false),
-        ("if" | "elif", [not, rest @ ..]) if not.text == "!" => {
-            let test = tested_macro(directive, rest)?;
-            return Some(MacroTest {
-                defined: !test.defined,
-                ..test
-            });
-        }
         ("if" | "elif", [def, name]) if def.text == "defined" => (name, true),
         ("if" | "elif", [def, open, name, _]) if def.text == "defined" && open.text == "(" => {
             (name, true)
@@ -362,7 +362,7 @@ fn tested_macro<'t>(directive: &str, args: &'t [PpToken]) -> Option<MacroTest<'t
     };
     (name.kind == TokKind::Ident).then_some(MacroTest {
         name: &name.text,
-        defined,
+        defined: defined != is_negated,
     })
 }
 
@@ -2189,8 +2189,15 @@ impl<'c> Preprocessor<'c> {
             tokens: &expanded,
             pos: 0,
             macros: &self.macros,
+            depth: 0,
+            too_deep: false,
         };
-        match parser.parse_ternary() {
+        let value = parser.parse_ternary();
+        if parser.too_deep {
+            self.record(origin, IncompleteCode::PreprocBudgetExceeded);
+            return CondVal::Unknown;
+        }
+        match value {
             IfVal::Known(0) => CondVal::False,
             IfVal::Known(_) => CondVal::True,
             IfVal::Unknown => CondVal::Unknown,
@@ -2915,11 +2922,19 @@ fn match_punct_len(text: &str) -> usize {
     text.chars().next().map_or(0, char::len_utf8)
 }
 
+/// How deeply a condition of `#if` is read: parentheses, prefix operators and `?:` within one
+/// another. A deeper one is not understood. C requires compilers to take 63 parentheses and C++
+/// recommends 256; gcc takes any number.
+const MAX_CONDITION_DEPTH: usize = 256;
+
 /// Tri-state integer constant expression evaluator for `#if` / `#elif`.
 struct IfExprParser<'a> {
     tokens: &'a [PpToken],
     pos: usize,
     macros: &'a MacroTable,
+    depth: usize,
+    /// The condition goes deeper than `MAX_CONDITION_DEPTH`, and so was not read to its end.
+    too_deep: bool,
 }
 
 impl<'a> IfExprParser<'a> {
@@ -2931,15 +2946,29 @@ impl<'a> IfExprParser<'a> {
         self.tokens.get(self.pos)
     }
 
+    /// Runs `parse` one level further in. Past the last level the rest of the condition is given up,
+    /// which ends the walk.
+    fn deeper(&mut self, parse: fn(&mut Self) -> IfVal) -> IfVal {
+        if self.depth == MAX_CONDITION_DEPTH {
+            self.too_deep = true;
+            self.pos = self.tokens.len();
+            return IfVal::Unknown;
+        }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
+    }
+
     fn parse_ternary(&mut self) -> IfVal {
         let cond = self.parse_binary(1);
         if self.peek() == Some("?") {
             self.pos += 1;
-            let tval = self.parse_ternary();
+            let tval = self.deeper(Self::parse_ternary);
             if self.peek() == Some(":") {
                 self.pos += 1;
             }
-            let fval = self.parse_ternary();
+            let fval = self.deeper(Self::parse_ternary);
             match cond {
                 IfVal::Known(c) if c != 0 => tval,
                 IfVal::Known(_) => fval,
@@ -2973,19 +3002,19 @@ impl<'a> IfExprParser<'a> {
         match self.peek() {
             Some("!") => {
                 self.pos += 1;
-                self.parse_unary().map(|a| i64::from(a == 0))
+                self.deeper(Self::parse_unary).map(|a| i64::from(a == 0))
             }
             Some("~") => {
                 self.pos += 1;
-                self.parse_unary().map(|a| !a)
+                self.deeper(Self::parse_unary).map(|a| !a)
             }
             Some("-") => {
                 self.pos += 1;
-                self.parse_unary().map(i64::wrapping_neg)
+                self.deeper(Self::parse_unary).map(i64::wrapping_neg)
             }
             Some("+") => {
                 self.pos += 1;
-                self.parse_unary()
+                self.deeper(Self::parse_unary)
             }
             _ => self.parse_primary(),
         }
@@ -2997,7 +3026,7 @@ impl<'a> IfExprParser<'a> {
         };
         if tok.text == "(" {
             self.pos += 1;
-            let v = self.parse_ternary();
+            let v = self.deeper(Self::parse_ternary);
             if self.peek() == Some(")") {
                 self.pos += 1;
             }

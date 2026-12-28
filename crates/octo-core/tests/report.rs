@@ -667,3 +667,88 @@ fn cross_file_dedup_is_arrival_order_independent_and_preserves_distinct_sources(
     // Second source retains its intermediate `hop2` step.
     assert_eq!(r1.findings[1].trace.len(), 3);
 }
+
+fn step(kind: TraceStepKind, file: &str, at: u32) -> RawTraceStep {
+    RawTraceStep {
+        kind,
+        file: FileId(u32::from(file != "a.py")),
+        rel_path: file.to_string(),
+        span: ByteSpan::new(at, at + 1),
+        message: String::new(),
+    }
+}
+
+/// The trace of the one finding that flows into one sink of `a.py` are merged into, as
+/// `(kind, file, start)`.
+fn merged_trace(flows: Vec<Vec<RawTraceStep>>) -> Vec<(TraceStepKind, String, u32)> {
+    let flows = flows.into_iter().map(|trace| RawFinding {
+        rule_id: RuleId(0),
+        rule_name: "r-alpha".to_string(),
+        severity: Severity::Error,
+        message: "m".to_string(),
+        file: FileId(0),
+        rel_path: "a.py".to_string(),
+        span: ByteSpan::new(0, 1),
+        trace,
+    });
+    let report = build_scan_report(
+        sample_header(),
+        flows.collect(),
+        vec![],
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+    );
+    assert_eq!(report.findings.len(), 1);
+    let steps = report.findings[0].trace.iter();
+    steps
+        .map(|s| (s.kind, s.file.clone(), s.start_byte))
+        .collect()
+}
+
+#[test]
+fn flows_that_share_a_sink_keep_every_step_once() {
+    use TraceStepKind::{Propagation, Sink, Source};
+    // Each flow has a source of its own, and shares a step with each of its neighbors.
+    let flows = (0..100).map(|i| {
+        vec![
+            step(Source, "a.py", 1000 + i),
+            step(Propagation, "a.py", 2000 + i),
+            step(Propagation, "a.py", 2001 + i),
+            step(Sink, "a.py", 0),
+        ]
+    });
+
+    let sources = (1000..1100).map(|at| (Source, "a.py".to_string(), at));
+    let between = (2000..2101).map(|at| (Propagation, "a.py".to_string(), at));
+    let expected: Vec<_> = sources
+        .chain(between)
+        .chain([(Sink, "a.py".to_string(), 0)])
+        .collect();
+    assert_eq!(merged_trace(flows.collect()), expected);
+}
+
+#[test]
+fn flows_keep_the_steps_that_two_files_have_at_the_same_bytes() {
+    use TraceStepKind::{Propagation, Sink};
+    // Without a source, flows are merged by their sink although they cross files.
+    let flows = (1..=40).map(|i| {
+        vec![
+            step(Propagation, "a.py", 500),
+            step(Propagation, "b.py", 500),
+            step(Propagation, "a.py", 500 + i),
+            step(Propagation, "b.py", 500 + i),
+            step(Sink, "a.py", 0),
+        ]
+    });
+
+    let in_file = |file: &str| {
+        let file = file.to_string();
+        (500..=540).map(move |at| (Propagation, file.clone(), at))
+    };
+    let expected: Vec<_> = in_file("a.py")
+        .chain(in_file("b.py"))
+        .chain([(Sink, "a.py".to_string(), 0)])
+        .collect();
+    assert_eq!(merged_trace(flows.collect()), expected);
+}

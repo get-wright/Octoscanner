@@ -6,11 +6,11 @@ use crate::names::{
     same_import, text_matches,
 };
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
-    keywords_allow, literal_nodes_match, match_span, matched_declarator, metavariable_target,
-    statement_alternatives, string_content_matches, wildcard_container_matches,
-    written_around_children,
+    Gap, Shape, Step, align, align_loose, drop_shorter_sinks, has_statement_gap, hole_names,
+    identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
+    is_placeholder, is_searched, keywords_allow, literal_nodes_match, match_span,
+    matched_declarator, metavariable_target, shorter_chains, statement_alternatives,
+    string_content_matches, wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -552,12 +552,18 @@ impl<'a> RuleMatcher<'a> {
                 if pat.ast.op_text(pat_id) != self.ast.op_text(src_id) {
                     return Vec::new();
                 }
-                self.match_exact_children(
-                    pat,
-                    pat.ast.child_ids(pat_id),
-                    self.ast.child_ids(src_id),
-                    env,
-                )
+                let pk = pat.ast.child_ids(pat_id);
+                let mut hits = self.match_exact_children(pat, pk, self.ast.child_ids(src_id), env);
+                if hits.is_empty() {
+                    for shorter in shorter_chains(&pat.ast, pat_id, self.ast, src_id) {
+                        let sk = self.ast.child_ids(shorter);
+                        hits = self.match_exact_children(pat, pk, sk, env);
+                        if !hits.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                hits
             }
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
@@ -1066,6 +1072,7 @@ pub(crate) fn match_file_naive_with_control(
                 sanitizers,
                 sinks,
             } => {
+                let from = output.raw_taint_specs.len();
                 for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
                     // Each taint clause evaluates in its own independent binding environment.
                     let surely = clause.kind == TaintClauseKind::Sanitizer;
@@ -1076,21 +1083,18 @@ pub(crate) fn match_file_naive_with_control(
                     }
                     for hit in hits {
                         let report_span = hit.range();
+                        let captured = || hit.env.bindings.iter().map(|(_, bound)| bound.node);
                         let spec = RawSpecMatch {
                             rule_id: meta.id,
                             role: clause.kind,
                             exact: clause.exact,
                             ast_node: if clause.exact {
-                                matched_declarator(
-                                    ast,
-                                    hit.node,
-                                    hit.env.bindings.iter().map(|(_, bound)| bound.node),
-                                )
+                                matched_declarator(ast, hit.node, captured())
                             } else {
                                 hit.node
                             },
                             match_span: hit.span,
-                            focus: hit.focus,
+                            focus: hit.clause_focus(ast, clause.kind, captured()),
                             report_span,
                         };
                         if seen_specs.insert(spec) {
@@ -1101,6 +1105,7 @@ pub(crate) fn match_file_naive_with_control(
                         break;
                     }
                 }
+                drop_shorter_sinks(ast, &mut output.raw_taint_specs, from);
             }
         }
         if matcher.timed_out {

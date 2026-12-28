@@ -11,6 +11,8 @@ use crate::call::{
     Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver, is_modeled, passed_lval,
 };
 use crate::env::{Change, Env, Value};
+use crate::groups::call_groups;
+use crate::held::{self, Fields, Held, Origins};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::{LibraryCallModel, LibraryModelCatalog};
@@ -18,7 +20,7 @@ use crate::path::{
     MAYBE_RESULT_FIELD, RESULT_FIELD, any_depth, covers, fold_repeats, has_repeat, is_any_depth,
     is_beside_whole, is_result, is_step_further, join_walks, push_step, result, walks_cycle, widen,
 };
-use crate::solver::{TaintLimits, TaintTraceStep};
+use crate::solver::{Stop, TaintLimits, TaintTraceStep};
 use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
@@ -52,6 +54,10 @@ impl AccessPath {
 
 /// A sink, as [`FunctionSummary::param_to_sink`] names it.
 type SinkKey = (FuncId, u32);
+
+/// What tells the flows of one origin apart: for a source the place that is reported, for a
+/// parameter also the sink. A function in a header has a sink of its own in each file, at one place.
+type FlowKey = ((FileId, ByteSpan), Option<SinkKey>);
 
 /// Span-decoupled semantic summary of one callable for one rule.
 ///
@@ -257,6 +263,8 @@ enum SymOrigin {
 
 const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
 const MAX_SHAPE_NODES: usize = 32;
+/// Origins that a call may hold for all paths it gives taint to, before it reads each path twice.
+const MAX_KEPT_ORIGINS: usize = 10_000;
 /// Paths of one parameter a [`FunctionSummary`] lists for one sink. Every caller copies them, so
 /// without a limit they multiply with the sinks up the call graph. The limit is far above what
 /// ordinary code reaches: nothing is lost past it, but the paths are no longer told apart.
@@ -266,7 +274,7 @@ const MAX_SINK_PATHS_PER_PARAM: usize = 128;
 struct SymTaintSet {
     /// Every origin with its trace. Shared, because the state of a block is copied on every visit
     /// and differs from the one before in a few variables.
-    origins: Arc<FxHashMap<SymOrigin, Trace>>,
+    origins: Arc<Origins<SymOrigin, Trace>>,
     /// The parameters whose symbolic access paths were monotonically widened to "anything below
     /// the parameter" to prevent combinatorial blowup.
     widened_params: BTreeSet<ParamRef>,
@@ -283,16 +291,23 @@ impl SymTaintSet {
 
     fn single(origin: SymOrigin, trace: Trace) -> Self {
         Self {
-            origins: Arc::new(FxHashMap::from_iter([(origin, trace)])),
+            origins: Arc::new(Origins::from_iter([(origin, trace)])),
             widened_params: BTreeSet::new(),
         }
     }
 
     /// The origins in an order that does not depend on how the set was built.
     fn into_ordered(self) -> Vec<(SymOrigin, Trace)> {
-        let mut ordered: Vec<_> = Arc::unwrap_or_clone(self.origins).into_iter().collect();
+        let mut ordered: Vec<_> = Arc::unwrap_or_clone(self.origins)
+            .into_map()
+            .into_iter()
+            .collect();
         ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         ordered
+    }
+
+    fn change<R>(&mut self, change: impl FnOnce(&mut FxHashMap<SymOrigin, Trace>) -> R) -> R {
+        Arc::make_mut(&mut self.origins).change(change)
     }
 
     #[inline]
@@ -310,23 +325,24 @@ impl SymTaintSet {
         let had_root = self.origins.contains_key(&root);
         let mut best: Option<Trace> = None;
         let mut removed_any = false;
-        let origins = Arc::make_mut(&mut self.origins);
-        origins.retain(|origin, trace| {
+        let is_kept = |origin: &SymOrigin, trace: &mut Trace| {
             if let SymOrigin::Param { param: p, .. } = origin
                 && *p == param
             {
-                if best.as_ref().is_none_or(|cur| trace.is_better_than(cur)) {
-                    best = Some(trace.clone());
+                match &mut best {
+                    Some(best) => best.take_better(trace),
+                    None => best = Some(trace.clone()),
                 }
                 removed_any |= *origin != root;
                 return false;
             }
             true
-        });
+        };
+        self.change(|origins| origins.retain(is_kept));
         let Some(trace) = best else {
             return newly_widened;
         };
-        origins.insert(root, trace);
+        self.change(|origins| origins.insert(root, trace));
         newly_widened || removed_any || !had_root
     }
 
@@ -373,9 +389,13 @@ impl SymTaintSet {
                 changed |= Change::taint_if(self.collapse_param(param));
             }
         }
+        // Parameters whose paths in `other` become one here, once the first of them was taken.
+        let mut folded = Vec::new();
         for (origin, trace) in other.origins.iter() {
+            let mut folds = None;
             let norm_origin = match origin {
                 SymOrigin::Param { param, .. } if self.is_param_widened(*param) => {
+                    folds = Some(*param);
                     Cow::Owned(SymOrigin::Param {
                         param: *param,
                         offsets: vec![any_depth()],
@@ -387,12 +407,18 @@ impl SymTaintSet {
                 None => {
                     changed |=
                         Change::taint_if(self.insert_uncovered(norm_origin.into_owned(), trace));
+                    folded.extend(folds);
                 }
                 Some(existing) => {
-                    if trace.is_better_than(existing) {
-                        Arc::make_mut(&mut self.origins)
-                            .insert(norm_origin.into_owned(), trace.clone());
+                    let is_better = trace.is_better_than(existing);
+                    if is_better {
                         changed |= Change::Trace;
+                    }
+                    if is_better || folds.is_some_and(|param| folded.contains(&param)) {
+                        self.change(|origins| {
+                            insert_best(origins, norm_origin.into_owned(), trace.clone());
+                        });
+                        folded.extend(folds);
                     }
                 }
             }
@@ -453,13 +479,14 @@ impl SymTaintSet {
                 return false;
             }
             if has_repeat(offsets) {
-                Arc::make_mut(&mut self.origins).retain(|o, _| {
+                let is_other = |o: &SymOrigin| {
                     !matches!(o, SymOrigin::Param { param: p, offsets: specific }
                         if p == param && covers(offsets, specific))
-                });
+                };
+                self.change(|origins| origins.retain(|o, _| is_other(o)));
             }
         }
-        Arc::make_mut(&mut self.origins).insert(origin, trace.clone());
+        self.change(|origins| origins.insert(origin, trace.clone()));
         true
     }
 
@@ -493,12 +520,13 @@ impl SymTaintSet {
         if widened.is_empty() {
             return;
         }
-        let origins = Arc::make_mut(&mut self.origins);
-        for (from, param, offsets) in widened {
-            if let Some(trace) = origins.remove(&from) {
-                insert_best(origins, SymOrigin::Param { param, offsets }, trace);
+        self.change(|origins| {
+            for (from, param, offsets) in widened {
+                if let Some(trace) = origins.remove(&from) {
+                    insert_best(origins, SymOrigin::Param { param, offsets }, trace);
+                }
             }
-        }
+        });
     }
 
     /// Extends every symbolic `Param` origin by reading field/index offset `off`. A path past
@@ -509,6 +537,10 @@ impl SymTaintSet {
         max_depth: usize,
         depth_exceeded: &mut bool,
     ) -> Self {
+        let is_param = |origin: &SymOrigin| matches!(origin, SymOrigin::Param { .. });
+        if !self.origins.keys().any(is_param) {
+            return self.clone();
+        }
         let mut origins =
             FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
         for (origin, trace) in self.origins.iter() {
@@ -542,7 +574,7 @@ impl SymTaintSet {
             insert_best(&mut origins, projected, trace.clone());
         }
         Self {
-            origins: Arc::new(origins),
+            origins: Arc::new(Origins::new(origins)),
             widened_params: self.widened_params.clone(),
         }
     }
@@ -554,11 +586,7 @@ fn insert_best(origins: &mut FxHashMap<SymOrigin, Trace>, origin: SymOrigin, tra
         Entry::Vacant(v) => {
             v.insert(trace);
         }
-        Entry::Occupied(mut o) => {
-            if trace.is_better_than(o.get()) {
-                o.insert(trace);
-            }
-        }
+        Entry::Occupied(mut o) => o.get_mut().take_better(&trace),
     }
 }
 
@@ -620,7 +648,7 @@ enum SymShape {
         own: SymTaintSet,
         /// The fields that are known apart from the whole. A cleaned one is empty. A field that is
         /// not here has what the whole gives it.
-        fields: FxHashMap<String, SymShape>,
+        fields: Fields<String, SymShape>,
         dynamic_index: Option<Box<SymShape>>,
         written: Written,
         /// Monotonic collapse flag: once node budget is exceeded, all nested field writes/joins
@@ -640,7 +668,7 @@ impl SymShape {
         } else {
             Self::Obj {
                 own: set,
-                fields: FxHashMap::default(),
+                fields: Fields::default(),
                 dynamic_index: None,
                 written: Written::Nothing,
                 collapsed: false,
@@ -654,7 +682,7 @@ impl SymShape {
         } else {
             Self::Obj {
                 own: set,
-                fields: FxHashMap::default(),
+                fields: Fields::default(),
                 dynamic_index: None,
                 written: Written::All,
                 collapsed: true,
@@ -775,7 +803,7 @@ impl SymShape {
                 ..
             } => (Some(fields), dynamic_index.as_deref()),
         };
-        let fields = fields.into_iter().flatten();
+        let fields = fields.into_iter().flat_map(|fields| fields.iter());
         fields
             .map(|(name, part)| (LvalOffset::Field(name.clone()), part))
             .chain(elements.map(|part| (LvalOffset::DynamicIndex, part)))
@@ -792,7 +820,7 @@ impl SymShape {
         }
         let mut shape = Self::Bot;
         if let Self::Obj { fields, .. } = shape.ensure_obj() {
-            fields.insert(name.to_string(), value);
+            fields.change(|fields| fields.insert(name.to_string(), value));
         }
         shape
     }
@@ -805,7 +833,7 @@ impl SymShape {
             ..
         } = self
         {
-            for (name, field) in fields {
+            for (name, field) in fields.iter() {
                 if name == RESULT_FIELD {
                     field.collect(out, true, depth_exceeded);
                 } else if !is_result(name) {
@@ -938,13 +966,14 @@ impl SymShape {
             return self;
         }
         let mut wanted = Vec::new();
-        fields.retain(|name, result| {
+        let is_kept = |name: &String, result: &mut Self| {
             let is_numbered = is_result_number(name);
             if is_numbered && number.is_none_or(|number| number == name) {
                 wanted.push(std::mem::take(result));
             }
             !is_numbered
-        });
+        };
+        fields.change(|fields| fields.retain(is_kept));
         self.prune_empty();
         for result in &wanted {
             self.join(result, max_depth, depth_exceeded);
@@ -982,12 +1011,8 @@ impl SymShape {
         let Self::Obj { own, fields, .. } = self else {
             return Self::Bot;
         };
-        let is_param = |origin: &SymOrigin| matches!(origin, SymOrigin::Param { .. });
-        let mut element = Self::from_set(if own.origins.keys().any(is_param) {
-            own.project_path(std::slice::from_ref(step), max_depth, depth_exceeded)
-        } else {
-            own.clone()
-        });
+        let path = std::slice::from_ref(step);
+        let mut element = Self::from_set(own.project_path(path, max_depth, depth_exceeded));
         for name in [RESULT_FIELD, MAYBE_RESULT_FIELD] {
             let Some(returned) = fields.get(name) else {
                 continue;
@@ -1093,11 +1118,13 @@ impl SymShape {
         };
         own.widen_from(seen_own, max_depth);
         written.update(|set| set.widen_from(seen_own, max_depth));
-        for (name, shape) in fields {
-            if let Some(seen) = seen_fields.get(name) {
-                shape.widen_from(seen, max_depth);
+        fields.change(|fields| {
+            for (name, shape) in fields {
+                if let Some(seen) = seen_fields.get(name) {
+                    shape.widen_from(seen, max_depth);
+                }
             }
-        }
+        });
         if let (Some(shape), Some(seen)) = (dynamic_index, seen_dynamic) {
             shape.widen_from(seen, max_depth);
         }
@@ -1196,7 +1223,7 @@ impl SymShape {
             LvalOffset::Repeat(_) => unreachable!("written paths come from lowered code"),
             LvalOffset::Field(name) => {
                 let known = match self.ensure_obj() {
-                    Self::Obj { fields, .. } => fields.remove(name),
+                    Self::Obj { fields, .. } => fields.change(|fields| fields.remove(name)),
                     Self::Bot => None,
                 };
                 let mut part = match known {
@@ -1208,7 +1235,7 @@ impl SymShape {
                 part.write_at(tail, val, keep, max_depth - 1, max_path, depth_exceeded);
                 part.prune_empty();
                 if let Self::Obj { fields, .. } = self {
-                    fields.insert(name.clone(), part);
+                    fields.change(|fields| fields.insert(name.clone(), part));
                 }
             }
             LvalOffset::DynamicIndex => {
@@ -1362,7 +1389,7 @@ impl SymShape {
         let is_covered = matches!(self, Self::Obj { fields, .. } if fields.values().any(Self::is_empty))
             && other.whole_covers(self);
         if let Self::Obj { fields, .. } = self {
-            fields.retain(|name, part| {
+            let is_kept = |name: &String, part: &mut Self| {
                 if is_covered && part.is_empty() && !o_fields.contains_key(name) {
                     changed = Change::Taint;
                     return false;
@@ -1372,7 +1399,8 @@ impl SymShape {
                     changed |= part.join_at(&added, max_depth - 1, max_path, depth_exceeded);
                 }
                 true
-            });
+            };
+            fields.change(|fields| fields.retain(is_kept));
         }
         for (name, added) in o_fields.iter().filter(|(name, _)| !is_beside_whole(name)) {
             if matches!(self, Self::Obj { fields, .. } if fields.contains_key(name))
@@ -1383,7 +1411,7 @@ impl SymShape {
             let mut part = self.part(name, max_path, depth_exceeded).into_owned();
             changed |= part.join_at(added, max_depth - 1, max_path, depth_exceeded);
             if let Self::Obj { fields, .. } = self {
-                fields.insert(name.clone(), part);
+                fields.change(|fields| fields.insert(name.clone(), part));
             }
         }
 
@@ -1399,8 +1427,10 @@ impl SymShape {
         };
         changed |= written.union_from(own, (o_own, o_written), depth_exceeded);
         for (name, result) in o_fields.iter().filter(|(name, _)| is_beside_whole(name)) {
-            let known = fields.entry(name.clone()).or_default();
-            changed |= known.join_at(result, max_depth - 1, max_path, depth_exceeded);
+            changed |= fields.change(|fields| {
+                let known = fields.entry(name.clone()).or_default();
+                known.join_at(result, max_depth - 1, max_path, depth_exceeded)
+            });
         }
         if let Some(added) = o_dyn {
             let known = dynamic_index.get_or_insert_default();
@@ -1416,7 +1446,7 @@ impl SymShape {
         if matches!(self, Self::Bot) {
             *self = Self::Obj {
                 own: SymTaintSet::empty(),
-                fields: FxHashMap::default(),
+                fields: Fields::default(),
                 dynamic_index: None,
                 written: Written::Nothing,
                 collapsed: false,
@@ -1470,6 +1500,27 @@ struct PartTaint {
     written: SymTaintSet,
     /// The taint of the value that this is a part of.
     whole: SymTaintSet,
+}
+
+/// What a call gives to one of its targets, whose summary and traces say which sinks it reaches.
+struct Passed<'a> {
+    actuals: Actuals<SymShape>,
+    summary: &'a FunctionSummary,
+    traces: Option<&'a SummaryTraceData>,
+}
+
+/// A path of a parameter from which a function reaches `sinks`.
+struct Way<'a> {
+    path: &'a AccessPath,
+    sinks: &'a BTreeSet<SinkKey>,
+    traces: Option<&'a SummaryTraceData>,
+}
+
+impl<'a> Way<'a> {
+    /// The rest of the way to each sink.
+    fn traces(&self) -> Option<&'a BTreeMap<SinkKey, Vec<TaintTraceStep>>> {
+        self.traces?.param_sink_traces.get(self.path)
+    }
 }
 
 type SymEnv = Env<SymShape>;
@@ -1527,91 +1578,21 @@ pub(crate) fn compute_tarjan_sccs_subset(
     model: &ProgramModel,
     subset: Option<&BTreeSet<FuncId>>,
 ) -> Vec<Vec<FuncId>> {
-    let n = model.funcs.len();
-    let mut index: u32 = 0;
-    let mut indices: Vec<Option<u32>> = vec![None; n];
-    let mut lowlink: Vec<u32> = vec![0; n];
-    let mut on_stack: Vec<bool> = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
-    let mut sccs: Vec<Vec<FuncId>> = Vec::new();
-
-    struct Tarjan<'a> {
-        model: &'a ProgramModel,
-        index: &'a mut u32,
-        indices: &'a mut [Option<u32>],
-        lowlink: &'a mut [u32],
-        on_stack: &'a mut [bool],
-        stack: &'a mut Vec<usize>,
-        sccs: &'a mut Vec<Vec<FuncId>>,
-    }
-
-    impl<'a> Tarjan<'a> {
-        fn strongconnect(&mut self, v: usize) {
-            self.indices[v] = Some(*self.index);
-            self.lowlink[v] = *self.index;
-            *self.index += 1;
-            self.stack.push(v);
-            self.on_stack[v] = true;
-
-            for &callee in self.model.call_graph.callees_of(FuncId(v as u32)) {
-                let w = callee.0 as usize;
-                if w >= self.indices.len() {
-                    continue;
-                }
-                if self.indices[w].is_none() {
-                    self.strongconnect(w);
-                    self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
-                } else if self.on_stack[w]
-                    && let Some(wi) = self.indices[w]
-                {
-                    self.lowlink[v] = self.lowlink[v].min(wi);
-                }
-            }
-
-            if self.lowlink[v] == self.indices[v].unwrap() {
-                let mut scc = Vec::new();
-                while let Some(w) = self.stack.pop() {
-                    self.on_stack[w] = false;
-                    scc.push(FuncId(w as u32));
-                    if w == v {
-                        break;
-                    }
-                }
-                scc.sort_unstable();
-                self.sccs.push(scc);
-            }
-        }
-    }
-
-    let mut t = Tarjan {
-        model,
-        index: &mut index,
-        indices: &mut indices,
-        lowlink: &mut lowlink,
-        on_stack: &mut on_stack,
-        stack: &mut stack,
-        sccs: &mut sccs,
+    let count = model.funcs.len();
+    let callee = |node: usize, at: usize| {
+        let callees = model.call_graph.callees_of(FuncId(node as u32));
+        callees.get(at).map(|to| to.0 as usize)
     };
-
-    match subset {
-        None => {
-            for v in 0..n {
-                if t.indices[v].is_none() {
-                    t.strongconnect(v);
-                }
-            }
-        }
-        Some(fids) => {
-            for &fid in fids {
-                let v = fid.0 as usize;
-                if v < n && t.indices[v].is_none() {
-                    t.strongconnect(v);
-                }
-            }
-        }
-    }
-
-    sccs
+    let groups = match subset {
+        None => call_groups(count, 0..count, callee),
+        Some(funcs) => call_groups(count, funcs.iter().map(|fid| fid.0 as usize), callee),
+    };
+    let sorted = |group: Vec<usize>| {
+        let mut scc: Vec<FuncId> = group.into_iter().map(|node| FuncId(node as u32)).collect();
+        scc.sort_unstable();
+        scc
+    };
+    groups.into_iter().map(sorted).collect()
 }
 
 /// Computes the functions the lost-taint pass has to visit: every one a source can reach,
@@ -1799,18 +1780,29 @@ pub(crate) fn is_cyclic(model: &ProgramModel, scc: &[FuncId]) -> bool {
 /// The functions of `scc` so that a fact gets as far up the calls in one round as it can. Code
 /// outside the component has no say in the order, or a watch could see another one than a scan.
 fn callees_first(model: &ProgramModel, scc: &[FuncId]) -> Vec<FuncId> {
-    fn visit(model: &ProgramModel, fid: FuncId, left: &mut BTreeSet<FuncId>, to: &mut Vec<FuncId>) {
-        if left.remove(&fid) {
-            for &callee in model.call_graph.callees_of(fid) {
-                visit(model, callee, left, to);
-            }
-            to.push(fid);
-        }
-    }
-    let mut left = scc.iter().copied().collect();
+    let mut left: BTreeSet<FuncId> = scc.iter().copied().collect();
     let mut order = Vec::with_capacity(scc.len());
-    for &fid in scc {
-        visit(model, fid, &mut left, &mut order);
+    // The way down from a member, each with how many of its callees were followed. It is kept
+    // here, and not on the stack of the thread, since a ring of calls can be as long as the project.
+    let mut way: Vec<(FuncId, usize)> = Vec::new();
+    for &root in scc {
+        if left.remove(&root) {
+            way.push((root, 0));
+        }
+        while let Some((fid, followed)) = way.last_mut() {
+            match model.call_graph.callees_of(*fid).get(*followed) {
+                Some(&callee) => {
+                    *followed += 1;
+                    if left.remove(&callee) {
+                        way.push((callee, 0));
+                    }
+                }
+                None => {
+                    order.push(*fid);
+                    way.pop();
+                }
+            }
+        }
     }
     order
 }
@@ -3194,10 +3186,12 @@ pub fn solve_taint_flows_incremental(
     )
 }
 
+/// Returns the [weight](held) that the flow had in `map` before, and the one that it has now.
 fn insert_shortest_interproc_finding(
     map: &mut BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding>,
     finding: InterprocFinding,
-) {
+) -> (usize, usize) {
+    let weight = held::flow(finding.trace.len());
     let key = (
         finding.rule_id,
         finding.source_file,
@@ -3208,28 +3202,38 @@ fn insert_shortest_interproc_finding(
     match map.get_mut(&key) {
         None => {
             map.insert(key, finding);
+            (0, weight)
         }
         Some(existing) => {
-            if is_better_trace(&finding.trace, &existing.trace) {
-                *existing = finding;
+            let known = held::flow(existing.trace.len());
+            if !is_better_trace(&finding.trace, &existing.trace) {
+                return (known, known);
             }
+            *existing = finding;
+            (known, weight)
         }
     }
 }
 
+/// Returns the [weight](held) that the flow had in `map` before, and the one that it has now.
 fn upsert_shortest_trace<K: Ord>(
     map: &mut BTreeMap<K, Vec<TaintTraceStep>>,
     key: K,
     steps: Vec<TaintTraceStep>,
-) {
+) -> (usize, usize) {
+    let weight = held::flow(steps.len());
     match map.entry(key) {
         std::collections::btree_map::Entry::Vacant(v) => {
             v.insert(steps);
+            (0, weight)
         }
         std::collections::btree_map::Entry::Occupied(mut o) => {
-            if is_better_trace(&steps, o.get()) {
-                o.insert(steps);
+            let known = held::flow(o.get().len());
+            if !is_better_trace(&steps, o.get()) {
+                return (known, known);
             }
+            o.insert(steps);
+            (known, weight)
         }
     }
 }
@@ -3571,6 +3575,8 @@ fn analyze_function_summary(
     let max_visits = limits.max_cfg_iters;
     let mut in_envs: Vec<Option<SymEnv>> = Vec::new();
     let mut cfg_budget_exceeded = false;
+    let mut memory_exceeded = false;
+    let mut flows = Held::default();
     let mut runs_exceeded = false;
     let mut depth_exceeded = false;
     let mut trace_truncated = false;
@@ -3627,6 +3633,8 @@ fn analyze_function_summary(
         summary: &mut summary,
         local_td: &mut local_td,
         findings: &mut findings,
+        flows: &mut flows,
+        limits,
     };
 
     // Settling every loop before the code after it takes the fewest visits as a rule, but settles
@@ -3663,15 +3671,19 @@ fn analyze_function_summary(
             let Some(mut env) = in_envs[bi].clone() else {
                 continue;
             };
-            if ctx
-                .visit_block(bb_id, &mut env, &mut ret_shape, limits)
-                .is_break()
-            {
-                return FnSummaryResult {
-                    summary: None,
-                    findings: findings.into_values().collect(),
-                    incomplete: Vec::new(),
-                };
+            match ctx.visit_block(bb_id, &mut env, &mut ret_shape) {
+                ControlFlow::Continue(()) => {}
+                ControlFlow::Break(Stop::Scan) => {
+                    return FnSummaryResult {
+                        summary: None,
+                        findings: findings.into_values().collect(),
+                        incomplete: Vec::new(),
+                    };
+                }
+                ControlFlow::Break(Stop::Memory) => {
+                    memory_exceeded = true;
+                    break 'attempts;
+                }
             }
 
             for &succ_id in &succs[bi] {
@@ -3713,6 +3725,8 @@ fn analyze_function_summary(
     if let Some(exit_env) = &in_envs[cfg.exit.0 as usize] {
         ctx.record_param_mutations(exit_env);
     }
+    // The summary needs room, and only what is returned.
+    drop((in_envs, entry_env));
 
     // Every path to a sink has a trace.
     let traces = local_td.param_sink_traces.iter();
@@ -3731,14 +3745,22 @@ fn analyze_function_summary(
             &mut depth_exceeded,
             &mut paths,
         );
-        for part in paths {
-            let dst_off = part.path;
+        let returned = paths.into_iter().filter_map(|part| {
             let keeps = |step| !part.whole.is_empty() && part.own.keeps(&part.whole, step);
-            let is_kept = dst_off.last().is_some_and(keeps);
+            let is_kept = part.path.last().is_some_and(keeps);
             let taint_set = if is_kept { part.written } else { part.own };
-            if taint_set.is_empty() && (is_kept || part.whole.is_empty()) {
-                continue;
-            }
+            let is_nothing = taint_set.is_empty() && (is_kept || part.whole.is_empty());
+            (!is_nothing).then_some((part.path, is_kept, taint_set))
+        });
+        let mut returned: Vec<_> = returned.collect();
+        // Each path gets a copy of all traces. As for the flows of a call, all have room or none.
+        let traces = returned.iter().flat_map(|(_, _, set)| set.origins.values());
+        let size: usize = traces.map(|trace| held::flow(trace.len())).sum();
+        if limits.has_no_room_for(size) {
+            memory_exceeded = true;
+            returned.clear();
+        }
+        for (dst_off, is_kept, taint_set) in returned {
             summary.param_to_return.entry(dst_off.clone()).or_default();
             if is_kept {
                 summary.return_keeps_whole.insert(dst_off.clone());
@@ -3780,6 +3802,14 @@ fn analyze_function_summary(
             cfg.origin.file,
             cfg.origin.range,
             IncompleteCode::LocalFixpointBudgetExceeded,
+            Some(rule_id),
+        ));
+    }
+    if memory_exceeded {
+        incomplete.push(IncompleteSiteKey::new(
+            cfg.origin.file,
+            cfg.origin.range,
+            IncompleteCode::FunctionMemoryBudgetExceeded,
             Some(rule_id),
         ));
     }
@@ -3983,6 +4013,9 @@ struct InterprocTransferCtx<'a> {
     summary: &'a mut FunctionSummary,
     local_td: &'a mut SummaryTraceData,
     findings: &'a mut BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding>,
+    /// The weight of `findings` and of the traces in `local_td`.
+    flows: &'a mut Held,
+    limits: &'a TaintLimits<'a>,
 }
 
 impl<'a> InterprocTransferCtx<'a> {
@@ -4147,11 +4180,11 @@ impl<'a> InterprocTransferCtx<'a> {
                         self.summary
                             .internal_source_to_param_mutation
                             .insert((mut_path.clone(), sid));
-                        upsert_shortest_trace(
+                        self.flows.replace(upsert_shortest_trace(
                             &mut self.local_td.internal_src_mut_traces,
                             (mut_path.clone(), sid),
                             trace.to_vec(),
-                        );
+                        ));
                     }
                 }
             }
@@ -4286,26 +4319,161 @@ impl<'a> InterprocTransferCtx<'a> {
             let val = self.eval_rval(rv, env);
             return Some(val.flatten_all(self.depth_exceeded));
         }
-        match &rv.kind {
-            RvalKind::Unary(inner) => self.eval_focused_in_rval(inner, focus, env),
-            RvalKind::Binary(l, r) => self
-                .eval_focused_in_rval(l, focus, env)
-                .or_else(|| self.eval_focused_in_rval(r, focus, env)),
-            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
-                for item in items {
-                    if let Some(hit) = self.eval_focused_in_rval(item, focus, env) {
-                        return Some(hit);
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
+        let cfg = self.cfg;
+        rv.parts()
+            .chain(cfg.indexes_of(rv))
+            .find_map(|part| self.eval_focused_in_rval(part, focus, env))
     }
 
-    /// Records that taint of `origin`, which came here on `trace`, reaches `sinks` through the
-    /// function called at `call_step`. `callee_traces` has the rest of the way to each.
+    /// Records what reaches sinks in the functions called at `call_step`.
     fn pass_to_sinks(
+        &mut self,
+        passed: &[Passed<'_>],
+        call_step: &TaintTraceStep,
+    ) -> ControlFlow<Stop> {
+        let known = self.check_new_flows(passed)?;
+        self.for_each_way(passed, &known, |ctx, taint, way| {
+            let traces = way.traces();
+            for (origin, trace) in taint.origins.iter() {
+                if ctx.limits.should_stop() {
+                    return ControlFlow::Break(Stop::Scan);
+                }
+                ctx.pass_origin_to_sinks(origin, trace, call_step, way.sinks, traces);
+            }
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Calls `visit` with the taint that comes to each path of a parameter from which sinks are
+    /// reached. There can be hundreds of paths, each with a copy of all origins, so only one is held
+    /// at a time. The first ones may be `known`.
+    fn for_each_way<'b>(
+        &mut self,
+        passed: &[Passed<'b>],
+        known: &[SymTaintSet],
+        mut visit: impl FnMut(&mut Self, &SymTaintSet, Way<'b>) -> ControlFlow<Stop>,
+    ) -> ControlFlow<Stop> {
+        let mut known = known.iter().cloned();
+        for passed in passed {
+            for (path, sinks) in &passed.summary.param_to_sink {
+                let Some(value) = passed.actuals.get(path.param) else {
+                    continue;
+                };
+                let taint = known.next().unwrap_or_else(|| {
+                    value
+                        .read_shape(&path.offsets, self.max_shape_depth, self.depth_exceeded)
+                        .flatten_all(self.depth_exceeded)
+                });
+                let traces = passed.traces;
+                visit(
+                    self,
+                    &taint,
+                    Way {
+                        path,
+                        sinks,
+                        traces,
+                    },
+                )?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Whether there is room for all flows that `passed` brings, which can be millions. Either all of
+    /// them are recorded or none: the origins do not have the same order in every scan, and what is
+    /// found must not depend on it. Returns the first of what comes to each path, to spare reading it
+    /// again.
+    fn check_new_flows(&mut self, passed: &[Passed<'_>]) -> ControlFlow<Stop, Vec<SymTaintSet>> {
+        let room = self
+            .limits
+            .max_function_memory
+            .saturating_sub(held::total());
+        let mut pairs = 0_usize;
+        let mut origins = 0;
+        let mut known = Vec::new();
+        self.for_each_way(passed, &[], |_, taint, way| {
+            pairs += taint.origins.len() * way.sinks.len();
+            origins += taint.origins.len();
+            if origins <= MAX_KEPT_ORIGINS {
+                known.push(taint.clone());
+            }
+            ControlFlow::Continue(())
+        })?;
+        // Quick, and never less than the exact sum below.
+        if pairs.saturating_mul(held::flow(self.max_trace_hops)) <= room {
+            return ControlFlow::Continue(known);
+        }
+        // Mostly the same taint comes in many paths that reach the same sinks, or is known already.
+        let mut new: FxHashMap<SymOrigin, FxHashMap<FlowKey, usize>> = FxHashMap::default();
+        let mut count = 0;
+        self.for_each_way(passed, &known, |ctx, taint, way| {
+            let traces = way.traces();
+            for (origin, trace) in taint.origins.iter() {
+                if ctx.limits.should_stop() {
+                    return ControlFlow::Break(Stop::Scan);
+                }
+                let steps = new.entry(origin.clone()).or_default();
+                for (sink, flow) in ctx.unknown_flows(origin, way.sinks) {
+                    let after = traces.and_then(|traces| traces.get(&sink));
+                    let way = trace.len() + 1 + after.map_or(0, Vec::len);
+                    let shortest = steps.entry(flow).or_insert_with(|| {
+                        count += 1;
+                        way
+                    });
+                    *shortest = way.min(*shortest);
+                }
+                // Another way may still be shorter, but never without a flow.
+                if count * held::flow(0) > room {
+                    return ControlFlow::Break(Stop::Memory);
+                }
+            }
+            ControlFlow::Continue(())
+        })?;
+        let steps = new.values().flat_map(FxHashMap::values);
+        let sizes = steps.map(|&steps| held::flow(steps.min(self.max_trace_hops)));
+        if sizes.sum::<usize>() > room {
+            return ControlFlow::Break(Stop::Memory);
+        }
+        ControlFlow::Continue(known)
+    }
+
+    /// The `sinks` that taint of `origin` is not yet known to reach, with the flow to each.
+    fn unknown_flows(
+        &self,
+        origin: &SymOrigin,
+        sinks: &BTreeSet<SinkKey>,
+    ) -> Vec<(SinkKey, FlowKey)> {
+        let known = match origin {
+            SymOrigin::Param { param, offsets } => {
+                let path = AccessPath::new(*param, offsets.clone());
+                self.local_td.param_sink_traces.get(&path)
+            }
+            SymOrigin::Source { .. } => None,
+        };
+        let unknown = sinks.iter().filter_map(|&sink| {
+            let place = self.sink_place(sink)?;
+            let (is_known, of_param) = match *origin {
+                SymOrigin::Source { file, span } => {
+                    let key = (self.rule_id, file, span, place.0, place.1);
+                    (self.findings.contains_key(&key), None)
+                }
+                SymOrigin::Param { .. } => (
+                    known.is_some_and(|known| known.contains_key(&sink)),
+                    Some(sink),
+                ),
+            };
+            (!is_known).then_some((sink, (place, of_param)))
+        });
+        unknown.collect()
+    }
+
+    fn sink_place(&self, (func, id): SinkKey) -> Option<(FileId, ByteSpan)> {
+        let known = self.trace_data_map.get(&func)?;
+        known.sink_meta.get(id as usize).copied()
+    }
+
+    /// Records that taint of `origin`, which came here on `trace`, reaches the sinks.
+    fn pass_origin_to_sinks(
         &mut self,
         origin: &SymOrigin,
         trace: &Trace,
@@ -4314,13 +4482,12 @@ impl<'a> InterprocTransferCtx<'a> {
         callee_traces: Option<&BTreeMap<SinkKey, Vec<TaintTraceStep>>>,
     ) {
         let mut reached = Vec::with_capacity(sinks.len());
-        for &(func, id) in sinks {
-            let sink_td = self.trace_data_map.get(&func);
-            let Some(&place) = sink_td.and_then(|td| td.sink_meta.get(id as usize)) else {
+        for &sink in sinks {
+            let Some(place) = self.sink_place(sink) else {
                 continue;
             };
             let callee_steps = callee_traces
-                .and_then(|traces| traces.get(&(func, id)))
+                .and_then(|traces| traces.get(&sink))
                 .map_or(&[][..], Vec::as_slice);
             let mut stitched = trace.to_vec_with_room(1 + callee_steps.len());
             for step in std::iter::once(call_step).chain(callee_steps) {
@@ -4331,7 +4498,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     self.trace_truncated,
                 );
             }
-            reached.push(((func, id), place, stitched));
+            reached.push((sink, place, stitched));
         }
         if reached.is_empty() {
             return;
@@ -4339,7 +4506,7 @@ impl<'a> InterprocTransferCtx<'a> {
         match origin {
             SymOrigin::Source { file, span } => {
                 for (_, (sink_file, sink_span), trace) in reached {
-                    insert_shortest_interproc_finding(
+                    self.flows.replace(insert_shortest_interproc_finding(
                         self.findings,
                         InterprocFinding {
                             rule_id: self.rule_id,
@@ -4349,14 +4516,15 @@ impl<'a> InterprocTransferCtx<'a> {
                             sink_span,
                             trace,
                         },
-                    );
+                    ));
                 }
             }
             SymOrigin::Param { param, offsets } => {
                 let path = AccessPath::new(*param, offsets.clone());
                 let known = self.local_td.param_sink_traces.entry(path).or_default();
                 for (sink, _, trace) in reached {
-                    upsert_shortest_trace(known, sink, trace);
+                    self.flows
+                        .replace(upsert_shortest_trace(known, sink, trace));
                 }
             }
         }
@@ -4385,7 +4553,7 @@ impl<'a> InterprocTransferCtx<'a> {
             );
             match origin {
                 SymOrigin::Source { file, span } => {
-                    insert_shortest_interproc_finding(
+                    self.flows.replace(insert_shortest_interproc_finding(
                         self.findings,
                         InterprocFinding {
                             rule_id: self.rule_id,
@@ -4395,42 +4563,36 @@ impl<'a> InterprocTransferCtx<'a> {
                             sink_span: sink.report_span,
                             trace: full_trace,
                         },
-                    );
+                    ));
                 }
                 SymOrigin::Param { param, offsets } => {
                     let path = AccessPath::new(*param, offsets.clone());
                     let sinks = self.local_td.param_sink_traces.entry(path).or_default();
-                    upsert_shortest_trace(sinks, (self.func_id, sink_id), full_trace);
+                    let sink = (self.func_id, sink_id);
+                    self.flows
+                        .replace(upsert_shortest_trace(sinks, sink, full_trace));
                 }
             }
         }
     }
 
     /// Runs a block on `env`, the state on entry to it, and records what it finds. `env` becomes
-    /// the state to pass on. Breaks when the scan has to stop; one block of a generated function
-    /// can take seconds, so the time is checked before every instruction.
+    /// the state to pass on. Breaks when the solve of the function has to end.
     fn visit_block(
         &mut self,
         bb_id: BasicBlockId,
         env: &mut SymEnv,
         ret_shape: &mut SymShape,
-        limits: &TaintLimits<'_>,
-    ) -> ControlFlow<()> {
+    ) -> ControlFlow<Stop> {
         let block = self.cfg.block(bb_id);
         for instr in &block.instrs {
             let runs = self.inner_runs;
-            let step = runs.step(instr, env, limits, |instr, env| {
-                self.transfer_instr(instr, env);
-            });
-            match step {
-                Step::Settled => {}
-                Step::GaveUp => *self.runs_exceeded = true,
-                Step::Stopped => return ControlFlow::Break(()),
-            }
+            let step = runs.step(instr, env, self.limits, |instr, env| {
+                self.transfer_instr(instr, env)
+            })?;
+            *self.runs_exceeded |= step == Step::GaveUp;
         }
-        if limits.should_stop() {
-            return ControlFlow::Break(());
-        }
+        self.limits.check()?;
 
         match &block.terminator {
             Terminator::Branch { cond, .. } => {
@@ -4585,6 +4747,12 @@ impl<'a> InterprocTransferCtx<'a> {
                     for inp in inputs {
                         let val = self.eval_rval(inp, env);
                         all.union_from(&val.flatten_all(self.depth_exceeded), self.depth_exceeded);
+                        // What the focus is on can be an index, which is no part of the value.
+                        let focused = sink.focus;
+                        let hit = focused.and_then(|f| self.eval_focused_in_rval(inp, f, env));
+                        if let Some(hit) = hit {
+                            all.union_from(&hit, self.depth_exceeded);
+                        }
                     }
                     all
                 }
@@ -4593,7 +4761,7 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
-    fn transfer_instr(&mut self, instr: &IlInstr, env: &mut SymEnv) {
+    fn transfer_instr(&mut self, instr: &IlInstr, env: &mut SymEnv) -> ControlFlow<Stop> {
         let is_sanitized = self.specs.sanitizers.contains(&instr.id);
 
         // ADR 0001: Evaluate sinks before sanitizing this instruction's returned value.
@@ -4669,7 +4837,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     if let Some(d) = dst {
                         self.write_to(d, SymShape::bot(), env);
                     }
-                    return;
+                    return ControlFlow::Continue(());
                 }
 
                 if let Some(srcs) = self.specs.sources.get(&instr.id).cloned() {
@@ -4687,7 +4855,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     if let Some(d) = dst {
                         self.write_to(d, out, env);
                     }
-                    return;
+                    return ControlFlow::Continue(());
                 }
 
                 // What the possible targets return, if the call may also be an external one.
@@ -4720,6 +4888,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         let mut joined_ret = SymShape::bot();
                         // What unknown code in the body got may be in the result.
                         let mut kept = SymShape::bot();
+                        let mut passed_on = Vec::new();
                         for (target_fid, self_arg) in targets {
                             let Some(tsum) = self.summaries.get(&target_fid) else {
                                 continue;
@@ -4887,31 +5056,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 }
                             }
 
-                            // 3. param -> sink
-                            for (path, sinks) in &tsum.param_to_sink {
-                                let Some(ash) = actuals.get(path.param) else {
-                                    continue;
-                                };
-                                let read = ash
-                                    .read_shape(
-                                        &path.offsets,
-                                        self.max_shape_depth,
-                                        self.depth_exceeded,
-                                    )
-                                    .flatten_all(self.depth_exceeded);
-                                let traces = ttd.and_then(|td| td.param_sink_traces.get(path));
-                                for (origin, caller_trace) in read.origins.iter() {
-                                    self.pass_to_sinks(
-                                        origin,
-                                        caller_trace,
-                                        &call_step,
-                                        sinks,
-                                        traces,
-                                    );
-                                }
-                            }
-
-                            // 4. direct receiver / out-parameter mutations
+                            // 3. direct receiver / out-parameter mutations
                             let writes_through = |param: ParamRef| match param {
                                 ParamRef::Declared(_) => true,
                                 ParamRef::Captured(idx) => {
@@ -5041,7 +5186,15 @@ impl<'a> InterprocTransferCtx<'a> {
                             }
 
                             joined_ret.join(&target_ret, self.max_shape_depth, self.depth_exceeded);
+                            passed_on.push(Passed {
+                                actuals,
+                                summary: tsum,
+                                traces: ttd,
+                            });
                         }
+
+                        // 4. param -> sink
+                        self.pass_to_sinks(&passed_on, &call_step)?;
 
                         joined_ret.join(&kept, self.max_shape_depth, self.depth_exceeded);
                         if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
@@ -5062,7 +5215,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             if let Some(d) = dst {
                                 self.write_to(d, joined_ret, env);
                             }
-                            return;
+                            return ControlFlow::Continue(());
                         }
                     }
                 }
@@ -5081,7 +5234,7 @@ impl<'a> InterprocTransferCtx<'a> {
                 {
                     let given: Vec<SymShape> = arg_shapes.into_iter().skip(1).collect();
                     self.fill_from_arguments(instr.id, model, call, &given, env);
-                    return;
+                    return ControlFlow::Continue(());
                 }
 
                 let mut arg_shape = SymShape::bot();
@@ -5199,5 +5352,65 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
             }
         }
+        ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octo_core::{ByteSpan, FuncMeta, OriginSpan};
+
+    /// Far more functions than a walk could take on `STACK`, if it called itself for each.
+    const FUNCTIONS: u32 = 10_000;
+    const STACK: usize = 64 << 10;
+
+    fn on_a_small_stack<T: Send>(walk: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            thread.spawn_scoped(scope, walk).unwrap().join().unwrap()
+        })
+    }
+
+    /// `FUNCTIONS` functions, each calling the next. With `is_ring` the last calls the first.
+    fn chain(is_ring: bool) -> ProgramModel {
+        let mut model = ProgramModel::default();
+        for i in 0..FUNCTIONS {
+            model.funcs.push(FuncMeta {
+                id: FuncId(i),
+                file: FileId(0),
+                callable: CallableId(i),
+                name: None,
+                qualified_name: None,
+                param_count: 0,
+                param_names: Vec::new(),
+                is_method: false,
+                is_pointer_receiver: false,
+                is_decorated: false,
+                is_module: false,
+                origin: OriginSpan::direct(FileId(0), ByteSpan::new(0, 1)),
+            });
+            if i + 1 < FUNCTIONS || is_ring {
+                let next = vec![FuncId((i + 1) % FUNCTIONS)];
+                model.call_graph.caller_callees.insert(FuncId(i), next);
+            }
+        }
+        model
+    }
+
+    #[test]
+    fn a_very_long_chain_of_calls_is_grouped_without_recursion() {
+        let model = chain(false);
+        let groups = on_a_small_stack(|| compute_tarjan_sccs(&model));
+        let callees_first: Vec<_> = (0..FUNCTIONS).rev().map(|i| vec![FuncId(i)]).collect();
+        assert_eq!(groups, callees_first);
+    }
+
+    #[test]
+    fn a_very_long_ring_of_calls_is_ordered_without_recursion() {
+        let model = chain(true);
+        let group: Vec<_> = (0..FUNCTIONS).map(FuncId).collect();
+        let order = on_a_small_stack(|| callees_first(&model, &group));
+        assert_eq!(order, (0..FUNCTIONS).rev().map(FuncId).collect::<Vec<_>>());
     }
 }

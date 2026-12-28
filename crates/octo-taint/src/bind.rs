@@ -240,9 +240,17 @@ struct RvalSite {
     origin_range: ByteSpan,
     /// A variable read, possibly through fields, subscripts or dereferences.
     is_var: bool,
+    /// The index that an element is read with.
+    is_index: bool,
+    /// That index or a part of it. It stands for a focus only where it is the focus. A source
+    /// here is noted as not analyzed: the element that is read is not tainted by its index.
+    in_index: bool,
     /// The callee of the call that this is the receiver of, or a part of it: `x.run`, in C++ only
     /// `run`.
     callee: Option<ByteSpan>,
+    /// Of an index, the smallest test around it that gives no value, as the `b[i]` of
+    /// `1 if b[i] else 2`.
+    test: Option<ByteSpan>,
 }
 
 #[inline]
@@ -251,6 +259,7 @@ pub(crate) fn span_contains(outer: ByteSpan, inner: ByteSpan) -> bool {
 }
 
 fn collect_rval_sites(
+    cfg: &FunctionCfg,
     ast: Option<&NormalizedAst>,
     owner: RvalOwner,
     rv: &Rval,
@@ -266,20 +275,24 @@ fn collect_rval_sites(
             span: ast_span_of(ast, rv.origin_ast, rv.origin.range),
             origin_range: rv.origin.range,
             is_var: matches!(rv.kind, RvalKind::Var(_)),
+            is_index: false,
+            in_index: false,
             callee: None,
+            test: None,
         });
     }
-    match &rv.kind {
-        RvalKind::Var(_) | RvalKind::Literal => {}
-        RvalKind::Unary(inner) => collect_rval_sites(ast, owner, inner, out),
-        RvalKind::Binary(l, r) => {
-            collect_rval_sites(ast, owner, l, out);
-            collect_rval_sites(ast, owner, r, out);
+    for part in rv.parts() {
+        collect_rval_sites(cfg, ast, owner, part, out);
+    }
+    // An index is read with its element, so a sink, a source or a focus can be on it.
+    for index in cfg.indexes_of(rv) {
+        let at = out.len();
+        collect_rval_sites(cfg, ast, owner, index, out);
+        for site in &mut out[at..] {
+            site.in_index = true;
         }
-        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
-            for item in items {
-                collect_rval_sites(ast, owner, item, out);
-            }
+        if let Some(site) = out.get_mut(at) {
+            site.is_index = true;
         }
     }
 }
@@ -363,11 +376,11 @@ fn collect_sites(
             let owner = RvalOwner::Instr(instr.id);
             match &instr.kind {
                 IlInstrKind::Assign { src, .. } => {
-                    collect_rval_sites(ast, owner, src, &mut rval_sites)
+                    collect_rval_sites(cfg, ast, owner, src, &mut rval_sites)
                 }
                 IlInstrKind::Call(call) => {
                     if let CallTarget::Dynamic(rv) = &call.callee {
-                        collect_rval_sites(ast, owner, rv, &mut rval_sites);
+                        collect_rval_sites(cfg, ast, owner, rv, &mut rval_sites);
                     }
                     let callee = match &call.callee {
                         CallTarget::Direct {
@@ -383,21 +396,21 @@ fn collect_sites(
                     };
                     if let Some(recv) = call.receiver.as_ref().filter(is_written) {
                         let receiver = rval_sites.len();
-                        collect_rval_sites(ast, owner, recv, &mut rval_sites);
+                        collect_rval_sites(cfg, ast, owner, recv, &mut rval_sites);
                         for part in &mut rval_sites[receiver..] {
                             part.callee = callee;
                         }
                     }
                     for a in &call.args {
-                        collect_rval_sites(ast, owner, a, &mut rval_sites);
+                        collect_rval_sites(cfg, ast, owner, a, &mut rval_sites);
                     }
                     for (_, v) in &call.kwargs {
-                        collect_rval_sites(ast, owner, v, &mut rval_sites);
+                        collect_rval_sites(cfg, ast, owner, v, &mut rval_sites);
                     }
                 }
                 IlInstrKind::Opaque { inputs, .. } => {
                     for inp in inputs {
-                        collect_rval_sites(ast, owner, inp, &mut rval_sites);
+                        collect_rval_sites(cfg, ast, owner, inp, &mut rval_sites);
                     }
                 }
             }
@@ -405,15 +418,37 @@ fn collect_sites(
         let term_owner = RvalOwner::Terminator(bb.id);
         match &bb.terminator {
             Terminator::Branch { cond, .. } => {
-                collect_rval_sites(ast, term_owner, cond, &mut rval_sites)
+                collect_rval_sites(cfg, ast, term_owner, cond, &mut rval_sites)
             }
             Terminator::Return(Some(rv)) | Terminator::Throw(Some(rv)) => {
-                collect_rval_sites(ast, term_owner, rv, &mut rval_sites);
+                collect_rval_sites(cfg, ast, term_owner, rv, &mut rval_sites);
             }
             _ => {}
         }
     }
+    mark_tests(cfg, ast, &mut rval_sites);
     (sites, rval_sites)
+}
+
+/// Sets [`RvalSite::test`]. The test of a branch that an instruction also reads is a value, as the
+/// left operand of an `or` that assigns, or of `a ?: b`.
+fn mark_tests(cfg: &FunctionCfg, ast: Option<&NormalizedAst>, rval_sites: &mut [RvalSite]) {
+    let read: FxHashSet<ByteSpan> = rval_sites
+        .iter()
+        .filter(|value| value.is_var && matches!(value.owner, RvalOwner::Instr(_)))
+        .map(|value| value.span)
+        .collect();
+    let tests = cfg.blocks.iter().filter_map(|bb| match &bb.terminator {
+        Terminator::Branch { cond, .. } => {
+            Some(ast_span_of(ast, cond.origin_ast, cond.origin.range))
+        }
+        _ => None,
+    });
+    let tests: Vec<ByteSpan> = tests.filter(|span| !read.contains(span)).collect();
+    for index in rval_sites.iter_mut().filter(|value| value.is_index) {
+        let around = tests.iter().filter(|&&t| span_contains(t, index.span));
+        index.test = around.min_by_key(|t| t.end - t.start).copied();
+    }
 }
 
 fn bind_taint_specs_inner(
@@ -568,8 +603,8 @@ fn bind_taint_specs_inner(
             }
             TaintClauseKind::Sink => {
                 let (report_file, report_span) = resolve_span(spec.report_span);
-                let places = sink_places(cfg, ast, &sites, &rval_sites, spec);
-                for (owner, focus) in places.checked {
+                let places = sink_places(cfg, ast, &sites, &rval_sites, specs, spec);
+                for (owner, focus) in places.checked.into_iter().chain(places.indexes) {
                     let sink = BoundSink {
                         focus,
                         report_file,
@@ -692,10 +727,13 @@ fn is_in_function(cfg: &FunctionCfg, cfg_span: ByteSpan, spec: &RawSpecMatch) ->
 struct SinkPlaces {
     /// The instructions and terminators that the sink matches, or that take the value it matches.
     matched: Vec<RvalOwner>,
-    /// Where a value is checked, and which one: everything that is taken there, or the focus. There
-    /// are none if the focus is no value that the analysis sees, such as an index, the name of a
-    /// method, or what is assigned to.
+    /// Where a value is checked, and which one. Without a focus, everything that a matched place
+    /// takes. With one, the values at the focus. The program may have none there, as at the name of
+    /// a method or at what is assigned to. Then the matched places are checked as a whole if the
+    /// focus is all of the match or the place is not followed, and nothing is checked otherwise.
     checked: Vec<(RvalOwner, Option<FocusTarget>)>,
+    /// The indexes in a sink that is a value, which are checked as well.
+    indexes: Vec<(RvalOwner, Option<FocusTarget>)>,
 }
 
 fn sink_places(
@@ -703,28 +741,100 @@ fn sink_places(
     ast: Option<&NormalizedAst>,
     sites: &[InstrSite],
     rval_sites: &[RvalSite],
+    specs: &[RawSpecMatch],
     spec: &RawSpecMatch,
 ) -> SinkPlaces {
     let matched = matched_by_sink(cfg, ast, sites, rval_sites, spec);
     let whole = |&owner: &RvalOwner| (owner, None);
-    let Some(focus) = spec.focus else {
+    let Some(focus) = spec.focus.or_else(|| value_only(sites, rval_sites, spec)) else {
         let checked = matched.iter().map(whole).collect();
-        return SinkPlaces { matched, checked };
+        let indexes = Vec::new();
+        return SinkPlaces {
+            matched,
+            checked,
+            indexes,
+        };
     };
     let values = focused_values(cfg, ast, rval_sites, focus, spec.exact);
-    let target = |value: &RvalSite| FocusTarget {
-        node: value.origin_ast.unwrap_or(focus.node),
-        span: value.origin_range,
-    };
-    let mut checked: Vec<_> = values.iter().map(|v| (v.owner, Some(target(v)))).collect();
-    if checked.is_empty() {
+    let mut checked: Vec<_> = values.iter().map(|v| value_check(v, focus)).collect();
+    // What an expression that is not followed, as `co_await a`, is made of is in its instruction.
+    let is_unfollowed = sites
+        .iter()
+        .any(|site| site.is_opaque && site.origin_ast == Some(focus.node));
+    if checked.is_empty() || is_unfollowed {
         let opaque = sites.iter().filter(|site| site.is_opaque);
         let opaque: BTreeSet<IlNodeId> = opaque.map(|site| site.id).collect();
         let is_opaque =
             |owner: &&RvalOwner| matches!(owner, RvalOwner::Instr(id) if opaque.contains(id));
-        checked.extend(matched.iter().filter(is_opaque).map(whole));
+        // A metavariable can also stand for a statement, such as a call whose result nothing takes.
+        // It has no value, so it is checked as a whole.
+        let is_whole_match = focus.span == spec.match_span;
+        let is_checked = |owner: &&RvalOwner| is_whole_match || is_opaque(owner);
+        checked.extend(matched.iter().filter(is_checked).map(whole));
     }
-    SinkPlaces { matched, checked }
+    SinkPlaces {
+        indexes: checked_indexes(rval_sites, specs, spec.rule_id, focus),
+        matched,
+        checked,
+    }
+}
+
+/// The check of `value`, found at `focus`.
+fn value_check(value: &RvalSite, focus: FocusTarget) -> (RvalOwner, Option<FocusTarget>) {
+    let target = FocusTarget {
+        node: value.origin_ast.unwrap_or(focus.node),
+        span: value.origin_range,
+    };
+    (value.owner, Some(target))
+}
+
+/// An element is not tainted by its index, but a sink that is a value sees the indexes in it.
+fn checked_indexes(
+    rval_sites: &[RvalSite],
+    specs: &[RawSpecMatch],
+    rule_id: RuleId,
+    focus: FocusTarget,
+) -> Vec<(RvalOwner, Option<FocusTarget>)> {
+    // Only a sanitizer of the same rule cleans, in the range that it cleans. An exact one cleans
+    // what it returns, which does not reach into a sink that stands inside its arguments.
+    let is_clean = |span| {
+        let mut sanitizers = specs
+            .iter()
+            .filter(|s| s.rule_id == rule_id && s.role == TaintClauseKind::Sanitizer);
+        sanitizers.any(|s| {
+            let cleaned = bound_part(s).1;
+            span_contains(cleaned, span)
+                && (!s.exact || cleaned == span || span_contains(focus.span, cleaned))
+        })
+    };
+    // A test within the focus gives the value nothing.
+    let is_in_test = |test: Option<ByteSpan>| {
+        test.is_some_and(|test| test != focus.span && span_contains(focus.span, test))
+    };
+    let indexes = rval_sites.iter().filter(|value| {
+        value.is_index
+            && span_contains(focus.span, value.span)
+            && !is_in_test(value.test)
+            && !is_clean(value.span)
+    });
+    indexes.map(|v| value_check(v, focus)).collect()
+}
+
+/// The match as a focus, where the program reads it as a value and no instruction computes it:
+/// `$X.name` or `"k"` in a call, `a * b` in `foo(x, a * b)`. That value is the sink, not the
+/// instruction that reads it. A match that is computed, which means that it has an instruction of its
+/// own, such as a call, is left to stand for that instruction.
+fn value_only(
+    sites: &[InstrSite],
+    rval_sites: &[RvalSite],
+    spec: &RawSpecMatch,
+) -> Option<FocusTarget> {
+    let (node, span) = (spec.ast_node, spec.match_span);
+    let is_read = rval_sites
+        .iter()
+        .any(|value| value.origin_ast == Some(node));
+    let is_computed = sites.iter().any(|site| site.origin_ast == Some(node));
+    (is_read && !is_computed).then_some(FocusTarget { node, span })
 }
 
 /// The instructions and terminators that a sink matches, or that take the value it matches.
@@ -789,8 +899,9 @@ fn focused_values<'a>(
     let select = |is_read: &dyn Fn(&RvalSite) -> bool| -> Vec<&'a RvalSite> {
         rval_sites.iter().filter(|value| is_read(value)).collect()
     };
-    let named =
-        select(&|value| value.origin_ast == Some(focus.node) || (!exact && is_inside(value.span)));
+    let named = select(&|value| {
+        value.origin_ast == Some(focus.node) || (!exact && !value.in_index && is_inside(value.span))
+    });
     if !named.is_empty() {
         return named;
     }
@@ -807,7 +918,8 @@ fn focused_values<'a>(
         .map(|instr| instr.id)
         .collect();
     let parts = select(&|value| {
-        is_inside(value.span)
+        !value.in_index
+            && is_inside(value.span)
             && !value.callee.is_some_and(is_inside)
             && !matches!(value.owner, RvalOwner::Instr(id) if inner.contains(&id))
     });
@@ -860,17 +972,18 @@ pub fn unanalyzed_matches_by_role(
         let (instrs, rvals) = collect_sites(cfg, Some(ast));
         let mut sites: Vec<(Option<AstNodeId>, ByteSpan)> = Vec::new();
         sites.extend(instrs.iter().map(|s| (s.origin_ast, s.span)));
-        sites.extend(rvals.iter().map(|s| (s.origin_ast, s.span)));
+        let read = rvals.iter().filter(|s| !s.in_index);
+        sites.extend(read.map(|s| (s.origin_ast, s.span)));
         // A source also binds to what is read through it.
         let bases: FxHashSet<AstNodeId> = rvals
             .iter()
-            .filter(|s| s.is_var)
+            .filter(|s| s.is_var && !s.in_index)
             .flat_map(|s| chain_of(cfg, s))
             .collect();
         lost.retain(|spec| {
             let (node, span) = bound_part(spec);
             let is_bound = if spec.role == TaintClauseKind::Sink {
-                let places = sink_places(cfg, Some(ast), &instrs, &rvals, spec);
+                let places = sink_places(cfg, Some(ast), &instrs, &rvals, specs, spec);
                 // Where the program has no value at the focus, it is enough to know the match.
                 let is_checked = !places.checked.is_empty();
                 is_checked || (!has_value(ast, node) && !places.matched.is_empty())
@@ -1104,6 +1217,8 @@ fn select_exact_rval(
     }
     sites
         .iter()
+        // An index inside the match is not the match.
+        .filter(|s| !s.in_index || s.span == target_span)
         .filter(|s| span_contains(target_span, s.span))
         .max_by_key(|s| s.span.len())
 }
