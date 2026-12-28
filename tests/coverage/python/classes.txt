@@ -2321,6 +2321,21 @@ def main():
     vars(a).update(show=Base().show)
     a.show(src())
 
+=== class-with-a-setattr-of-its-own-writes-no-name
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    show = None
+class Frozen:
+    def __setattr__(self, name, value):
+        raise AttributeError(name)
+def main():
+    try:
+        A().show(src())
+    except TypeError:
+        pass
+
 === another-name-that-delattr-deletes-does-not-count
 class Base:
     def show(self, v):

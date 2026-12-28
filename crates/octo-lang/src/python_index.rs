@@ -867,8 +867,9 @@ fn name_written_by_call<'a>(
 /// `__dict__`, or one of those functions other than by a call of its name, may write any.
 fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    // Where one of the functions that write a name is mentioned, and where it is called.
-    let (mut mentioned, mut called) = (Vec::new(), FxHashSet::default());
+    // Where one of the functions that write a name is mentioned, and where that is no use of it as a
+    // value: a call of it, or a `def` of that name.
+    let (mut mentioned, mut no_value) = (Vec::new(), FxHashSet::default());
     for at in 0..ast.nodes.len() {
         let id = AstNodeId(at as u32);
         let (node, children) = (ast.node(id), ast.child_ids(id));
@@ -882,15 +883,18 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
             (AstNodeKind::Delete, _) => Some(children),
             (AstNodeKind::Call, _) => {
                 if let Some((function, name)) = name_written_by_call(ast, children) {
-                    called.insert(function);
+                    no_value.insert(function);
                     names.insert(name.to_string());
                 }
                 None
             }
+            (AstNodeKind::FunctionDef, _) => {
+                no_value.extend(children.first());
+                None
+            }
             (AstNodeKind::Identifier, _) => {
-                let text = ast.node_text(id);
                 if matches!(
-                    text,
+                    ast.node_text(id),
                     "setattr" | "__setattr__" | "delattr" | "__delattr__" | "__dict__"
                 ) {
                     mentioned.push(id);
@@ -912,7 +916,7 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
             }
         }
     }
-    if mentioned.iter().any(|id| !called.contains(id)) {
+    if mentioned.iter().any(|id| !no_value.contains(id)) {
         names.insert(ANY_NAME.to_string());
     }
     names
