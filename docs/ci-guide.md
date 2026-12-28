@@ -7,6 +7,7 @@ shell command. Each match is a *finding*. A *CI job* is the automatic run that c
 ## Run it
 
 ```sh
+set -e    # stop if the checksum is wrong
 sha256sum -c SHA256SUMS
 tar xzf octoscanner-0.1.0-x86_64-unknown-linux-gnu.tar.gz
 scanner=$PWD/octoscanner-0.1.0-x86_64-unknown-linux-gnu/octoscanner
@@ -85,7 +86,8 @@ dangerous. `jobs` is the number of workers (`default`: 12 here), `group peak` th
 job held in MiB, and `degradations` how often something was not analysed in full. Measured with
 the code of develop at 7179758 on 12 CPUs (django 5.1.15, prometheus v0.308.0, redis 7.4.1,
 ccache v4.11.3): the worst peak and median time of 3 runs, with other small work on the machine,
-so the times are rough.
+so the times are rough. The files of the project were read once before, so the memory for
+reading them is not in the numbers; the system can take that memory back when it runs short.
 
 | sources | files | binary | jobs | format | result | group peak | anon (sampled) | file (sampled) | process peak | report | time s | findings | degradations |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -115,7 +117,8 @@ python3 scripts/run_ci_trial.py /path/to/project --rules /path/to/rules \
   --binary /path/to/octoscanner --jobs 1,default
 ```
 
-Add `--memory-max 1G` to see whether a scan fits into a limit. The numbers for the whole job need
+Add `--memory-max 1G` to see whether a scan fits into a limit, and then try the whole job once on
+a fresh runner: it does more than the scan. The numbers for the whole job need
 Linux 5.19 and systemd 253 with a user session, which many CI runners lack.
 
 ## Build it from source

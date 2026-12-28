@@ -315,7 +315,7 @@ def parse_arguments(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--memory-max", help="memory limit of the job, such as 512M")
     parser.add_argument("--work-dir", type=Path, default=Path("/var/tmp"),
                         help="where reports are written; a disk, not a file system in memory")
-    args = parser.parse_args(argv[:cut])
+    args = parser.parse_intermixed_args(argv[:cut])
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
     return args, argv[cut + 1:]

@@ -326,8 +326,8 @@ sys.exit({code})
             path.write_text("call()\n")
         rules = self.write("rules.yaml", "rules: []\n")
         old = self.scanner("old")
-        argv = [str(small), str(large), "--rules", str(rules), "--work-dir", str(self.root), "--repeat", "1",
-                "--binary", str(old), "--jobs", "1,2"]
+        argv = [str(small), "--rules", str(rules), "--work-dir", str(self.root), "--repeat", "1",
+                "--binary", str(old), "--jobs", "1,2", str(large)]
         output = io.StringIO()
         with patch.object(trial, "why_no_cgroup", return_value="no user bus"), redirect_stdout(output):
             code = trial.main(argv)

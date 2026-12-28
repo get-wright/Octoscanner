@@ -8,8 +8,7 @@ once; `watch` stays and reports again when a file changes.
 ## Run it
 
 ```sh
-sha256sum -c SHA256SUMS
-tar xzf octoscanner-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c SHA256SUMS && tar xzf octoscanner-0.1.0-x86_64-unknown-linux-gnu.tar.gz
 cd octoscanner-0.1.0-x86_64-unknown-linux-gnu
 ./octoscanner scan --rules /path/to/rules /path/to/project
 ```
