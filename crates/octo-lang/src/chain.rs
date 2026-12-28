@@ -5,10 +5,10 @@
 //! table a source or sanitizer matching `a` or `a.b` would have no IL node to bind to.
 
 use crate::c_family::is_unary;
+use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::{is_fn_proto, is_reference_declarator};
 use crate::cpp_names::{library_name, written_name};
 use crate::nesting::{add_left_behind, link_inner_functions};
-use crate::vocab;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, FileSymbols, FunctionCfg,
     IlInstrKind, IncompleteCode, LanguageId, Lval, NormalizedAst, Rval, RvalKind, SymbolId,
@@ -207,7 +207,7 @@ fn whole_args(
                 // A library function takes its pointers by value. Another function of its name,
                 // or a variable, may not; `std::` never names one of those.
                 let is_other = may_move.contains(callee.trim_start_matches("::"));
-                if is_other || !can_call_library(ast, callee, args) {
+                if is_other || !is_known_c_stdlib_fn(callee) {
                     args.iter().copied().for_each(moves);
                 }
             }
@@ -248,20 +248,6 @@ fn whole_args(
         }
     });
     whole
-}
-
-/// Whether a call of `name` with `args` can be one of the C library function of that name. With
-/// more arguments than that takes it is one of another function. Fewer may be all that is written:
-/// a macro may stand for several.
-fn can_call_library(ast: &NormalizedAst, name: &str, args: &[AstNodeId]) -> bool {
-    let packs = args.iter().filter(|&&arg| is_pack(ast, arg)).count();
-    let function = vocab::c().get(name);
-    function.is_some_and(|function| !function.passes_more(args.len(), packs))
-}
-
-/// Whether the argument `arg` is `xs...`, which passes any number of values.
-pub(crate) fn is_pack(ast: &NormalizedAst, arg: AstNodeId) -> bool {
-    ast.node_text(arg).ends_with("...")
 }
 
 /// `id` and everything below it.

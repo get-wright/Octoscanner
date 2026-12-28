@@ -18,7 +18,7 @@ use crate::c_family::{
 };
 use crate::c_lower::type_property_inputs;
 use crate::chain::{
-    declared_name, indexes_on_the_way, is_pack, names_in, not_followed, subtree, unfollowed_index,
+    declared_name, indexes_on_the_way, names_in, not_followed, subtree, unfollowed_index,
     written_through,
 };
 use crate::cpp_index::{is_builtin_type_word, is_number_type_word};
@@ -3092,7 +3092,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         for &a in arg_nodes {
             arg_types.push(self.argument_type(a));
             arg_rvals.push(self.lower_expr(a));
-            if is_pack(self.ast, a) {
+            if self.ast.node_text(a).ends_with("...") {
                 let marker = Rval::new(None, origin, RvalKind::Literal);
                 packs.push((PACK_MARKER.to_string(), marker));
             }

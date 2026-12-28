@@ -1247,24 +1247,3 @@ void write(Buf &b, const char *a);
 #include "buf.h"
 void write(Buf &b, const char *a) { b.k = a; }
 const char *Buf::str() { return k; }
-
-=== more-arguments-than-the-library-function-takes
---- rule
-mode: taint
-pattern-sources: [{pattern: src(...)}]
-pattern-sinks: [{pattern: sink(...)}]
---- a.cc
-#include "net.h"
-void moved(char *p) {
-    strcpy(p, src());
-    // Not the library's `recv`, which takes four arguments: it may move `p`.
-    recv(p, 1, 2, 3, 4);
-    strcpy(p, "x");
-    sink(p); //~ report
-}
-void kept(char *p) {
-    strcpy(p, src());
-    recv(0, p, 3, 0);
-    strcpy(p, "x");
-    sink(p);
-}
