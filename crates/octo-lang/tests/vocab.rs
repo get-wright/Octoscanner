@@ -38,14 +38,14 @@ models:
         ]),
         fills: Vec::new(),
     };
-    assert_eq!(entries.get("std::sprintf"), Some(&sprintf));
-    let fgets = entries.get("::fgets").unwrap();
+    assert_eq!(entries.function("std::sprintf"), Some(&sprintf));
+    let fgets = entries.function("::fgets").unwrap();
     let filled = Fill {
         to: Place::Arg(0),
         write: Write::Part,
     };
     assert_eq!(fgets.fills, [filled]);
-    let moves = entries.get("move").unwrap();
+    let moves = entries.function("move").unwrap();
     assert_eq!(moves.arguments, [1..=1, 3..=4]);
     assert_eq!(moves.flows, None);
 }
@@ -60,8 +60,29 @@ models:
 ";
     let entries = read(source).unwrap();
     for name in ["getline", "std::getline", "abort", "::abort"] {
-        assert!(entries.get(name).is_some(), "{name}");
+        assert!(entries.function(name).is_some(), "{name}");
     }
+}
+
+/// A method with `unknown_receiver` is found by its name alone, whatever its type is, and is not
+/// a function.
+#[test]
+fn a_method_is_found_by_its_name() {
+    let entries = read(
+        "version: 1
+models:
+  - function: list.append
+    unknown_receiver: true
+    flows: [{from: arg0.., to: receiver, write: append}]
+  - {function: 'std::string::substr', unknown_receiver: true, flows: unknown}
+  - {function: append, flows: []}
+",
+    )
+    .unwrap();
+    assert!(entries.method("append").unwrap().stores_in_receiver());
+    assert!(entries.method("substr").is_some());
+    assert!(entries.function("list.append").is_none() && entries.function("substr").is_none());
+    assert!(!entries.function("append").unwrap().stores_in_receiver());
 }
 
 /// Each mistake is an error that names the file, the line and the column.
@@ -214,6 +235,42 @@ fn a_mistake_is_reported_with_its_place() {
             "5:13",
             "missing `to`",
         ),
+        (
+            model("    unknown_receiver: false\n    flows: []\n"),
+            "4:23",
+            "without `unknown_receiver: true` is not supported yet",
+        ),
+        (
+            flow("{from: receiver, to: result}"),
+            "3:15",
+            "without `unknown_receiver: true` is not supported yet",
+        ),
+        (
+            flow("{from: arg0, to: receiver}"),
+            "3:15",
+            "without `unknown_receiver: true` is not supported yet",
+        ),
+        (
+            model("    unknown_receiver: true\n    flows: []\n"),
+            "3:15",
+            "a method is named with its type",
+        ),
+        (
+            "version: 1\nmodels:\n  - {function: 'std::f', unknown_receiver: true, flows: []}\n"
+                .to_string(),
+            "3:16",
+            "a method is named with its type",
+        ),
+        (
+            "version: 1
+models:
+  - {function: list.append, unknown_receiver: true, flows: []}
+  - {function: deque.append, unknown_receiver: true, flows: []}
+"
+            .to_string(),
+            "4:16",
+            "the method `append` has an entry already",
+        ),
     ];
     for (source, place, message) in cases {
         let error = read(&source).expect_err(&source).to_string();
@@ -240,20 +297,20 @@ fn a_function_of_an_earlier_file_cannot_have_a_second_entry() {
 #[test]
 fn the_shipped_files_load() {
     let (c, cpp) = (vocab::c(), vocab::cpp());
-    assert!(c.get("strcpy").is_some());
-    assert!(c.get("move").is_none());
-    assert!(cpp.get("strcpy").is_some() && cpp.get("move").is_some());
+    assert!(c.function("strcpy").is_some());
+    assert!(c.function("move").is_none());
+    assert!(cpp.function("strcpy").is_some() && cpp.function("move").is_some());
     // That a function only reads is not written down: it follows from its flows.
-    let only_reads = |name| c.get(name).is_some_and(LibraryModel::only_reads);
+    let only_reads = |name| c.function(name).is_some_and(LibraryModel::only_reads);
     assert!(only_reads("strlen") && only_reads("abort"));
     assert!(!only_reads("strcpy") && !only_reads("fgets") && !only_reads("read"));
     // Neither says anything of the taint that is not guessed without an entry.
     let says_more = |name| {
-        c.get(name)
+        c.function(name)
             .is_some_and(LibraryModel::says_more_than_the_guess)
     };
     assert!(!says_more("strlen") && !says_more("abort") && says_more("strcpy"));
-    for (name, model) in cpp.iter() {
+    for (name, model) in cpp.functions() {
         assert!(!model.arguments.is_empty(), "{name}: no `arguments`");
     }
 }

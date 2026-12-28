@@ -78,12 +78,12 @@ impl LibraryModelCatalog {
             (Place::ArgsFrom(1), Place::Arg(0), Write::Part),
             (ARGUMENTS, Place::Result, Write::Part),
         ]);
-        catalog.functions.add("copy", copy);
+        catalog.functions.add_function("copy", copy);
         let append = passing([
             (Place::Arg(0), Place::Result, Write::Part),
             (Place::ArgsFrom(1), Place::Result, Write::Append),
         ]);
-        catalog.functions.add("append", append);
+        catalog.functions.add_function("append", append);
         catalog
     }
 
@@ -104,7 +104,7 @@ impl LibraryModelCatalog {
         };
         let function = match call.receiver {
             Some(_) => None,
-            None => self.functions.get(name),
+            None => self.functions.function(name),
         };
         let method = name.rsplit('.').next()?;
         function
@@ -118,7 +118,7 @@ impl LibraryModelCatalog {
         let CallTarget::Direct { name, .. } = &call.callee else {
             return None;
         };
-        self.functions.get(name)
+        self.functions.function(name)
     }
 }
 

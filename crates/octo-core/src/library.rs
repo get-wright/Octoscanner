@@ -103,6 +103,12 @@ impl LibraryModel {
         flows.any(|flow| flow.to != Place::Result && flow.from.has_arg(position))
     }
 
+    /// Whether a flow starts or ends in a receiver, which only a method has.
+    pub fn uses_receiver(&self) -> bool {
+        let mut flows = self.flows.iter().flatten();
+        flows.any(|flow| flow.from == Place::Receiver || flow.to == Place::Receiver)
+    }
+
     /// Whether the function stores what it gets in its receiver (`got.append(x)`).
     pub fn stores_in_receiver(&self) -> bool {
         self.flows_to(Place::Receiver).next().is_some()
@@ -130,33 +136,48 @@ impl LibraryModel {
     }
 }
 
-/// The library models of a language, by the names of the functions.
+/// The library models of a language: those of functions, by their names, and those of methods.
 #[derive(Clone, Debug, Default)]
 pub struct Vocab {
     functions: FxHashMap<String, LibraryModel>,
+    /// By the name of the method alone: they hold where the type of the object is not known.
+    methods: FxHashMap<String, LibraryModel>,
 }
 
 impl Vocab {
     /// The entry of the function `name`, which may be written with `std::` or `::`.
-    pub fn get(&self, name: &str) -> Option<&LibraryModel> {
+    pub fn function(&self, name: &str) -> Option<&LibraryModel> {
         self.functions.get(without_std_prefix(name))
     }
 
-    /// Adds the entry of `name`, stored as [`Self::get`] looks it up, or returns false if it has
-    /// one.
-    pub fn add(&mut self, name: &str, model: LibraryModel) -> bool {
-        let name = without_std_prefix(name);
-        let is_new = !self.functions.contains_key(name);
-        if is_new {
-            self.functions.insert(name.to_string(), model);
-        }
-        is_new
+    /// The entry for a method called `name`, whatever the type of the object is.
+    pub fn method(&self, name: &str) -> Option<&LibraryModel> {
+        self.methods.get(name)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &LibraryModel)> {
+    /// Adds the entry of the function `name`, stored as [`Self::function`] looks it up, or
+    /// returns false if it has one.
+    pub fn add_function(&mut self, name: &str, model: LibraryModel) -> bool {
+        add(&mut self.functions, without_std_prefix(name), model)
+    }
+
+    /// Adds the entry for methods called `name`, or returns false if there is one.
+    pub fn add_method(&mut self, name: &str, model: LibraryModel) -> bool {
+        add(&mut self.methods, name, model)
+    }
+
+    pub fn functions(&self) -> impl Iterator<Item = (&str, &LibraryModel)> {
         let entries = self.functions.iter();
         entries.map(|(name, model)| (name.as_str(), model))
     }
+}
+
+fn add(entries: &mut FxHashMap<String, LibraryModel>, name: &str, model: LibraryModel) -> bool {
+    let is_new = !entries.contains_key(name);
+    if is_new {
+        entries.insert(name.to_string(), model);
+    }
+    is_new
 }
 
 /// [`LibraryModel::passes_more`] for one of the ranges.
