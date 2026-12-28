@@ -248,7 +248,7 @@ def main():
     sink(A.mk(src())) #~ report
     sink(A.st(src())) #~ report
     sink(A().mk(src())) #~ report
-    sink(A().st(src())) #~ report, gap #25
+    sink(A().st(src())) #~ report
 
 === classmethod-factory
 class A:
@@ -284,7 +284,7 @@ class A:
     def s(x):
         return x
     def go(self, x):
-        sink(self.s(x)) #~ report, gap #25
+        sink(self.s(x)) #~ report
         sink(A.s(x)) #~ report
 def main():
     A().go(src())
@@ -293,8 +293,8 @@ def main():
 class A:
     @staticmethod
     def s(x, y):
-        sink(x) #~ report, gap #25
-        sink(y) #~ clean, gap #25
+        sink(x) #~ report
+        sink(y)
 def main():
     A().s(src(), "ok")
 
@@ -2371,7 +2371,7 @@ class Base:
 class Child(Base):
     @staticmethod
     def handle(v):
-        sink(v) #~ report, gap no-issue: a static method called through an object is not followed
+        sink(v) #~ report
 def main():
     Child().show(src())
 
@@ -2521,3 +2521,147 @@ class Child(Base):
         sink(v) #~ report
 def main():
     Child().show(src())
+
+=== static-method-called-through-an-object
+class Base:
+    @staticmethod
+    def a(x, y):
+        sink(x) #~ report
+        sink(y)
+    @staticmethod
+    def b(x, y):
+        sink(x) #~ report
+        sink(y)
+    @staticmethod
+    def c(x, y):
+        sink(x) #~ report
+        sink(y)
+    @staticmethod
+    def d(x, y):
+        sink(x) #~ report
+        sink(y)
+    def show(self):
+        self.a(src(), "k")
+        f = self.b
+        f(src(), "k")
+class Child(Base):
+    def up(self):
+        super().c(src(), "k")
+def main():
+    Base().show()
+    Child().up()
+    Base().d(src(), "k")
+
+=== method-called-through-cls-gets-no-class
+def loud(obj, x, y):
+    sink(x) #~ report
+    sink(y)
+class Base:
+    d = loud
+    def a(self, x, y):
+        sink(x) #~ report
+        sink(y)
+    def b(self, x, y):
+        sink(x) #~ report
+        sink(y)
+    def c(self, x, y):
+        sink(x) #~ report
+        sink(y)
+    @staticmethod
+    def e(x, y):
+        sink(x) #~ report
+        sink(y)
+    @classmethod
+    def show(cls, obj):
+        cls.a(obj, src(), "k")
+        f = cls.b
+        f(obj, src(), "k")
+        cls.d(obj, src(), "k")
+        cls.e(src(), "k")
+class Child(Base):
+    @classmethod
+    def up(cls, obj):
+        super().c(obj, src(), "k")
+def main():
+    Base.show(Base())
+    Child.up(Child())
+
+=== method-called-in-new
+class Base:
+    def __new__(cls, x=None, y=None, obj=None):
+        sink(x) #~ report
+        sink(y)
+        if obj is not None:
+            cls.handle(obj, src(), "k")
+        return object.__new__(cls)
+    def handle(self, x, y):
+        sink(x) #~ report
+        sink(y)
+class Child(Base):
+    def __new__(cls):
+        return super().__new__(cls, src(), "k")
+def main():
+    Child()
+    Base(obj=object.__new__(Base))
+
+=== override-reached-through-cls
+class Base:
+    @classmethod
+    def handle(cls, obj, v):
+        pass
+    @classmethod
+    def show(cls, obj, v):
+        cls.handle(obj, v)
+class Child(Base):
+    def handle(self, v):
+        sink(v) #~ report
+def main():
+    Child.show(Child(), src())
+
+=== override-by-a-static-method
+class Base:
+    def a(self, x, y):
+        pass
+    def b(self, x, y):
+        pass
+    def show(self):
+        self.a(src(), "k")
+    @classmethod
+    def look(cls):
+        cls.b(src(), "k")
+class Child(Base):
+    @staticmethod
+    def a(x, y):
+        sink(x) #~ report
+        sink(y)
+    @staticmethod
+    def b(x, y):
+        sink(x) #~ report
+        sink(y)
+def main():
+    Child().show()
+    Child.look()
+
+=== method-with-a-decorator-of-the-project-called-through-cls
+def of_class(f):
+    return classmethod(f)
+class Base:
+    @of_class
+    def handle(cls, v):
+        sink(v) #~ report
+    @classmethod
+    def show(cls):
+        cls.handle(src())
+def main():
+    Base.show()
+
+=== method-called-through-cls-that-is-assigned-again
+class Base:
+    def handle(self, v):
+        sink(v) #~ report
+    @classmethod
+    def show(cls):
+        cls = cls()
+        cls.handle(src())
+def main():
+    Base.show()

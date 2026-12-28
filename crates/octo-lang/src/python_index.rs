@@ -225,6 +225,7 @@ impl FileIndexSummary {
                 || a.is_method != b.is_method
                 || a.is_decorated != b.is_decorated
                 || a.is_class_method != b.is_class_method
+                || a.is_static_method != b.is_static_method
                 || a.is_module != b.is_module
                 || a.nested_funcs != b.nested_funcs
             {
@@ -277,7 +278,10 @@ pub struct PyFuncSummary {
     pub param_names: Vec<String>,
     pub is_method: bool,
     pub is_decorated: bool,
+    /// Also `__init_subclass__` and `__class_getitem__`, which are so without a decorator.
     pub is_class_method: bool,
+    /// Also `__new__`, which is so without a decorator.
+    pub is_static_method: bool,
     pub is_module: bool,
     pub origin: OriginSpan,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
@@ -392,6 +396,7 @@ pub fn extract_file_index_summary(
             is_method: false,
             is_decorated: false,
             is_class_method: false,
+            is_static_method: false,
             is_module: true,
             origin: mod_cfg.origin,
             nested_funcs: BTreeMap::new(),
@@ -434,6 +439,7 @@ pub fn extract_file_index_summary(
                 is_method: false,
                 is_decorated: false,
                 is_class_method: false,
+                is_static_method: false,
                 is_module: false,
                 origin: cfg.origin,
                 nested_funcs: BTreeMap::new(),
@@ -704,6 +710,11 @@ impl<'a> SummaryExtractor<'a> {
             None => (Vec::new(), Vec::new()),
         };
 
+        let in_class = fn_name.as_deref().filter(|_| is_method);
+        let implicit_class_method =
+            matches!(in_class, Some("__init_subclass__" | "__class_getitem__"));
+        let has = |decorator| is_decorated && has_decorator(self.ast, fn_id, decorator);
+
         let func_idx = self.summary.funcs.len();
         self.summary.funcs.push(PyFuncSummary {
             callable,
@@ -721,7 +732,8 @@ impl<'a> SummaryExtractor<'a> {
                 .unwrap_or_default(),
             is_method,
             is_decorated,
-            is_class_method: is_decorated && is_class_method(self.ast, fn_id),
+            is_class_method: implicit_class_method || has("classmethod"),
+            is_static_method: in_class == Some("__new__") || has("staticmethod"),
             is_module: false,
             origin: self.ast.origin_span(fn_id),
             nested_funcs: BTreeMap::new(),
@@ -750,10 +762,10 @@ impl<'a> SummaryExtractor<'a> {
     }
 }
 
-fn is_class_method(ast: &NormalizedAst, function: AstNodeId) -> bool {
+fn has_decorator(ast: &NormalizedAst, function: AstNodeId, name: &str) -> bool {
     let decorated = ast.node(function).parent.map(|id| ast.child_ids(id));
     let mut parts = decorated.into_iter().flatten();
-    parts.any(|&part| ast.node_text(part).trim_start_matches('@').trim() == "classmethod")
+    parts.any(|&part| ast.node_text(part).trim_start_matches('@').trim() == name)
 }
 
 fn collect_global_statements(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<ByteSpan>) {
@@ -1466,6 +1478,9 @@ struct MemberNames {
     /// Those that the body of a class assigns.
     assigned: FxHashSet<String>,
     class_methods: FxHashSet<FuncId>,
+    static_methods: FxHashSet<FuncId>,
+    /// The functions that have a decorator.
+    decorated: FxHashSet<FuncId>,
     /// The lambdas of class bodies.
     lambdas: FxHashSet<FuncId>,
     /// What the files write on an object or a class, see [`written_names`].
@@ -1667,13 +1682,23 @@ fn resolve_file_calls_with_resolver(
         }
 
         // Resolve every call site in this callable.
+        let self_var = f.local_bindings.iter().find_map(|binding| match binding {
+            LocalBindingFact::IsSelf { var } => Some(*var),
+            _ => None,
+        });
+        let class_var = self_var.filter(|&of_self| {
+            (f.is_class_method || f.name.as_deref() == Some("__new__"))
+                && !f.local_bindings.iter().any(|binding| match binding {
+                    LocalBindingFact::AssignCall { var, .. } => *var == of_self,
+                    LocalBindingFact::CopyVar { dst, .. } => *dst == of_self,
+                    _ => false,
+                })
+        });
         let call_ctx = CallResolveCtx {
             file: s.file_id,
             current_class,
-            self_var: f.local_bindings.iter().find_map(|binding| match binding {
-                LocalBindingFact::IsSelf { var } => Some(*var),
-                _ => None,
-            }),
+            self_var,
+            class_var,
             nested_map,
             objects: Objects {
                 classes,
@@ -2024,10 +2049,19 @@ fn build_program_model_with_state_inner(
     }
     for s in summaries {
         member_names.written.extend(s.written.iter().cloned());
-        let functions = s.funcs.iter().filter(|function| function.is_class_method);
-        let functions = functions.map(|function| (s.file_id, function.callable));
-        let functions = functions.filter_map(|key| model.local_to_func.get(&key));
-        member_names.class_methods.extend(functions);
+        for function in &s.funcs {
+            let Some(&id) = model.local_to_func.get(&(s.file_id, function.callable)) else {
+                continue;
+            };
+            let kinds = [
+                (function.is_class_method, &mut member_names.class_methods),
+                (function.is_static_method, &mut member_names.static_methods),
+                (function.is_decorated, &mut member_names.decorated),
+            ];
+            for (_, functions) in kinds.into_iter().filter(|(is_so, _)| *is_so) {
+                functions.insert(id);
+            }
+        }
     }
     for cls in &mut classes {
         let file = cls.file;
@@ -2168,6 +2202,38 @@ impl Objects<'_> {
         methods.collect()
     }
 
+    /// What a method gets for its first parameter. It may be taken from an object, or from the
+    /// class itself (`through_class`), as `A.method(x)` does.
+    fn self_arg(&self, method: FuncId, is_class_method: bool, through_class: bool) -> SelfArg {
+        let names = self.member_names;
+        // The class gives a method as it is. What a decorator makes of it is not known, so a
+        // decorated one is taken to get the class.
+        let is_as_written = !is_class_method && !names.decorated.contains(&method);
+        if names.static_methods.contains(&method) || through_class && is_as_written {
+            SelfArg::None
+        } else {
+            SelfArg::Bound
+        }
+    }
+
+    /// The targets of a call of methods, each with what it gets for its first parameter.
+    fn bound(
+        &self,
+        methods: impl IntoIterator<Item = (FuncId, Option<Wrapper>)>,
+        through_class: bool,
+    ) -> (Vec<FuncId>, SelfArgs) {
+        let targets = methods.into_iter().map(|(method, wrapper)| {
+            let is_class_method = wrapper == Some(Wrapper::Class);
+            (
+                method,
+                self.self_arg(method, is_class_method, through_class),
+            )
+        });
+        let targets: BTreeSet<(FuncId, SelfArg)> = targets.collect();
+        let (targets, self_args): (Vec<FuncId>, Vec<SelfArg>) = targets.into_iter().unzip();
+        (targets, self_args.into())
+    }
+
     /// What a function that a class has under a name stands for. It may be written there as
     /// `wrapper(function)`, and `is_object` tells whether it is read from an object.
     fn found(&self, function: FuncId, wrapper: Option<Wrapper>, is_object: bool) -> ResolvedEntity {
@@ -2220,7 +2286,10 @@ impl Objects<'_> {
                 if self.is_method(*class, name) {
                     if is_held {
                         let owners = self.owners(&[*class], name, 0);
-                        leads.append(&mut self.members(owners, name, true, resolver));
+                        let methods = self.members(owners, name, true, resolver);
+                        // They keep the variable, by which the method may be that of the class.
+                        let object = lead.object;
+                        leads.extend(methods.into_iter().map(|method| Lead { object, ..method }));
                     }
                 } else if self.member_names.assigned.contains(name) {
                     let classes = &self.member_names.subclasses[class];
@@ -2346,6 +2415,9 @@ struct CallResolveCtx<'a> {
     /// The first parameter of a function in a class: the object, which may be one of a subclass,
     /// or the class in a class method. A static method has neither, but is read the same way.
     self_var: Option<SymbolId>,
+    /// `self_var` in a class method or `__new__`, where it stands for the class, unless something
+    /// else is assigned to it.
+    class_var: Option<SymbolId>,
     nested_map: Option<&'a BTreeMap<String, FuncId>>,
     objects: Objects<'a>,
     guessed_vars: &'a FxHashSet<SymbolId>,
@@ -2593,18 +2665,17 @@ fn resolve_on_created(
         return None;
     };
     if ctx.objects.is_method(class, method) {
-        let methods = ctx.objects.methods(class, method, 0, resolver);
-        return Some(vec![(
-            CallResolution::Resolved(methods),
-            SelfArg::Bound.into(),
-        )]);
+        let owners = ctx.objects.owners(&[class], method, 0);
+        let methods = ctx.objects.kinds_of_methods(owners, method, resolver);
+        let (methods, self_args) = ctx.objects.bound(methods, false);
+        return Some(vec![(CallResolution::Resolved(methods), self_args)]);
     }
     let owners = ctx.objects.owners(&[class], method, 0);
     let assigned = ctx.objects.members(owners, method, true, resolver);
     let targets = assigned.iter().filter_map(|lead| lead.target.as_ref());
     let targets = targets.take(ctx.objects.max_poly);
     let mut found: Vec<_> = targets
-        .map(|target| entity_to_call_resolution(ctx, call, target, resolver))
+        .map(|target| entity_to_call_resolution(ctx, call, target, false, resolver))
         .collect();
     // It may always be something else as well.
     let dynamic = IncompleteCode::DynamicDispatchOrReflection;
@@ -2627,6 +2698,14 @@ fn resolve_call_site(
         return lost_call(call, dynamic, resolver);
     };
     let name = lead.text.as_str();
+    // Whether what is called is taken from the class: by `cls.name`, by a variable that holds
+    // that, or by `super()` in a class method.
+    let is_super = call.receiver_is_super || created.is_some_and(|created| created.text == "super");
+    let through_class = ctx.class_var.is_some_and(|class| {
+        let object = call.receiver_var.or(lead.object);
+        let is_of_class = object == Some(class) && call.receiver_is_self_attr.is_none();
+        is_super || is_of_class && name.split('.').count() <= 2
+    });
     let is_local = lead.origin == Origin::Other(Other::Local);
     // Reflection builtins.
     if !is_local && matches!(name, "getattr" | "setattr" | "__import__") {
@@ -2648,7 +2727,7 @@ fn resolve_call_site(
             return (resolution, SelfArg::None.into());
         }
         if let Some(entity) = &lead.target {
-            return entity_to_call_resolution(ctx, call, entity, resolver);
+            return entity_to_call_resolution(ctx, call, entity, through_class, resolver);
         }
         let is_builtin = is_python_builtin(name);
         return match lead.origin {
@@ -2669,19 +2748,21 @@ fn resolve_call_site(
     }
 
     // 2. `super().method(...)` -> next class in C3 MRO after current class.
-    if (call.receiver_is_super || created.is_some_and(|created| created.text == "super"))
+    if is_super
         && let Some(method) = call.method_name.as_deref()
         && let Some(class) = ctx.current_class
     {
-        let methods = ctx.objects.methods(class, method, 1, resolver);
+        let owners = ctx.objects.owners(&[class], method, 1);
+        let methods = ctx.objects.kinds_of_methods(owners, method, resolver);
         if !methods.is_empty() {
-            return (CallResolution::Resolved(methods), SelfArg::Bound.into());
+            let (methods, self_args) = ctx.objects.bound(methods, through_class);
+            return (CallResolution::Resolved(methods), self_args);
         }
     }
 
     // 3. Module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
     if let Some(entity) = &lead.target {
-        return entity_to_call_resolution(ctx, call, entity, resolver);
+        return entity_to_call_resolution(ctx, call, entity, through_class, resolver);
     }
 
     // 4. Method call on a locally known receiver variable (`obj.method(...)`, `self.method(...)`).
@@ -2694,17 +2775,16 @@ fn resolve_call_site(
         let classes = classes
             .iter()
             .filter(|&&class| ctx.objects.is_method(class, method));
-        let methods = classes.flat_map(|&class| ctx.objects.methods(class, method, 0, resolver));
-        let methods: BTreeSet<FuncId> = methods.collect();
-        let targets: Vec<FuncId> = methods.into_iter().collect();
+        let methods = classes.flat_map(|&class| {
+            let owners = ctx.objects.owners(&[class], method, 0);
+            ctx.objects.kinds_of_methods(owners, method, resolver)
+        });
+        let (targets, self_args) = ctx.objects.bound(methods, through_class);
         if targets.len() == 1 {
-            return (CallResolution::Resolved(targets), SelfArg::Bound.into());
+            return (CallResolution::Resolved(targets), self_args);
         }
         if targets.len() > 1 {
-            return (
-                CallResolution::PolymorphicMayTaint(targets),
-                SelfArg::Bound.into(),
-            );
+            return (CallResolution::PolymorphicMayTaint(targets), self_args);
         }
     }
 
@@ -2746,25 +2826,26 @@ fn overrides(
         let dynamic = IncompleteCode::DynamicDispatchOrReflection;
         report(call, dynamic, resolver);
     }
-    let theirs: BTreeSet<FuncId> = if ctx.objects.is_method(class, method) {
-        let theirs = ctx.objects.kinds_of_methods(owners, method, resolver);
-        theirs.into_iter().map(|(method, _)| method).collect()
+    let theirs: BTreeSet<(FuncId, Option<Wrapper>)> = if ctx.objects.is_method(class, method) {
+        ctx.objects.kinds_of_methods(owners, method, resolver)
     } else {
         // The class may be an abstract one. What subclasses assign is followed already, as what
         // the name leads to: adding it here too would reach the limit where there are many.
         let defs = owners
             .iter()
             .filter_map(|owner| classes[owner.0].method(method));
-        defs.collect()
+        defs.map(|def| (def, None)).collect()
     };
-    let theirs = CallResolution::Resolved(theirs.into_iter().collect());
-    Some((theirs, SelfArg::Bound.into()))
+    // `self` is the class where `class_var` is.
+    let (theirs, self_args) = ctx.objects.bound(theirs, ctx.class_var.is_some());
+    Some((CallResolution::Resolved(theirs), self_args))
 }
 
 fn entity_to_call_resolution(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
     entity: &ResolvedEntity,
+    through_class: bool,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, SelfArgs) {
     match entity {
@@ -2780,9 +2861,11 @@ fn entity_to_call_resolution(
             )
         }
         ResolvedEntity::Method(function) | ResolvedEntity::ClassMethod(function) => {
-            let self_arg = match call.method_name {
-                Some(_) => SelfArg::Bound,
-                None => SelfArg::Held,
+            let is_class_method = matches!(entity, ResolvedEntity::ClassMethod(_));
+            let objects = &ctx.objects;
+            let self_arg = match objects.self_arg(*function, is_class_method, through_class) {
+                SelfArg::Bound if call.method_name.is_none() => SelfArg::Held,
+                other => other,
             };
             (CallResolution::Resolved(vec![*function]), self_arg.into())
         }
