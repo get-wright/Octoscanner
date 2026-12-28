@@ -1594,7 +1594,9 @@ fn align_go_struct<'a>(
 }
 
 /// As in Semgrep, a sequence does not start in a package-level declaration of several names and run
-/// on past it.
+/// on past it. One that starts with `x = v`, without a keyword, does not start at package level at
+/// all: each `var` there would begin a walk over the rest of the file, and a dozen of them reach the
+/// limit for matching before the functions are looked at.
 fn starts_in_package_group(
     pattern: &NormalizedAst,
     pat_stmt: AstNodeId,
@@ -1611,7 +1613,8 @@ fn starts_in_package_group(
         .is_some_and(|parent| source.node(parent).kind == AstNodeKind::Module);
     let starts = (pattern.node(pat_stmt).parent)
         .is_some_and(|parent| pattern.child_ids(parent).first() == Some(&pat_stmt));
-    is_top && starts && (lines.len() > 1 || lines.iter().any(several_names))
+    let without_keyword = go_keyword(pattern, pat_stmt).is_none();
+    is_top && starts && (without_keyword || lines.len() > 1 || lines.iter().any(several_names))
 }
 
 /// A Go `struct { ... }`, which only its text tells from other containers.

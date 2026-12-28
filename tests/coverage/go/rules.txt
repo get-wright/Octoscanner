@@ -2534,3 +2534,24 @@ var a, b = safe()
 func f() {
 	sink(a) //~ report
 }
+
+=== rule-package-variable-does-not-exclude-a-function-with-its-own
+--- rule
+patterns:
+  - pattern: sink($X)
+  - pattern-not-inside: |
+      $X = $F(...)
+      ...
+--- a.go
+package main
+
+var a = load()
+
+func f(a string) {
+	sink(a) //~ report
+}
+
+func g() {
+	b := load()
+	sink(b)
+}

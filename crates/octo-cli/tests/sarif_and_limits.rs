@@ -216,6 +216,45 @@ func f(xs []string, ps []*string) {
     }
 }
 
+/// Package-level variables in front of the functions do not use up the limit for matching.
+#[test]
+fn go_package_variables_leave_the_match_limit_to_the_functions() {
+    let dir = TempDir::new("go_package_variables");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"
+rules:
+  - id: hit
+    languages: [go]
+    message: Hit
+    severity: WARNING
+    pattern: |
+      $X = $F(...)
+      ...
+      sink($X)
+"#,
+    );
+    let mut source = String::from("package m\n\n");
+    for i in 0..30 {
+        source.push_str(&format!("var Err{i} = errors.New(\"{i}\")\n"));
+    }
+    for i in 0..300 {
+        source.push_str(&format!(
+            "func f{i}() {{\n\tx := open()\n\tlog(x)\n\tif x.bad {{\n\t\treturn\n\t}}\n\tsink(x)\n}}\n"
+        ));
+    }
+    let code = dir.write("a.go", &source);
+    let out = Command::new(bin())
+        .args(["scan", "--format", "json", "--rules"])
+        .arg(&rules)
+        .arg(&code)
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["findings"].as_array().unwrap().len(), 300);
+    assert_eq!(report["completeness"]["has_degradation"], false);
+}
+
 #[test]
 fn enforces_file_size_depth_node_and_match_state_limits() {
     let dir = TempDir::new("resource_limits");
