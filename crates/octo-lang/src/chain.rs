@@ -379,16 +379,45 @@ fn chain_base(ast: &NormalizedAst, node: AstNodeId) -> Option<AstNodeId> {
 
 /// Whether at most one of the values that a call passes is not written as a literal. What stands
 /// for `*xs`, `xs...` or the results of `f(g())` is written nowhere, so it counts beside what it
-/// comes with.
+/// comes with. A written list, dict or struct counts as the values written in it.
 pub(crate) fn passes_one_value_at_most(
     ast: &NormalizedAst,
     args: &[Rval],
     kwargs: &[(String, Rval)],
 ) -> bool {
-    let is_literal = |value: &&Rval| {
-        let node = value.origin_ast;
-        node.is_some_and(|node| ast.node(node).kind == AstNodeKind::Literal)
-    };
     let values = args.iter().chain(kwargs.iter().map(|(_, value)| value));
-    values.filter(|value| !is_literal(value)).count() <= 1
+    let written = values.map(|value| {
+        let node = value.origin_ast;
+        node.map_or(1, |node| written_values(ast, node))
+    });
+    written.sum::<usize>() <= 1
+}
+
+/// How many values that are no literal are written at `node`.
+fn written_values(ast: &NormalizedAst, node: AstNodeId) -> usize {
+    let kids = ast.child_ids(node);
+    let sum = |kids: &[AstNodeId]| kids.iter().map(|&kid| written_values(ast, kid)).sum();
+    // The braces of a composite literal of Go, not those of a dict of Python.
+    let braces = |node: AstNodeId| {
+        ast.node(node).detail == AstNodeDetail::Container(ContainerKind::List)
+            && ast.node_text(node).starts_with('{')
+    };
+    let container = match ast.node(node).detail {
+        AstNodeDetail::Container(container) => container,
+        _ if ast.node(node).kind == AstNodeKind::UnaryOp && ast.op_text(node) == "&" => {
+            return sum(kids);
+        }
+        _ => return usize::from(ast.node(node).kind != AstNodeKind::Literal),
+    };
+    match (container, kids) {
+        // A composite literal of Go is its type and the values in braces.
+        (ContainerKind::List, &[_, body]) if !braces(node) && braces(body) => sum(&[body]),
+        // The key of a dict or the name of a field only says where the value goes.
+        (ContainerKind::Pair, &[.., value]) => written_values(ast, value),
+        (ContainerKind::List | ContainerKind::Tuple | ContainerKind::Set, _)
+        | (ContainerKind::Dict | ContainerKind::ListSplat | ContainerKind::DictSplat, _) => {
+            sum(kids)
+        }
+        _ => 1,
+    }
 }
