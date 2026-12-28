@@ -1150,6 +1150,25 @@ void f(void) {
     return argv; //~ report
 }
 
+=== rule-name-where-the-parser-is-lost
+--- rule
+pattern: argv
+--- a.c
+void f(int s, char *a) {
+    if (s <= 1)
+        swapcode(long, a, argv) //~ report
+    else
+        swapcode(char, a, argv) //~ report
+}
+void h(void) {
+    long value = 0;
+    GET_NUMERIC_TYPE(value)
+
+    if (argv->data.numeric.flags & PERCENT && value < 0) { //~ report
+        g(1);
+    }
+}
+
 === rule-name-where-it-is-no-value
 --- rule
 pattern: argv

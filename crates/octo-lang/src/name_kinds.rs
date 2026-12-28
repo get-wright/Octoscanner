@@ -57,24 +57,52 @@ impl Names {
     /// Notes what a C or C++ `node` says about the names in it. `may_be_value` tells whether a
     /// parameter can also be read as an expression.
     pub(crate) fn note_c<'t>(&mut self, node: Node<'t>, may_be_value: impl Fn(Node<'t>) -> bool) {
-        // Where the parser is lost, a name alone is not known to be a type.
+        // Where the parser is lost, a name alone is not known to be a type, and `this->a(x);`
+        // among the members of a class can come out as a prototype.
         if node.is_error() || node.has_error() && node.kind().starts_with("preproc_") {
             for name in named_children(node).filter(|c| c.kind() == "type_identifier") {
                 self.note(name, NameKind::Plain);
             }
         }
+        // So may be what a declaration without a type passes: it can be a call.
+        let lost = node.has_error()
+            && matches!(
+                node.kind(),
+                "declaration" | "field_declaration" | "type_definition"
+            );
+        let typeless = node.kind() == "declaration" && node.child_by_field_name("type").is_none();
+        if lost || typeless {
+            let mut cursor = node.walk();
+            for declarator in node.children_by_field_name("declarator", &mut cursor) {
+                if lost {
+                    self.note_read(declarator);
+                } else {
+                    self.note_arguments(unnamed_parameters(declarator));
+                }
+            }
+        }
+        // `a;` declares nothing: something is lost around it.
+        if matches!(node.kind(), "declaration" | "field_declaration")
+            && node.child_by_field_name("declarator").is_none()
+            && let Some(ty) = node.child_by_field_name("type")
+            && ty.kind() == "type_identifier"
+        {
+            self.note(ty, NameKind::Plain);
+        }
         match node.kind() {
             "declaration" => self.note_declaration(node, may_be_value),
             "field_declaration" => self.note_members(node),
-            // A default value has a field of its own, and the name stays without one.
             "parameter_declaration"
             | "optional_parameter_declaration"
-            | "variadic_parameter_declaration"
-                if !node.has_error() =>
-            {
-                self.note(node, NameKind::Declared);
-                if let Some(declarator) = node.child_by_field_name("declarator") {
-                    self.note_declarator(declarator, NameKind::Declared);
+            | "variadic_parameter_declaration" => {
+                // After an error it can be anything. A default value has a field of its own.
+                if node.has_error() {
+                    self.note_read(node);
+                } else {
+                    self.note(node, NameKind::Declared);
+                    if let Some(declarator) = node.child_by_field_name("declarator") {
+                        self.note_declarator(declarator, NameKind::Declared);
+                    }
                 }
             }
             // The names of K&R `int f(a) int a;`.
@@ -92,6 +120,10 @@ impl Names {
                     && let Some(arguments) = possible_arguments(declarator, &may_be_value)
                 {
                     self.note_arguments(arguments);
+                }
+                // After an error, a name alone in the list can be an argument.
+                if node.has_error() {
+                    self.note_arguments(unnamed_parameters(declarator));
                 }
                 self.note_declarator(declarator, NameKind::Declared);
             }
@@ -261,7 +293,7 @@ impl Names {
         }
     }
 
-    /// Notes that the grammar's types and packages in `node` can be values.
+    /// Notes that what the grammar takes for types and packages in `node` can be values.
     fn note_read(&mut self, node: Node<'_>) {
         let mut rest = vec![node];
         while let Some(node) = rest.pop() {
@@ -516,6 +548,22 @@ fn possible_arguments<'t>(
         .iter()
         .all(|&p| p.kind() == "parameter_declaration" && may_be_value(p));
     (all && !parameters.is_empty()).then_some(parameters)
+}
+
+/// The parameters in `declarator` that are a type or a name alone.
+fn unnamed_parameters(mut declarator: Node<'_>) -> Vec<Node<'_>> {
+    while declarator.kind() != "function_declarator" {
+        let Some(inner) = declarator.child_by_field_name("declarator") else {
+            return Vec::new();
+        };
+        declarator = inner;
+    }
+    let Some(list) = declarator.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    named_children(list)
+        .filter(|p| p.child_by_field_name("declarator").is_none())
+        .collect()
 }
 
 fn is_in_function_body(node: Node<'_>) -> bool {
