@@ -5,9 +5,10 @@
 
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, HoleKind, JumpKind,
-    LanguageId, LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind, TypeForm,
-    literal_matches, string_literal_parts,
+    LanguageId, LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind,
+    RawSpecMatch, TaintClauseKind, TypeForm, literal_matches, string_literal_parts,
 };
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 
 /// Whether the literal at `pat_id` matches the literal at `src_id`.
@@ -907,6 +908,128 @@ pub(crate) fn written_around_children(ast: &NormalizedAst, id: AstNodeId) -> Str
 /// Whether the rule wrote `...` where it reads as Python's `Ellipsis`, as in `....close()`.
 pub(crate) fn is_ellipsis_literal(pattern: &NormalizedAst, id: AstNodeId) -> bool {
     pattern.node(id).detail == AstNodeDetail::Literal(LiteralKind::Ellipsis)
+}
+
+/// Whether `left` is one more link of the chain of one operator that `chain` is, as `a + b` is of
+/// `a + b + c`.
+fn is_link(ast: &NormalizedAst, chain: AstNodeId, left: AstNodeId) -> bool {
+    let kind = ast.node(chain).kind;
+    matches!(kind, AstNodeKind::BinaryOp | AstNodeKind::BoolOp)
+        && ast.node(left).kind == kind
+        && ast.op_text(left) == ast.op_text(chain)
+}
+
+/// The nodes below `src_id` that a pattern `L op ...` may match as well: in both tools the `...`
+/// stands for all further operands, so in `a + b + c` the pattern `a + ...` matches the whole.
+/// These are the links of the chain down its left side. Where `L` is neither an operation nor a
+/// metavariable, which can hold one, it matches no link, so only the lowest one is worth a try:
+/// each try counts against the match budget.
+pub(crate) fn shorter_chains<'a>(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> impl Iterator<Item = AstNodeId> + 'a {
+    let operands = pattern.child_ids(pat_id);
+    let is_open = operands.last().is_some_and(|&last| {
+        is_ellipsis_literal(pattern, last)
+            || matches!(
+                pattern.node(last).kind,
+                AstNodeKind::Hole {
+                    kind: HoleKind::Ellipsis,
+                    ..
+                }
+            )
+    });
+    let may_match_a_link = operands.first().is_some_and(|&first| {
+        is_metavariable_hole(pattern, first)
+            || matches!(
+                pattern.node(first).kind,
+                AstNodeKind::BinaryOp | AstNodeKind::BoolOp
+            )
+    });
+    let left = move |&id: &AstNodeId| {
+        let left = source.child_ids(id).first().copied();
+        left.filter(|&left| is_link(source, id, left))
+    };
+    let first = left(&src_id).filter(|_| is_open);
+    std::iter::successors(first, left).filter(move |id| may_match_a_link || left(id).is_none())
+}
+
+/// A sink can match a chain of one operator, as `a + b + c`, at more than one link. Both tools take
+/// only the longest match as the sink, so the sinks of one rule, `specs[from..]`, that lie in a
+/// longer one are dropped. The longer one checks all that they would if both are exact, or
+/// neither: an exact one sees less than a shorter one that is not.
+///
+/// In a condition, an `and` or `or` that assigns is tested part by part, without a value for all of
+/// it. So its longest link that does not assign stays, and is reported as the whole chain.
+pub(crate) fn drop_shorter_sinks(ast: &NormalizedAst, specs: &mut Vec<RawSpecMatch>, from: usize) {
+    let is_sink = |s: &RawSpecMatch| s.role == TaintClauseKind::Sink && s.focus.is_none();
+    let mut sinks: Vec<&RawSpecMatch> = specs[from..].iter().filter(|s| is_sink(s)).collect();
+    // Longest first, so that each chain is walked once, from its top.
+    sinks.sort_by_key(|s| std::cmp::Reverse(s.match_span.end - s.match_span.start));
+    // By node and exactness, the report span of a link that stays.
+    let mut shorter: FxHashMap<(AstNodeId, bool), Option<ByteSpan>> = FxHashMap::default();
+    for sink in sinks {
+        let mut links = Vec::new();
+        let mut chain = sink.ast_node;
+        while let Some(&left) = ast.child_ids(chain).first()
+            && is_link(ast, chain, left)
+            && !shorter.contains_key(&(left, sink.exact))
+        {
+            links.push(left);
+            chain = left;
+        }
+        let part = tested_part(ast, sink.ast_node, &links);
+        for link in links {
+            let stays_as = (Some(link) == part).then_some(sink.report_span);
+            shorter.insert((link, sink.exact), stays_as);
+        }
+    }
+    let mut at = 0;
+    specs.retain_mut(|spec| {
+        at += 1;
+        if at <= from || !is_sink(spec) {
+            return true;
+        }
+        match shorter.get(&(spec.ast_node, spec.exact)) {
+            Some(&Some(report_span)) => {
+                spec.report_span = report_span;
+                true
+            }
+            link => link.is_none(),
+        }
+    });
+}
+
+/// The longest of the `links` of `chain`, which are in order from the top, that does not assign,
+/// where `chain` is an `and` or `or` that does.
+fn tested_part(ast: &NormalizedAst, chain: AstNodeId, links: &[AstNodeId]) -> Option<AstNodeId> {
+    let is_boolean = matches!(ast.op_text(chain).trim(), "&&" | "||" | "and" | "or");
+    if !is_boolean || links.is_empty() || !assigns(ast, chain) || assigns(ast, *links.last()?) {
+        return None;
+    }
+    // From the bottom, so that each operand is looked at once.
+    let is_free = |link: &&AstNodeId| {
+        let others = ast.child_ids(**link).iter().skip(1);
+        others.copied().all(|operand| !assigns(ast, operand))
+    };
+    links.iter().rev().take_while(is_free).last().copied()
+}
+
+/// Whether `id` or something in it assigns, which is what makes the lowering test it in parts.
+fn assigns(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let mut below = vec![id];
+    while let Some(id) = below.pop() {
+        if matches!(
+            ast.node(id).kind,
+            AstNodeKind::Assign | AstNodeKind::NamedExpr
+        ) {
+            return true;
+        }
+        below.extend(ast.child_ids(id));
+    }
+    false
 }
 
 fn is_metavariable_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {

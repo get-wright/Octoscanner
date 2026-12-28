@@ -1,0 +1,5 @@
+Octoscanner
+Copyright 2026 Tạ Quốc Hùng
+
+The folders tests/differential/targets and tests/fixtures/python/oss also hold code of other projects
+as test input. It stays under the license of each project, whose text is kept beside it.

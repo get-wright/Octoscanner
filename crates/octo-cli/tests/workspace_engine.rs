@@ -2975,13 +2975,14 @@ fn an_edited_pointer_matches_cold_scan() {
 #[test]
 fn an_edited_function_with_a_library_name_matches_cold_scan() {
     let main = "void f() {\n    char b[9];\n    strcpy(b, src());\n    sink(b);\n}\n";
-    let own = "char *strcpy(char *a, char *b) { return a; }";
+    let own = "char *strcpy(char *a, char *b) { sink(b); return a; }";
     let hidden = "static char *strcpy(char *a, char *b) { return a; }";
     let unfit = "void strcpy(int a, int b) {}";
     // Either function may be meant.
     let converting = "void strcpy(const std::string &a, const std::string &b) {}";
     let edits = [
-        (own, 0, 0),
+        // Defined in another file: the call may mean either, so both sinks report.
+        (own, 2, 0),
         (hidden, 1, 0),
         (unfit, 1, 1),
         (converting, 1, 0),
@@ -3019,6 +3020,23 @@ fn an_edited_function_with_a_library_name_matches_cold_scan() {
                 &["--report-lost-taint"],
             );
         }
+        // Defined in the file of the call: that one alone, which does nothing.
+        adapter.write(&own_file, "");
+        adapter.write(&main_file, format!("{hidden}\n{main}"));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(
+            result.report.findings.len(),
+            0,
+            "{language}: in the same file"
+        );
+        assert_matches_cold(
+            hidden,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
     }
 }
 
@@ -3571,13 +3589,13 @@ fn a_match_in_a_macro_that_is_not_analyzed_matches_cold_scan_across_edits() {
     for language in ["c", "cpp"] {
         let rules_yaml = SRC_SINK_RULES.replace("python", language).replace(
             "- pattern: sink(...)",
-            "- patterns: [{pattern: 'sink($A[$X], $B)'}, {focus-metavariable: $X}]
+            "- patterns: [{pattern: 'sink($X ? $Y : $Z, $B)'}, {focus-metavariable: $X}]
       - patterns: [{pattern: 'sink($A, g($X))'}, {focus-metavariable: $X}]",
         );
         let header =
             |body| format!("#define RUN(a) {body}\nstatic void h(char **v) {{\n  RUN(v);\n}}\n");
         let (one, two) = (format!("one.{language}"), format!("two.{language}"));
-        let (checked, both) = ("sink(a, g(src()))", "sink(a[f()], g(src()))");
+        let (checked, both) = ("sink(a, g(src()))", "sink(f() ? 1 : 2, g(src()))");
         for cache in [CacheConfig::default().max_bytes, 0] {
             let mut adapter = InMemoryWatchAdapter::from_files([
                 ("run.h", header(checked).as_str()),

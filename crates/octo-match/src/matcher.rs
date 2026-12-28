@@ -2,7 +2,7 @@ use crate::compiler::CompiledRuleSet;
 use crate::matcher_opt::match_file_opt_with_mode;
 use octo_core::{
     AstNodeId, ByteSpan, FileId, FocusTarget, IncompleteSiteKey, IndirectSinkHint, NormalizedAst,
-    RawSpecMatch, RuleId, RuleMode,
+    RawSpecMatch, RuleId, RuleMode, TaintClauseKind,
 };
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -69,6 +69,28 @@ impl<Env> MatchHit<Env> {
             focus: self.focus.or(same),
             env,
             ..*self
+        }
+    }
+
+    /// The focus that this match has as a source, sink or sanitizer, where `bound` is what its
+    /// metavariables stand for. Where a metavariable stands for all the code of a sink, as `$Y` does
+    /// with `pattern: $Y`, that code is the sink as if the rule focused on it, not a call around it.
+    /// Only a sink: a focused source also picks out the declaration of a parameter, so `$P` in
+    /// `def f($P)` would start a trace at the parameter too.
+    pub(crate) fn clause_focus(
+        &self,
+        ast: &NormalizedAst,
+        role: TaintClauseKind,
+        mut bound: impl Iterator<Item = AstNodeId>,
+    ) -> Option<FocusTarget> {
+        let named = || {
+            let node = bound.find(|&node| ast.node(node).span == self.span)?;
+            let span = self.span;
+            Some(FocusTarget { node, span })
+        };
+        match role {
+            TaintClauseKind::Sink => self.focus.or_else(named),
+            _ => self.focus,
         }
     }
 
