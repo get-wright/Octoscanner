@@ -407,17 +407,18 @@ fn written_values(ast: &NormalizedAst, node: AstNodeId) -> usize {
         _ if ast.node(node).kind == AstNodeKind::UnaryOp && ast.op_text(node) == "&" => {
             return sum(kids);
         }
-        _ => return usize::from(ast.node(node).kind != AstNodeKind::Literal),
+        // The name of a field is no value.
+        _ => {
+            let is_literal = ast.node(node).kind == AstNodeKind::Literal;
+            return usize::from(!is_literal && ast.node(node).is_value);
+        }
     };
     match (container, kids) {
         // A composite literal of Go is its type and the values in braces.
         (ContainerKind::List, &[_, body]) if !braces(node) && braces(body) => sum(&[body]),
-        // The key of a dict or the name of a field only says where the value goes.
-        (ContainerKind::Pair, &[.., value]) => written_values(ast, value),
         (ContainerKind::List | ContainerKind::Tuple | ContainerKind::Set, _)
-        | (ContainerKind::Dict | ContainerKind::ListSplat | ContainerKind::DictSplat, _) => {
-            sum(kids)
-        }
+        | (ContainerKind::Dict | ContainerKind::Pair, _)
+        | (ContainerKind::ListSplat | ContainerKind::DictSplat, _) => sum(kids),
         _ => 1,
     }
 }

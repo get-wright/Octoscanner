@@ -926,12 +926,14 @@ def one(x):
     customlib.count(x)  # explained
     count([x])  # explained
     count({\"a\": x})  # explained
+    count({x: \"a\"})  # explained
     count((\"a\", [x, \"b\"]))  # explained
 
 def two(base, obj, x, xs, kw):
     fill([obj, src()])  # noted
     apply({\"cb\": cb, \"x\": src()})  # noted
     apply((cb, src()))  # noted
+    apply({cb: True}, x)  # noted
     count({base, x})  # noted
     count([[base], {\"k\": x}])  # noted
     count([*xs, x])  # noted
@@ -992,6 +994,7 @@ func two(x string, base string, p *T, xs []string) {
 	var o string
 	customlib.Fill(&R{Out: &o, In: src()}) // noted
 	customlib.Apply([]any{cb, src()}) // noted
+	customlib.Fill(map[*string]string{&o: src()}) // noted
 	customlib.Count(map[string]any{\"a\": x, \"b\": base}) // noted
 	customlib.Count([]T{{Name: x}, {Name: base}}) // noted
 }
