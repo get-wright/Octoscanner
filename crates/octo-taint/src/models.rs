@@ -92,8 +92,11 @@ impl LibraryModelCatalog {
     }
 
     /// The model that says what `call` does: that of a function by its plain name, or of a method
-    /// by its full name or its trailing `.method` segment. An entry that leaves the flows unknown
-    /// does not say.
+    /// by its full name or its trailing `.method` segment.
+    ///
+    /// An entry that says no more than is guessed of any call gives none, whether its flows are
+    /// unknown or are those of the guess. A function of the project may have its name, and the
+    /// guess is right for both.
     pub fn model_for(&self, call: &CallInstr) -> Option<&LibraryModel> {
         let CallTarget::Direct { name, .. } = &call.callee else {
             return None;
@@ -106,7 +109,7 @@ impl LibraryModelCatalog {
         function
             .or_else(|| self.methods.get(name))
             .or_else(|| self.methods.get(method))
-            .filter(|model| model.flows.is_some())
+            .filter(|model| model.says_more_than_the_guess())
     }
 
     /// The entry of the library function with the name of the function or method `call` names.

@@ -1223,3 +1223,27 @@ int main() {
     strcat(a, "y");
     sink(a); //~ report
 }
+
+=== own-function-with-the-name-of-one-that-only-reads
+--- a.cc
+#include "buf.h"
+int main() {
+    auto g = [](const char *a) {
+        Buf b;
+        write(b, a);
+        return b.str();
+    };
+    sink(g(src())); //~ report
+    sink(g("ok"));
+}
+--- buf.h
+struct Buf {
+    const char *k;
+    const char *str();
+};
+void write(Buf &b, const char *a);
+--- lib.c
+// Compiled, and not part of a C++ scan: what a library that is linked in does.
+#include "buf.h"
+void write(Buf &b, const char *a) { b.k = a; }
+const char *Buf::str() { return k; }

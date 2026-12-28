@@ -80,6 +80,20 @@ impl LibraryModel {
         self.arguments.is_empty() || ranges.any(|takes| may_take(takes, written, packs))
     }
 
+    /// Whether the entry says anything of the taint that is not guessed of a call without one:
+    /// the guess is that the result gets what every argument holds, and that nothing else happens.
+    pub fn says_more_than_the_guess(&self) -> bool {
+        let guess = Flow {
+            from: Place::ArgsFrom(0),
+            to: Place::Result,
+            write: Write::Part,
+        };
+        let differs = |flows: &Vec<Flow>| flows[..] != [guess];
+        self.flows
+            .as_ref()
+            .is_some_and(|flows| !self.fills.is_empty() || differs(flows))
+    }
+
     /// Whether the function changes nothing that the caller has: all that it passes on is in its
     /// result, and nothing comes in from outside.
     pub fn only_reads(&self) -> bool {
