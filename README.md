@@ -35,13 +35,54 @@ rules:
       - pattern: os.system(...)
 ```
 
+## Library functions
+
+Octoscanner does not see into a library. It takes the result of a function there to carry what the
+arguments carry, which is wrong for a function that returns a count. Describe such a function in a
+YAML file and pass the folder of your files with `--vocab`, which can be repeated. The sub-folder
+says the language: `python/` or `go/`.
+
+```yaml
+# vocab/python/customlib.yaml
+version: 1
+models:
+  - package: customlib   # the module in Python, the import path in Go
+    function: count
+    flows: []            # the result carries no taint
+  - package: customlib
+    function: join
+    arguments: 1..       # optional: a call with more arguments is one of another function
+    flows:               # all that reaches the result
+      - {from: arg1.., to: result}
+```
+
+```sh
+./octoscanner scan --rules /path/to/rules --vocab vocab /path/to/project
+```
+
+An entry holds for every rule, however the function is imported: `import customlib as c`,
+`from customlib import count as n`, a Go package alias, or a dot import if only one package is
+imported that way. Not followed yet: a module of your project that passes the function on. After
+`from customlib import count` in `util.py`, the entry does not count for `from util import count`.
+In Go, a package whose name is not what its path ends in (leaving out a version and `go-`) is
+found only under an alias.
+
+- Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
+- A keyword argument counts for `arg1..`, and for `arg1` if the call passes no second argument by
+  position. With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts
+  for the positions after it too.
+- Code of the scanned project wins over an entry. Your entry replaces a shipped one.
+- Not supported yet: methods (`type`), flows to anything but `result`, and C and C++.
+- A mistake in a file stops the command with exit code 2, before anything is searched. A folder
+  `vocab` in the scanned project counts only if you name it.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | No finding, and nothing hit a limit or an error. |
 | 1 | Findings. The report says whether the analysis was complete. |
-| 2 | The command, a rule or the configuration is wrong, or the report could not be written. |
+| 2 | The command, a rule, a vocab file or the configuration is wrong, or the report could not be written. |
 | 3 | No finding, but something was not analysed. Do not read this as clean. |
 
 [The guide for CI jobs](https://github.com/get-wright/Octoscanner/blob/main/docs/ci-guide.md)

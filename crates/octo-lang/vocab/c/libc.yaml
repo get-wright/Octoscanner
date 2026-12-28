@@ -16,6 +16,9 @@
 #
 # Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it. A
 # flow comes from an argument or from `receiver`, and goes to an argument, `receiver` or `result`.
+# A keyword argument has no position: it counts for `argN..`, and for `argN` if nothing is passed
+# at N by position. With `*xs` or `**kw` every argument counts for any position, and `xs...` counts
+# for the positions after it too.
 # Data gets from the receiver to the result only by a flow that says so.
 #
 # `write` says what is left of what the destination held. `part`, which counts if it is missing, and
