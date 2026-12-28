@@ -819,3 +819,25 @@ fn a_python_entry_that_says_the_same_as_the_guess_explains_the_call() {
         assert_eq!(project.notes(&described), BTreeSet::new(), "{flags:?}");
     }
 }
+
+/// A call on an imported name gets no entry of a method. An entry of a function that has the name
+/// of one, such as `append`, is found by the full name first, also for what the call stores.
+#[test]
+fn a_python_entry_with_the_name_of_a_method_holds_for_a_call_on_a_module() {
+    let entries = "  - {package: customlib, function: append, flows: []}
+  - {package: pkg.customlib, function: append, flows: []}
+";
+    let module = "import customlib
+
+sink(customlib.append(src()))
+";
+    let imported = "from pkg import customlib
+
+sink(customlib.append(src()))
+
+customlib.append(src())
+sink(customlib)
+";
+    let files = [("module.py", module), ("imported.py", imported)];
+    assert_described("python", entries, &files);
+}
