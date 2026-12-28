@@ -895,7 +895,9 @@ fn is_python_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
             let after = ByteSpan::new(ast.node(id).span.end, ast.node(parent).span.end);
             let owner = |kind| matches!(kind, FunctionDef | ClassDef);
             let type_parameters = parent_is(ast, parent, owner);
-            !(written_before(ast, id).ends_with('*')
+            // `def f(*args: *a)` unpacks a value.
+            let captured = parent_is(ast, parent, |kind| matches!(kind, Opaque(_)));
+            !(captured && written_before(ast, id).ends_with('*')
                 || ast.slice(after).trim_start().starts_with('=')
                 || detail_is(ast, id, ContainerKind::Other) && type_parameters)
         }
