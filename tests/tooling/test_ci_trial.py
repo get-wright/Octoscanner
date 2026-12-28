@@ -319,6 +319,27 @@ sys.exit({code})
         for binary in [old, new]:
             self.assertIn(f"| {binary} | default | json | exit 1 | - | - | - |", output)
 
+    def test_several_sources_make_one_table_with_a_row_each(self):
+        small, large = self.root / "small", self.root / "large"
+        small.mkdir(), large.mkdir()
+        for path in [small / "a.py", large / "a.py", large / "b.go"]:
+            path.write_text("call()\n")
+        rules = self.write("rules.yaml", "rules: []\n")
+        old = self.scanner("old")
+        argv = [str(small), "--rules", str(rules), "--work-dir", str(self.root), "--repeat", "1",
+                "--binary", str(old), "--jobs", "1,2", str(large)]
+        output = io.StringIO()
+        with patch.object(trial, "why_no_cgroup", return_value="no user bus"), redirect_stdout(output):
+            code = trial.main(argv)
+        said = output.getvalue()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said.count("| sources | files | binary | jobs |"), 1, said)
+        for source, files in [(small, 1), (large, 2)]:
+            for jobs in ["1", "2"]:
+                self.assertIn(f"| {source} | {files} | {old} | {jobs} | json | exit 1 |", said)
+        # Each source is scanned by itself.
+        self.assertEqual({argv[-1] for argv in self.started()}, {str(small), str(large)})
+
     def test_binaries_that_disagree_get_no_table(self):
         code, output = self.trial(self.scanner("old"), self.scanner("new", json_report(findings=2)))
         self.assertEqual(code, 1)
