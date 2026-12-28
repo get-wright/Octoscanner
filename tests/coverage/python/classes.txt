@@ -2278,6 +2278,17 @@ builtins. delattr(A, "show")
 def main():
     A().show(src())
 
+=== delattr-by-another-name-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+remove = delattr
+remove(A, "show")
+def main():
+    A().show(src())
+
 === name-written-by-setattr-of-type-leaves-the-base-method
 class Base:
     def show(self, v):

@@ -836,8 +836,12 @@ const ANY_NAME: &str = "*";
 
 /// The name that a call writes on an object or a class, if it does. `setattr`, `type.__setattr__`
 /// and `thing.__setattr__` all get it before the value, and those that delete it get it last.
-/// `vars` gives a dictionary with all names, which can be written to.
-fn name_written_by_call<'a>(ast: &'a NormalizedAst, call: &[AstNodeId]) -> Option<&'a str> {
+/// `vars` gives a dictionary with all names, which can be written to. Returns the name of the
+/// function as well.
+fn name_written_by_call<'a>(
+    ast: &'a NormalizedAst,
+    call: &[AstNodeId],
+) -> Option<(AstNodeId, &'a str)> {
     let (&callee, args) = call.split_first()?;
     let function = match ast.node(callee).kind {
         AstNodeKind::Attribute => *ast.child_ids(callee).last()?,
@@ -852,18 +856,19 @@ fn name_written_by_call<'a>(ast: &'a NormalizedAst, call: &[AstNodeId]) -> Optio
     let text = name.and_then(|&name| {
         let text = ast.node_text(name).strip_prefix(['"', '\''])?;
         let text = text.strip_suffix(['"', '\''])?;
-        // Not so for `"sh" + "ow"`, a text with an escape, or `"module.Class.show"`.
-        let is_name = text.chars().all(|c| c.is_alphanumeric() || c == '_');
-        is_name.then_some(text)
+        // Not a name are `"sh" + "ow"`, a text with an escape, and `"module.Class.show"`.
+        (!text.contains(['"', '\'', '\\', '.'])).then_some(text)
     });
-    Some(text.unwrap_or(ANY_NAME))
+    Some((function, text.unwrap_or(ANY_NAME)))
 }
 
 /// The names that something writes on an object or a class: what an assignment, `for`, `with` or
 /// `del` writes to as `object.name`, and what [`name_written_by_call`] finds. Code that uses a
-/// `__dict__` may write any.
+/// `__dict__`, or one of those functions other than by a call of its name, may write any.
 fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    // Where one of the functions that write a name is mentioned, and where it is called.
+    let (mut mentioned, mut called) = (Vec::new(), FxHashSet::default());
     for at in 0..ast.nodes.len() {
         let id = AstNodeId(at as u32);
         let (node, children) = (ast.node(id), ast.child_ids(id));
@@ -876,11 +881,20 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
             }
             (AstNodeKind::Delete, _) => Some(children),
             (AstNodeKind::Call, _) => {
-                names.extend(name_written_by_call(ast, children).map(str::to_string));
+                if let Some((function, name)) = name_written_by_call(ast, children) {
+                    called.insert(function);
+                    names.insert(name.to_string());
+                }
                 None
             }
-            (AstNodeKind::Identifier, _) if ast.node_text(id) == "__dict__" => {
-                names.insert(ANY_NAME.to_string());
+            (AstNodeKind::Identifier, _) => {
+                let text = ast.node_text(id);
+                if matches!(
+                    text,
+                    "setattr" | "__setattr__" | "delattr" | "__delattr__" | "__dict__"
+                ) {
+                    mentioned.push(id);
+                }
                 None
             }
             _ => None,
@@ -897,6 +911,9 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
                 _ => targets.extend_from_slice(ast.child_ids(target)),
             }
         }
+    }
+    if mentioned.iter().any(|id| !called.contains(id)) {
+        names.insert(ANY_NAME.to_string());
     }
     names
 }
