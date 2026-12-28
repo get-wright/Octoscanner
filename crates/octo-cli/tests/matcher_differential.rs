@@ -991,6 +991,259 @@ fn names_that_may_be_the_same_have_parity() {
 }
 
 #[test]
+fn go_assignment_patterns_match_var_and_const() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+var top = src()
+const fixed = src()
+
+func f() {
+	var a, b = other(), src()
+	var c int = src()
+	d := src()
+	var e, g error
+	var (
+		h = src()
+		i error
+	)
+}
+"#;
+    let go_struct = "package m\n\nfunc f() {\n\tvar v struct {\n\t\ta int\n\t}\n}\n";
+    assert_each(go, go_struct, &[("var $V struct { ... }", &[4])]);
+    // Semgrep also reports line 7 for `$X = src()` and `var $X = src()`: one name and value of a
+    // line with several is not matched, as a source or a sanitizer would act on the whole line.
+    for (pattern, expected) in [
+        ("$X = src()", &[3, 4, 8, 9, 12][..]),
+        ("$X := src()", &[9]),
+        ("var $X = src()", &[3, 4, 8, 12]),
+        ("var $X int = src()", &[8]),
+        ("const $X = src()", &[4]),
+        ("var $X error", &[10, 13]),
+        // With `var`, a metavariable for the value takes the whole list of a line.
+        ("var $X = $V", &[3, 4, 7, 8, 12]),
+    ] {
+        assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
+    }
+}
+
+/// Each rule of one set finds what it finds alone, whichever was loaded first.
+fn assert_together(language: LanguageId, source: &str, rules: &[(&str, &[u32])]) {
+    let mut order: Vec<usize> = (0..rules.len()).collect();
+    for _ in 0..2 {
+        let mut yaml = String::from("rules:\n");
+        for &i in &order {
+            let pattern = rules[i].0.replace('\n', "\n      ");
+            yaml += &format!(
+                "  - id: r{i}\n    message: m\n    severity: ERROR\n    languages: [{language}]\n    pattern: |\n      {pattern}\n"
+            );
+        }
+        let set = compile_yaml("together.yaml", &yaml);
+        let lowered = parse_and_lower_file(FileId(0), language, Arc::<str>::from(source));
+        let limits = MatchLimits::default();
+        let opt = match_file(&set, &lowered.ast, FileId(0), &limits);
+        let naive = match_file_naive(&set, &lowered.ast, FileId(0), &limits);
+        for (i, (pattern, expected)) in rules.iter().enumerate() {
+            let meta = set.rules().iter().find(|m| m.rule_id == format!("r{i}"));
+            let id = meta.expect("a rule of the set").id;
+            for (matcher, findings) in [("optimized", &opt.findings), ("naive", &naive.findings)] {
+                let lines: BTreeSet<u32> = findings
+                    .iter()
+                    .filter(|f| f.rule_id == id)
+                    .map(|f| source[..f.span.start as usize].matches('\n').count() as u32 + 1)
+                    .collect();
+                let lines: Vec<u32> = lines.into_iter().collect();
+                assert_eq!(&lines, expected, "{matcher}, {pattern}\n{yaml}");
+            }
+        }
+        order.reverse();
+    }
+}
+
+#[test]
+fn go_rules_that_differ_only_in_text_are_kept_apart() {
+    let go = LanguageId::Go;
+    let src = "package m\n\nvar a = f()\nconst b = 1\n";
+    assert_together(
+        go,
+        src,
+        &[("var $X = $V", &[3, 4]), ("const $X = $V", &[4])],
+    );
+    let src = "package m\n\ntype a struct{ x int }\n\ntype b = struct{ x int }\n\
+        type c = /* c */ struct{ x int }\ntype d = (struct{ x int })\n\
+        type e /* a = b */ struct{ x int }\ntype f[T any] struct{ x T }\n";
+    let definition = "type $T struct {\n  ...\n}";
+    let alias = "type $T = struct {\n  ...\n}";
+    assert_together(go, src, &[(definition, &[3, 8, 9]), (alias, &[5, 6, 7])]);
+}
+
+#[test]
+fn go_struct_fields_of_several_names() {
+    let src = r#"package m
+
+type a struct {
+	a, b string
+}
+
+type b struct {
+	b, a string
+}
+
+type c struct {
+	x, y int
+	s    string
+}
+
+type d struct {
+	*Base
+}
+
+type e struct {
+	Base
+}
+"#;
+    for (body, expected) in [
+        // Semgrep also reports line 7: the names in any order.
+        ("a, b string", &[3][..]),
+        ("$X, $Y string", &[3, 7]),
+        ("$X, $Y int\n    $S string", &[11]),
+        // Semgrep reads over the `*` of an embedded type, either way.
+        ("Base", &[16, 20]),
+        ("*Base", &[16, 20]),
+    ] {
+        let formula = format!("pattern: |\n  type $T struct {{\n    {body}\n  }}");
+        assert_lines(LanguageId::Go, &formula, src, expected);
+    }
+}
+
+#[test]
+fn go_groups_are_statements_line_by_line() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+var (
+	a = safe()
+	b = 1
+)
+
+func f() {
+	var (
+		c int
+	)
+	sink(c)
+	use(a)
+}
+
+func g() {
+	type (
+		t struct{ x int }
+	)
+	use(t{})
+}
+"#;
+    for (formula, expected) in [
+        (
+            "patterns:\n- pattern: sink($X)\n- pattern-inside: |\n    var $X int\n    ...",
+            &[12][..],
+        ),
+        (
+            "patterns:\n- pattern: use($X{})\n- pattern-inside: |\n    type $X struct {\n      ...\n    }\n    ...",
+            &[20],
+        ),
+        // A sequence does not start in a package-level group of several lines and run on past it.
+        (
+            "patterns:\n- pattern: use(a)\n- pattern-not-inside: |\n    $X = safe()\n    ...",
+            &[13],
+        ),
+        // Without the keyword `var`, both are the same text, and one excludes the other.
+        (
+            "patterns:\n- pattern: $X = safe()\n- pattern-not: var $X = $V",
+            &[],
+        ),
+    ] {
+        assert_lines(go, formula, src, expected);
+    }
+}
+
+#[test]
+fn go_declaration_rules_keep_within_the_match_limit() {
+    let lines = "\tx = f(a, b, c, d, e, g, h, i)\n".repeat(16_000);
+    let src =
+        format!("package m\n\nfunc f() {{\n{lines}}}\n\nvar last error\n\ntype t struct{{}}\n");
+    let rules = compile_yaml(
+        "limit.yaml",
+        "rules:\n  - id: v\n    message: m\n    severity: ERROR\n    languages: [go]\n    pattern: var $X error\n  - id: t\n    message: m\n    severity: ERROR\n    languages: [go]\n    pattern: |\n      type $T struct {\n        ...\n      }\n",
+    );
+    let lowered = parse_and_lower_file(FileId(0), LanguageId::Go, Arc::<str>::from(src));
+    let found = match_file(&rules, &lowered.ast, FileId(0), &MatchLimits::default());
+    assert!(found.incomplete.is_empty(), "{:?}", found.incomplete);
+    assert_eq!(found.findings.len(), 2);
+}
+
+#[test]
+fn go_import_blocks_read_over_ellipses() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+import (
+	"fmt"
+	"os"
+	"net"
+)
+"#;
+    for (entries, expected) in [
+        (&["...", "\"os\"", "..."][..], &[3][..]),
+        (&["\"fmt\"", "...", "\"os\""], &[3]),
+        (&["\"os\"", "\"net\""], &[3]),
+        (&["\"fmt\"", "...", "\"net\""], &[]),
+        (&["\"os\"", "\"fmt\""], &[]),
+    ] {
+        let entries = entries.join("\n    ");
+        let formula = format!("pattern: |\n  import (\n    {entries}\n  )");
+        assert_lines(go, &formula, src, expected);
+    }
+}
+
+#[test]
+fn go_struct_patterns_name_some_fields_in_any_order() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+type a struct{}
+
+type b struct {
+	x, y int
+	s    string `json:"s"`
+}
+
+type (
+	c struct {
+		Base
+	}
+	d[T any] struct {
+		v T
+	}
+)
+"#;
+    for (body, expected) in [
+        ("", &[3, 5, 11, 14][..]),
+        ("...", &[3, 5, 11, 14]),
+        ("$F $TY", &[5, 14]),
+        ("..., s string, ..., x int, ...", &[5]),
+        // Semgrep also reports line 5: two names of one line for two fields of the rule.
+        ("$F int, $G int", &[]),
+        ("$F $TY \"$TAG\"", &[5]),
+        ("s string `json:\"s\"`", &[5]),
+        ("Base", &[11]),
+        ("$X", &[11]),
+    ] {
+        let fields = body.replace(", ", "\n    ");
+        let formula = format!("pattern: |\n  type $T struct {{\n    {fields}\n  }}");
+        assert_lines(go, &formula, src, expected);
+    }
+}
+
+#[test]
 fn go_imports_match_inside_grouped_declarations() {
     let go = LanguageId::Go;
     let src = r#"package m
@@ -3120,11 +3373,9 @@ fn known_differences_from_semgrep() {
     );
     // Semgrep reports the content, columns 4 to 5.
     assert_focus(python, "f(\"a\")\n", &[("f(\"$X\")", "$X", &[(1, 3, 6)])]);
-    // Semgrep also reports lines 4 and 5: a `var` declaration as `=`, and the tuple return.
+    // Semgrep also reports line 5: the tuple return.
     let go = "package m\nfunc f() (int, int) {\n\tx = 1\n\tvar y = 1\n\treturn 1, 2\n}\n";
-    assert_each(LanguageId::Go, go, &[("$X = 1", &[3]), ("return $X", &[])]);
-    // Semgrep reports nothing: the code has no `const`.
-    assert_each(LanguageId::Go, go, &[("const $X = 1", &[4])]);
+    assert_each(LanguageId::Go, go, &[("return $X", &[])]);
     // Semgrep reports nothing.
     let types = "package m\nfunc f() {\n\tswitch x.(type) {\n\tcase *T:\n\t}\n\tswitch x.(type) {\n\tcase T:\n\t}\n}\n";
     let pointers = [
@@ -3213,9 +3464,6 @@ fn known_limits_of_the_supported_forms() {
     // [1] both times.
     assert_each(python, "print(x)\n", &[("print $X", &[])]);
     assert_each(python, "print x\n", &[("print($X)", &[])]);
-    let go = "package m\n\nfunc f() {\n\tvar v struct {\n\t\ta int\n\t}\n}\n";
-    // [4].
-    assert_each(LanguageId::Go, go, &[("var $V struct { ... }", &[])]);
     // [1, 2]: a parameter with a default.
     assert_each(
         LanguageId::Cpp,

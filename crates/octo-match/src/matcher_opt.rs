@@ -10,11 +10,12 @@ use crate::names::{
     same_import, text_matches,
 };
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, drop_shorter_sinks, has_statement_gap, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
-    is_template_name, is_text_hole, keywords_allow, literal_nodes_match, match_span,
-    matched_declarator, metavariable_target, shorter_chains, sources_taken, statement_alternatives,
-    string_content_matches, template_base, wildcard_container_matches, written_around_children,
+    Gap, Shape, Step, align, align_loose, details_agree, drop_shorter_sinks, has_statement_gap,
+    identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_go_declaration,
+    is_loop_else, is_placeholder, is_searched, is_template_name, is_text_hole, keywords_allow,
+    literal_nodes_match, match_span, matched_declarator, metavariable_target, shorter_chains,
+    sources_taken, statement_alternatives, string_content_matches, template_base,
+    wildcard_container_matches, written_around_children,
 };
 use octo_core::limits::REGEX_BYTES_PER_STATE;
 use octo_core::{
@@ -877,7 +878,16 @@ impl<'a> OptRuleMatcher<'a> {
                 let pat_target = pat
                     .single_target
                     .expect("AnyMatchable dispatch has single target");
+                // A Go declaration matches one, or a line of its group.
+                let only_declared = is_go_declaration(&pat.ast, pat_target);
+                let is_declaration = |id| self.ast.node(id).kind == AstNodeKind::Declaration;
                 for &src_id in &self.index.all_matchable {
+                    if only_declared
+                        && !is_declaration(src_id)
+                        && !self.ast.node(src_id).parent.is_some_and(is_declaration)
+                    {
+                        continue;
+                    }
                     if !self.tick() {
                         break;
                     }
@@ -905,6 +915,10 @@ impl<'a> OptRuleMatcher<'a> {
                         if let Some(req_kind) = *first_stmt_kind
                             && ast_kind_index(self.ast.node(first_src).kind)
                                 != ast_kind_index(req_kind)
+                            // A Go `var` holds assignments.
+                            && !(req_kind == AstNodeKind::Assign
+                                && pat.ast.language == LanguageId::Go
+                                && self.ast.node(first_src).kind == AstNodeKind::Declaration)
                         {
                             continue;
                         }
@@ -1065,7 +1079,9 @@ impl<'a> OptRuleMatcher<'a> {
 
         let compat = (is_call_node(pnode.kind) && is_call_node(snode.kind))
             || (is_decl_node(pnode.kind) && is_decl_node(snode.kind));
-        if (pnode.kind != snode.kind && !compat) || pnode.detail != snode.detail {
+        if (pnode.kind != snode.kind && !compat)
+            || !details_agree(&pat.ast, pat_id, self.ast, src_id)
+        {
             return;
         }
 

@@ -6,8 +6,8 @@ use crate::names::{
     same_import, text_matches,
 };
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, drop_shorter_sinks, has_statement_gap, hole_names,
-    identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
+    Gap, Shape, Step, align, align_loose, details_agree, drop_shorter_sinks, has_statement_gap,
+    hole_names, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
     is_placeholder, is_searched, keywords_allow, literal_nodes_match, match_span,
     matched_declarator, metavariable_target, shorter_chains, sources_taken, statement_alternatives,
     string_content_matches, wildcard_container_matches, written_around_children,
@@ -514,7 +514,9 @@ impl<'a> RuleMatcher<'a> {
                 AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
             )
         );
-        if (pnode.kind != snode.kind && !kinds_compatible) || pnode.detail != snode.detail {
+        if (pnode.kind != snode.kind && !kinds_compatible)
+            || !details_agree(&pat.ast, pat_id, self.ast, src_id)
+        {
             return Vec::new();
         }
 

@@ -1742,3 +1742,831 @@ func both() {
 	two(x)
 	_ = i
 }
+
+=== rule-assignment-and-var
+--- rule
+pattern: $X = src()
+--- a.go
+package m
+
+var top = src() //~ report
+const fixed = src() //~ report
+
+var (
+	first  = src() //~ report
+	second int = src() //~ report
+	third  = other()
+)
+
+func f() {
+	var a = src() //~ report
+	var b string = src() //~ report
+	c := src() //~ report
+	var d int
+	d = src() //~ report
+	var e, g = other(), src() //~ report, gap #210
+	var h, i = src() //~ report
+	var j, k = other(), other()
+	var l = other()
+	use(a, b, c, d, e, g, h, i, j, k, l)
+}
+
+=== rule-short-assignment-is-no-var
+--- rule
+pattern: $X := src()
+--- a.go
+package m
+
+var top = src()
+
+func f() {
+	var a = src()
+	b := src() //~ report
+	use(a, b)
+}
+
+=== rule-var-with-two-names
+--- rule
+pattern: var $X = src()
+--- a.go
+package m
+
+func f() {
+	var a, b = other(), src() //~ report, gap #210
+	var c, d = other(), other()
+	use(a, b, c, d)
+}
+
+=== rule-var-with-a-type
+--- rule
+pattern: var $X $T = src()
+--- a.go
+package m
+
+func f() {
+	var a int = src() //~ report
+	var b = src()
+	var c, d int = other(), src() //~ report, gap #210
+	var e int = other()
+	use(a, b, c, d, e)
+}
+
+=== rule-var-without-a-value
+--- rule
+pattern: var $X error
+--- a.go
+package m
+
+func f() {
+	var a error //~ report
+	var b, c error //~ report
+	var d int
+	var e, g string
+	var h error = other()
+	use(a, b, c, d, e, g, h)
+}
+
+=== rule-const-is-no-var
+--- rule
+pattern: const $X = "admin"
+--- a.go
+package m
+
+const a = "admin" //~ report
+const b = "guest"
+
+const (
+	c = "admin" //~ report
+)
+
+var d = "admin"
+
+var (
+	e = "admin"
+)
+
+=== rule-var-is-also-const
+--- rule
+pattern: var $X = "admin"
+--- a.go
+package m
+
+const a = "admin" //~ report
+var b = "admin" //~ report
+var c = "guest"
+
+=== rule-var-in-statements
+--- rule
+pattern: |
+  $X = src()
+  ...
+  sink($X)
+--- a.go
+package m
+
+func a() {
+	var x = src() //~ report
+	other()
+	sink(x)
+}
+
+func b() {
+	var ( //~ clean, gap no-issue: a match of statements that starts in a `var` group is reported where the group starts
+		y = src() //~ report, gap no-issue: the same
+		z = other()
+	)
+	sink(y)
+}
+
+func c() {
+	var v, w = other(), src() //~ report, gap #210
+	sink(w)
+}
+
+func d() {
+	var x = other()
+	sink(x)
+}
+
+=== rule-var-excludes-a-finding
+--- rule
+patterns:
+  - pattern: sink($V)
+  - pattern-not-inside: |
+      $V = safe()
+      ...
+--- a.go
+package m
+
+func a() {
+	var x = safe()
+	sink(x)
+}
+
+func b() {
+	var x = other()
+	sink(x) //~ report
+}
+
+func c() {
+	var y, x = other(), safe()
+	sink(x) //~ clean, gap #210
+	sink(y) //~ report
+}
+
+=== rule-var-is-excluded
+--- rule
+patterns:
+  - pattern: $X = $V
+  - pattern-not: $X = safe()
+--- a.go
+package m
+
+func f() {
+	var a = safe()
+	var b = other() //~ report
+	var c, d = other(), safe() //~ report, gap #210
+	use(a, b, c, d)
+}
+
+=== var-is-a-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $X = input()
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	var a = input()
+	sink(a) //~ report
+	var b int = input()
+	sink(b) //~ report
+	var c = other()
+	sink(c)
+}
+
+=== var-is-a-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: $X = $V
+      - focus-metavariable: $V
+--- a.go
+package m
+
+func f() {
+	var a = src() //~ report
+	var b int = src() //~ report
+	var c = other()
+	use(a, b, c)
+}
+
+=== var-is-a-sanitizer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: $X = src()
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	var a = src()
+	sink(a)
+	var b = pass(src())
+	sink(b) //~ report
+}
+
+=== rule-import-in-a-block
+--- rule
+patterns:
+  - pattern-inside: |
+      import (
+        ...
+        "$I"
+      )
+      ...
+  - pattern: connect()
+  - metavariable-regex:
+      metavariable: $I
+      regex: .*driver
+--- a.go
+package m
+
+import (
+	"fmt"
+	"example.com/driver"
+	"os"
+)
+
+func f() {
+	connect() //~ report
+	fmt.Println(os.Args)
+}
+--- b.go
+package n
+
+import (
+	"fmt"
+	"os"
+)
+
+func g() {
+	connect()
+	fmt.Println(os.Args)
+}
+
+=== rule-import-with-entries-around
+--- rule
+pattern: |
+  import (
+    ...
+    "os"
+    ...
+  )
+--- a.go
+package m
+
+import ( //~ report
+	"fmt"
+	"os"
+	"net"
+)
+--- b.go
+package n
+
+import "os" //~ report
+--- c.go
+package o
+
+import (
+	"fmt"
+	"net"
+)
+
+=== rule-import-of-two-in-order
+--- rule
+pattern: |
+  import (
+    "fmt"
+    "os"
+  )
+--- a.go
+package m
+
+import ( //~ report
+	"bytes"
+	"fmt"
+	"os"
+	"net"
+)
+--- b.go
+package n
+
+import (
+	"fmt"
+	"net"
+	"os"
+)
+--- c.go
+package o
+
+import (
+	"os"
+	"fmt"
+)
+
+=== rule-import-of-two-with-dots-between
+--- rule
+pattern: |
+  import (
+    "fmt"
+    ...
+    "os"
+  )
+--- a.go
+package m
+
+import ( //~ report
+	"fmt"
+	"os"
+)
+--- b.go
+package n
+
+import (
+	"fmt"
+	"net"
+	"os"
+)
+
+=== rule-struct-field-among-others
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    $F int
+    ...
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	x int
+}
+
+type b struct { //~ report
+	s string
+	y int
+	t string
+}
+
+type c struct { //~ report
+	s, z int
+}
+
+type d[T any] struct { //~ report
+	v T
+	n int
+}
+
+type e struct {
+	s string
+}
+
+type f struct{}
+
+type g interface {
+	m() int
+}
+
+var h struct {
+	x int
+}
+
+func use() {
+	type l struct { //~ report
+		w int
+	}
+}
+
+=== rule-struct-field-without-dots
+--- rule
+pattern: |
+  type $T struct {
+    $F int
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	s string
+	x int
+}
+
+type b struct {
+	s string
+}
+
+=== rule-struct-fields-in-any-order
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    y string
+    ...
+    x int
+    ...
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	x int
+	y string
+}
+
+type b struct {
+	x int
+}
+
+=== rule-struct-field-with-a-tag
+--- rule
+patterns:
+  - pattern: |
+      type $T struct {
+        ...
+        $F $TY "$TAG"
+        ...
+      }
+  - metavariable-regex:
+      metavariable: $TAG
+      regex: ^json:"-,
+--- a.go
+package m
+
+type a struct { //~ report
+	x int `json:"-,string"`
+}
+
+type b struct {
+	x int `json:"x"`
+}
+
+type c struct {
+	x int
+}
+
+=== rule-struct-tag-in-backquotes
+--- rule
+patterns:
+  - pattern: |
+      type $T struct {
+        ...
+        $F $TY `$TAG`
+        ...
+      }
+  - focus-metavariable: $TAG
+--- a.go
+package m
+
+type a struct {
+	x int `json:"-"` //~ report
+	y int
+}
+
+type b struct {
+	x int
+}
+
+=== rule-struct-of-any-kind
+--- rule
+pattern: |
+  type $T struct {
+    ...
+  }
+--- a.go
+package m
+
+type a struct{} //~ report
+
+type (
+	b struct { //~ report
+		x int
+	}
+)
+
+type c int
+
+=== rule-struct-field-embedded
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    Base
+    ...
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	x int
+	Base
+}
+
+type b struct { //~ report
+	Base `json:"base"`
+}
+
+type c struct {
+	Base int
+}
+
+type d struct {
+	Other
+}
+
+=== rule-struct-two-fields-of-one-line
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    $F int
+    ...
+    $G int
+    ...
+  }
+--- a.go
+package m
+
+type a struct { //~ report, gap no-issue: two fields of the rule cannot both be names of one line
+	x, y int
+}
+
+type b struct { //~ report
+	x int
+	s string
+	y int
+}
+
+type c struct {
+	x int
+	s string
+}
+
+=== rule-struct-empty-literal
+--- rule
+pattern: $V := struct{}{}
+--- a.go
+package m
+
+func f() {
+	a := struct{}{} //~ report
+	b := struct{ x int }{} //~ report
+	c := []struct{ x int }{}
+	use(a, b, c)
+}
+
+=== rule-struct-types-in-a-group
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    $F error
+    ...
+  }
+--- a.go
+package m
+
+type (
+	a struct { //~ report
+		err error
+	}
+	b struct {
+		x int
+	}
+	c int
+)
+
+=== rule-var-in-a-group-without-a-value
+--- rule
+pattern: var $X $T
+--- a.go
+package m
+
+var (
+	a int //~ report
+	b error //~ report
+)
+
+=== var-with-several-names-and-values-sanitizes-nothing
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: $X = clean(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	x := src()
+	var a, b = clean(x), x
+	sink(a) //~ clean, gap #210
+	sink(b) //~ report
+}
+
+func g() {
+	var c, d = clean(src())
+	sink(c)
+	sink(d)
+}
+
+=== var-with-several-names-and-values-is-no-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $X = src()
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	var a, b = src(), "k"
+	sink(a) //~ report, gap #210
+	sink(b)
+}
+
+func g() {
+	var c, d = "k", src()
+	sink(c)
+	sink(d) //~ report, gap #210
+}
+
+=== rule-var-excluded-by-its-own-form
+--- rule
+patterns:
+  - pattern: $X = src()
+  - pattern-not: var $X = $V
+--- a.go
+package m
+
+var top = src()
+
+func f() {
+	var a = src()
+	var b int = src()
+	var (
+		c = src()
+	)
+	d := src() //~ report
+	use(a, b, c, d)
+}
+
+=== rule-var-in-a-group-of-one-line-starts-statements
+--- rule
+patterns:
+  - pattern: sink($X)
+  - pattern-inside: |
+      var $X int
+      ...
+--- a.go
+package m
+
+func f() {
+	var (
+		a int
+	)
+	sink(a) //~ report
+}
+
+func g() {
+	var b string
+	sink(b)
+}
+
+=== rule-type-in-a-group-of-one-line-starts-statements
+--- rule
+patterns:
+  - pattern: use($X{})
+  - pattern-inside: |
+      type $X struct {
+        ...
+      }
+      ...
+--- a.go
+package m
+
+type (
+	a struct {
+		x int
+	}
+)
+
+func f() {
+	use(a{}) //~ report
+	use(b{})
+}
+
+=== rule-package-group-reaches-no-further
+--- rule
+patterns:
+  - pattern: use($X)
+  - pattern-not-inside: |
+      $X = safe()
+      ...
+--- a.go
+package m
+
+var (
+	a = safe()
+	b = 1
+)
+
+func f() {
+	use(a) //~ report
+}
+
+=== rule-group-in-a-function-reaches-further
+--- rule
+patterns:
+  - pattern: use($X)
+  - pattern-not-inside: |
+      $X = safe()
+      ...
+--- a.go
+package m
+
+func f() {
+	var (
+		a = safe()
+		b = 1
+	)
+	use(a)
+	use(b) //~ report
+}
+
+=== rule-package-line-of-two-names-reaches-no-further
+--- rule
+patterns:
+  - pattern: sink($X)
+  - pattern-not-inside: |
+      $Y = safe()
+      ...
+--- a.go
+package m
+
+var a, b = safe()
+
+func f() {
+	sink(a) //~ report
+}
+
+=== rule-package-variable-does-not-exclude-a-function-with-its-own
+--- rule
+patterns:
+  - pattern: sink($X)
+  - pattern-not-inside: |
+      $X = $F(...)
+      ...
+--- a.go
+package main
+
+var a = load()
+
+func f(a string) {
+	sink(a) //~ report
+}
+
+func g() {
+	b := load()
+	sink(b)
+}
+
+=== rule-sequence-from-a-package-variable-into-a-function
+--- rule
+pattern: |
+  $X = load()
+  ...
+  sink($X)
+--- a.go
+package main
+
+var a = load() //~ report, gap #210
+
+func f() {
+	sink(a)
+}

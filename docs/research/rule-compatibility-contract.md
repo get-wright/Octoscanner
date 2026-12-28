@@ -169,7 +169,7 @@ Python:
 Go:
 
 - Calls, composite literals and `K: V` elements, imports, function literals.
-- Functions and methods (a receiver is not a parameter), grouped parameters, result lists, and each line of a grouped `var` or `const` declaration.
+- Functions and methods (a receiver is not a parameter), grouped parameters, result lists, and each line of a grouped `var`, `const` or `type` declaration.
 - `if` and `switch` with initializers, `for` in all its header forms, `case` and `select` clauses, `:=` as distinct from `=`, labelled jumps, `return`.
 
 C and C++:
@@ -257,14 +257,19 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - C, C++ and Go: a value inside a cast is not looked at without the cast, so `free($X)` with a condition on the name of `$X` misses `free((void *)password)`, and `f($X)` misses `f([]byte(password))`.
 - Go: `f($X)` misses a call with type arguments, `f[int](1)`; both tools report it.
 - C and C++: a sink with `metavariable-regex` or `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
-- Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. Whether a declaration has `var` or `const` is not compared. `var $V $T = $X` reports `var i, j int = 1, 2` only if the rule names two variables; both tools report it.
+- Go: `return $X` does not match a return of several values.
+- Go: the pairs of a line with several names and several values, `var a, b = f(), g()`, are not matched one by one, as both tools do: a match is the whole line, so a source or a sanitizer of one pair would act on the other. A rule that names two variables matches the line, and so does a `var` rule whose value is a metavariable or `...`, as `var $X = $V`. A `var` rule also matches a `const`, as in the tools.
+- Go: two statements of one `var ( )` group are not matched as a sequence, and a match that starts in a group is reported on the line of the group.
+- Go: a sequence that starts with an assignment, `$X = load()` and `...`, does not start in a package-level `var a = load()`; both tools report it there. With `var` in the rule it does.
+- Go: names are compared as text. After `var a = load()`, a `pattern-not-inside` also excludes an inner block that declares its own `a`.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
 - The engine matches where Semgrep reports nothing for named casts to a primitive type (`static_cast<int>($X)`; Semgrep does match a template call such as `foo<int>($X)`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
 - Python: a subscript inside an annotation is not searched, so `List[$T]` does not match `def f(a: List[int])`.
 - Python: `$X[:$N]` also matches `a[n:]`, and `yield $X` also matches `yield from a`.
 - Python: a tuple written without parentheses as the whole pattern (`1, 2`, `$A, $B`) matches nothing, `print $X` does not match `print(x)`, and `print($X)` does not match the statement `print x`.
-- Go: `var $V struct { ... }` matches nothing, and neither do `...` or metavariables among the fields of `type $T struct { ... }`, or among the paths of `import ( ... )`.
+- Go: a rule's struct fields are found among those of the struct in any order. A field with several names, `a, b string`, matches a line with as many names in that order, and two fields of a rule need two lines: `$F int` and `$G int` do not both match `x, y int`. Both tools match the names one by one. A struct or an import block has one finding; the tools report each field or entry.
+- Go: the entries of an `import ( )` rule stand next to each other in one declaration. `...` between them is read over, as in the tools. `type $T struct { ... }` written on one line needs a newline after it.
 - Python: the literal segments of an f-string are not always the ones that both tools see. Strings written one after another are one string, and `$A` in `f"$A{...}..."` stands for any of the literal segments in a row, so the pattern matches all of `("SELECT " f"FROM {x}")`, at its first line; both tools match the f-string in it on its own, at its own line. `{{` stays part of its segment, a string in a placeholder (`{'a'}`) is not a segment, and `{x:>4}` and `{x=}` add none. So `f"$A{...}"` matches `"SELECT " f"{x}"` and `f"{{}} {x}"`, where Semgrep reports neither, and a `pattern-not` or sanitizer of that form removes them.
 - C and C++: a call written with `;` also matches where it is part of an expression, as in `if (f(x))`.
 - C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.

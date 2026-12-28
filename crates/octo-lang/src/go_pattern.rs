@@ -345,6 +345,10 @@ fn rewrite_go_pattern(
     let mut func_state = FuncState::None;
     let mut prev_can_call = false;
     let mut frames: Vec<FrameKind> = Vec::new();
+    // Where the `(` of an `import (` stands and, inside the block, how many frames are around it
+    // and whether a path has been written.
+    let mut import_paren = None;
+    let mut import_block: Option<(usize, bool)> = None;
 
     let push_verbatim =
         |out: &mut String, segs: &mut Vec<SpanSegment>, start: usize, end: usize| {
@@ -390,6 +394,7 @@ fn rewrite_go_pattern(
 
         // Interpreted string literal `"..."` or rune literal `'...'`
         if b == b'"' || b == b'\'' {
+            import_block = import_block.map(|(depth, _)| (depth, true));
             clear_arg_start(&mut frames);
             let quote = b;
             let start = i;
@@ -414,6 +419,7 @@ fn rewrite_go_pattern(
 
         // Raw string literal `` `...` `` (no backslash escaping in Go)
         if b == b'`' {
+            import_block = import_block.map(|(depth, _)| (depth, true));
             clear_arg_start(&mut frames);
             let start = i;
             i += 1;
@@ -495,6 +501,12 @@ fn rewrite_go_pattern(
         {
             let next_b = next_non_ws_byte(bytes, i + 3);
             let prev_b = prev_non_ws_byte(bytes, i);
+            // In `import ( ... )` the reference tools read over `...`: the entries that are
+            // written stand next to each other.
+            if import_block.is_some() {
+                i += 3;
+                continue;
+            }
             let is_native_array_len = prev_b == Some(b'[') && next_b == Some(b']');
             let is_native_variadic_arg = matches!(
                 frames.last(),
@@ -558,6 +570,9 @@ fn rewrite_go_pattern(
         // Delimiters for context tracking.
         match b {
             b'(' => {
+                if import_paren == Some(i) {
+                    import_block = Some((frames.len(), false));
+                }
                 clear_arg_start(&mut frames);
                 match func_state {
                     FuncState::AfterFunc => {
@@ -613,6 +628,17 @@ fn rewrite_go_pattern(
                     frames.pop();
                     if matches!(frame, FrameKind::Paren { is_receiver: true }) {
                         func_state = FuncState::AfterReceiver;
+                    }
+                    if let Some((depth, has_path)) = import_block
+                        && depth == frames.len()
+                    {
+                        if !has_path {
+                            return Err(PatternParseError::new(
+                                "an import pattern needs a path",
+                                ByteSpan::new(i as u32, i as u32 + 1),
+                            ));
+                        }
+                        import_block = None;
                     }
                 }
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
@@ -715,6 +741,10 @@ fn rewrite_go_pattern(
             }
             let ident = &source[start..i];
             push_verbatim(&mut rewritten, &mut segments, start, i);
+            if ident == "import" {
+                let after = skip_leading_ws_and_comments(&source[i..]);
+                import_paren = after.starts_with('(').then_some(source.len() - after.len());
+            }
             if ident == "func" {
                 func_state = FuncState::AfterFunc;
                 prev_can_call = false;
