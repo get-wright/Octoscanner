@@ -2151,10 +2151,10 @@ class A(Base):
 def main():
     A().show(src())
 
-=== name-written-through-dict-hides-the-base-method
+=== name-written-through-dict-leaves-the-base-method
 class Base:
     def show(self, v):
-        sink(v) #~ report, gap not-planned: reflection
+        sink(v) #~ report
 class A(Base):
     show = None
     def __init__(self):
@@ -2246,6 +2246,109 @@ for name in ["show"]:
     setattr(A, name, Base.show)
 def main():
     A().show(src())
+
+=== name-that-delattr-deletes-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+delattr(A, "show")
+def main():
+    A().show(src())
+
+=== name-put-together-that-delattr-deletes-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+delattr(A, "sh" + "ow")
+def main():
+    A().show(src())
+
+=== delattr-of-a-module-with-a-space-leaves-the-base-method
+import builtins
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+builtins. delattr(A, "show")
+def main():
+    A().show(src())
+
+=== delattr-by-another-name-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+remove = delattr
+remove(A, "show")
+def main():
+    A().show(src())
+
+=== name-written-by-setattr-of-type-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+type.__setattr__(A, "show", Base.show)
+def main():
+    A().show(src())
+
+=== name-written-by-setattr-of-the-object-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+def main():
+    a = A()
+    a.__setattr__("show", Base().show)
+    a.show(src())
+
+=== name-written-into-vars-leaves-the-base-method
+class Base:
+    def show(self, v):
+        sink(v) #~ report
+class A(Base):
+    show = None
+def main():
+    a = A()
+    vars(a).update(show=Base().show)
+    a.show(src())
+
+=== class-with-a-setattr-of-its-own-writes-no-name
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    show = None
+class Frozen:
+    def __setattr__(self, name, value):
+        raise AttributeError(name)
+def main():
+    try:
+        A().show(src())
+    except TypeError:
+        pass
+
+=== another-name-that-delattr-deletes-does-not-count
+class Base:
+    def show(self, v):
+        sink(v)
+class A(Base):
+    show = None
+    hide = None
+delattr(A, "hide")
+def main():
+    try:
+        A().show(src())
+    except TypeError:
+        pass
 
 === lambda-in-a-class-calls-a-method-of-the-object
 class A:

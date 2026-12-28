@@ -832,13 +832,45 @@ pub(crate) fn named_defaults(
         .filter_map(|(param, value)| Some((param, value, dotted_expr_name(ast, value)?)))
 }
 
-/// Stands among the written names for a `setattr` with a name that is not a text.
+/// Stands among the written names for one that the code does not tell.
 const ANY_NAME: &str = "*";
 
+/// The name that a call writes on an object or a class, if it does. `setattr`, `type.__setattr__`
+/// and `thing.__setattr__` all get it before the value, and those that delete it get it last.
+/// `vars` gives a dictionary with all names, which can be written to. Returns the name of the
+/// function as well.
+fn name_written_by_call<'a>(
+    ast: &'a NormalizedAst,
+    call: &[AstNodeId],
+) -> Option<(AstNodeId, &'a str)> {
+    let (&callee, args) = call.split_first()?;
+    let function = match ast.node(callee).kind {
+        AstNodeKind::Attribute => *ast.child_ids(callee).last()?,
+        _ => callee,
+    };
+    let name = match ast.node_text(function) {
+        "setattr" | "__setattr__" => args.iter().nth_back(1),
+        "delattr" | "__delattr__" => args.last(),
+        "vars" | "locals" => None,
+        _ => return None,
+    };
+    let text = name.and_then(|&name| {
+        let text = ast.node_text(name).strip_prefix(['"', '\''])?;
+        let text = text.strip_suffix(['"', '\''])?;
+        // Not a name are `"sh" + "ow"`, a text with an escape, and `"module.Class.show"`.
+        (!text.contains(['"', '\'', '\\', '.'])).then_some(text)
+    });
+    Some((function, text.unwrap_or(ANY_NAME)))
+}
+
 /// The names that something writes on an object or a class: what an assignment, `for`, `with` or
-/// `del` writes to as `object.name`, and the name that `setattr` gets.
+/// `del` writes to as `object.name`, and what [`name_written_by_call`] finds. Code that uses a
+/// `__dict__`, or one of those functions other than by a call of its name, may write any.
 fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    // Where one of the functions that write a name is mentioned, and where that is no use of it as a
+    // value: a call of it, or a `def` of that name.
+    let (mut mentioned, mut no_value) = (Vec::new(), FxHashSet::default());
     for at in 0..ast.nodes.len() {
         let id = AstNodeId(at as u32);
         let (node, children) = (ast.node(id), ast.child_ids(id));
@@ -851,13 +883,22 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
             }
             (AstNodeKind::Delete, _) => Some(children),
             (AstNodeKind::Call, _) => {
-                if let &[callee, _, name, ..] = children
-                    && ast.node_text(callee) == "setattr"
-                {
-                    let name = ast.node_text(name);
-                    let text = name.strip_prefix(['"', '\'']);
-                    let text = text.and_then(|rest| rest.strip_suffix(['"', '\'']));
-                    names.insert(text.unwrap_or(ANY_NAME).to_string());
+                if let Some((function, name)) = name_written_by_call(ast, children) {
+                    no_value.insert(function);
+                    names.insert(name.to_string());
+                }
+                None
+            }
+            (AstNodeKind::FunctionDef, _) => {
+                no_value.extend(children.first());
+                None
+            }
+            (AstNodeKind::Identifier, _) => {
+                if matches!(
+                    ast.node_text(id),
+                    "setattr" | "__setattr__" | "delattr" | "__delattr__" | "__dict__"
+                ) {
+                    mentioned.push(id);
                 }
                 None
             }
@@ -875,6 +916,9 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
                 _ => targets.extend_from_slice(ast.child_ids(target)),
             }
         }
+    }
+    if mentioned.iter().any(|id| !no_value.contains(id)) {
+        names.insert(ANY_NAME.to_string());
     }
     names
 }
