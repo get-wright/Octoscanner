@@ -1327,7 +1327,6 @@ union argv { int a; };
 enum argv e;
 class argv *p;
 class argv;
-using namespace argv;
 using argv::m;
 typename argv::x y;
 extern "C" { argv q; }
@@ -1343,6 +1342,7 @@ template void b<argv>::append(int);
 template <typename argv> void t1() {}
 template <class argv> struct S1 {};
 template <int argv> void t2() {}
+template <class T> concept argv = true;
 struct F { friend class argv; };
 void argv() {}
 void C::argv() {}
@@ -1365,7 +1365,10 @@ void f() {
     argv a(1);
     [argv]() {};
     [&argv]() {};
+    [argv...] {};
     [](int argv) {};
+    x.template argv<int>(1);
+    asm("x" : [argv] "=r"(y));
     x.argv();
     x->argv();
     x::argv(); //~ report

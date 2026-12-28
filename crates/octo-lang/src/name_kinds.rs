@@ -96,10 +96,14 @@ impl Names {
                 self.note_declarator(declarator, NameKind::Declared);
             }
             "enumerator"
+            | "concept_definition"
             | "preproc_def"
             | "preproc_function_def"
             | "preproc_ifdef"
             | "preproc_elifdef" => self.note_field(node, "name", NameKind::Declared),
+            "gnu_asm_input_operand" | "gnu_asm_output_operand" => {
+                self.note_field(node, "symbol", NameKind::Declared);
+            }
             "preproc_params" | "preproc_defined" | "preproc_arg" | "preproc_directive" => {
                 self.note_all(node, NameKind::Declared)
             }
@@ -122,7 +126,7 @@ impl Names {
             {
                 for capture in named_children(node) {
                     if matches!(capture.kind(), "identifier" | "parameter_pack_expansion") {
-                        self.note(capture, NameKind::Declared);
+                        self.note_all(capture, NameKind::Declared);
                     }
                 }
             }
@@ -133,7 +137,7 @@ impl Names {
                 }
             }
             "field_expression" => {
-                if let Some(field) = node.child_by_field_name("field") {
+                if let Some(mut field) = node.child_by_field_name("field") {
                     // `a.*b` and `a->*b` read `b`. The grammar does not know the second one.
                     let pointed_at = field
                         .prev_sibling()
@@ -144,6 +148,13 @@ impl Names {
                         NameKind::Member
                     };
                     self.note(field, kind);
+                    // In `a.template b<T>` the name is one level down.
+                    while field.kind() == "dependent_name"
+                        && let Some(inner) = field.named_child(0)
+                    {
+                        self.note(inner, kind);
+                        field = inner;
+                    }
                 }
             }
             // The grammar does not know `goto *a`.
