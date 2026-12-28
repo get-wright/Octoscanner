@@ -1,0 +1,604 @@
+Calls into the standard library.
+
+=== json-unmarshal
+package m
+
+import "encoding/json"
+
+type T struct{ V string }
+
+func f() {
+	var v T
+	json.Unmarshal([]byte(`{"V": "`+src()+`"}`), &v)
+	sink(v.V) //~ report
+}
+
+=== json-marshal
+package m
+
+import "encoding/json"
+
+type T struct{ V string }
+
+func f() {
+	b, _ := json.Marshal(T{V: src()})
+	sink(b) //~ report
+}
+
+=== address-given-to-unknown-code
+package m
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+type config struct {
+	Name  string
+	Inner struct{ Name string }
+}
+
+func text(name string) string { return `{"Name": "` + name + `", "Inner": {"Name": "` + name + `"}}` }
+
+func load() (*config, error) {
+	var c config
+	err := json.Unmarshal([]byte(text(src())), &c)
+	return &c, err
+}
+
+func loadValue(name string) (config, error) {
+	var c config
+	if err := json.Unmarshal([]byte(text(name)), &c); err != nil {
+		return config{}, err
+	}
+	return c, nil
+}
+
+func returned() {
+	c, _ := load()
+	sink(c.Name) //~ report
+	value, _ := loadValue(src())
+	sink(value.Name) //~ report
+	other, _ := loadValue("ok")
+	sink(other.Name)
+}
+
+func decoded() {
+	var c, other config
+	reader := strings.NewReader(text(src()))
+	json.NewDecoder(reader).Decode(&c)
+	sink(c.Name) //~ report
+	sink(other.Name)
+}
+
+func partOnly() {
+	var c config
+	json.Unmarshal([]byte(`"`+src()+`"`), &c.Name)
+	sink(c.Name) //~ report
+	sink(c.Inner.Name)
+}
+
+func throughPointer() {
+	var c, other config
+	p := &c
+	json.Unmarshal([]byte(text(src())), p)
+	sink(p.Name) //~ report
+	sink(c.Name) //~ report
+	sink(other.Name)
+}
+
+func ofParameter(c config) {
+	json.Unmarshal([]byte(text(src())), &c)
+	sink(c.Name) //~ report
+}
+
+func inLiteral() {
+	var c, other config
+	func() { json.Unmarshal([]byte(text(src())), &c) }()
+	sink(c.Name) //~ report
+	func() { json.Unmarshal([]byte(`"`+src()+`"`), &other.Name) }()
+	sink(other.Name) //~ report
+	sink(other.Inner.Name)
+}
+
+=== address-given-to-followed-code
+package m
+
+func ignore(from string, to *string) { _ = from }
+
+func fill(from string, to *string) { *to = from }
+
+func f() {
+	x, y := "ok", "ok"
+	ignore(src(), &x)
+	fill(src(), &y)
+	sink(x)
+	sink(y) //~ report
+}
+
+type item struct{}
+
+func (item) ignore(from string, to *string) { _ = from }
+
+func method() {
+	x := "ok"
+	for _, i := range []item{{}} {
+		i.ignore(src(), &x)
+	}
+	sink(x) //~ clean, gap no-issue: methods of the elements of a list are not followed
+}
+
+=== object-with-defaults-given-to-unknown-code
+package m
+
+import "encoding/json"
+
+type inner struct{ Name string }
+
+type config struct {
+	Inner inner
+	Top   string
+}
+
+func text(name string) []byte {
+	return []byte(`{"Inner": {"Name": "` + name + `"}, "Top": "` + name + `"}`)
+}
+
+func nested() {
+	var c config
+	c.Inner.Name = "default"
+	json.Unmarshal(text(src()), &c)
+	sink(c.Inner.Name) //~ report
+}
+
+func inLiteral() {
+	c := config{Top: "default", Inner: inner{Name: "default"}}
+	sink(c.Top)
+	json.Unmarshal(text(src()), &c)
+	sink(c.Top) //~ report
+	sink(c.Inner.Name) //~ report
+	c.Top = "ok"
+	sink(c.Top)
+}
+
+func load(name string) (*config, error) {
+	c := config{Top: "default"}
+	err := json.Unmarshal(text(name), &c)
+	return &c, err
+}
+
+func returned() {
+	c, _ := load(src())
+	sink(c.Top) //~ report
+	other, _ := load("ok")
+	sink(other.Top)
+}
+
+=== new-object-given-to-unknown-code
+package m
+
+import "encoding/json"
+
+type config struct{ Name string }
+
+func text(name string) []byte { return []byte(`{"Name": "` + name + `"}`) }
+
+func load(name string) (*config, error) {
+	c := new(config)
+	if err := json.Unmarshal(text(name), c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func returned() {
+	c, _ := load(src())
+	sink(c.Name) //~ report
+	other, _ := load("ok")
+	sink(other.Name)
+}
+
+func inBranches(isFirst bool) {
+	var c *config
+	if isFirst {
+		c = &config{Name: "default"}
+	} else {
+		c = new(config)
+	}
+	other := &config{}
+	json.Unmarshal(text(src()), c)
+	sink(c.Name) //~ report
+	sink(other.Name)
+}
+
+func inLoop() {
+	for range 2 {
+		c := &config{}
+		sink(c.Name)
+		json.Unmarshal(text(src()), c)
+		sink(c.Name) //~ report
+	}
+}
+
+func replaced() {
+	c := &config{}
+	json.Unmarshal(text(src()), c)
+	c = &config{}
+	sink(c.Name)
+}
+
+=== sanitizer-that-fills-a-variable
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sanitizers:
+  - pattern: fmt.Sscanf(...)
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+import "fmt"
+
+func f() {
+	var word string
+	count, _ := fmt.Sscanf(src(), "%s", &word)
+	sink(word) //~ report
+	sink(count)
+}
+
+=== address-from-elsewhere-given-to-unknown-code
+package m
+
+import "encoding/json"
+
+type options struct{ Name string }
+
+type server struct {
+	own    options
+	shared *options
+}
+
+func text(name string) []byte { return []byte(`{"Name": "` + name + `"}`) }
+
+func (s *server) load(name string) {
+	json.Unmarshal(text(name), &s.own)
+	json.Unmarshal(text(name), s.shared)
+}
+
+func fill(name string, into *options) { json.Unmarshal(text(name), into) }
+
+func f() {
+	s := &server{shared: &options{}}
+	s.load(src())
+	sink(s.own.Name) //~ report, gap no-issue: unknown code fills a part of a parameter
+	sink(s.shared.Name) //~ report, gap no-issue: unknown code fills a part of a parameter
+	var o options
+	fill(src(), &o)
+	sink(o.Name) //~ report, gap no-issue: unknown code fills what a parameter points to
+}
+
+func either(isFirst bool) {
+	var x, y options
+	into := &x
+	if isFirst {
+		into = &y
+	}
+	json.Unmarshal(text(src()), into)
+	sink(x.Name) //~ report
+	sink(y.Name) //~ report
+}
+
+func moved(isFirst bool) {
+	var x, y, z options
+	into := &x
+	if isFirst {
+		into = &y
+	}
+	into = &z
+	json.Unmarshal(text(src()), into)
+	sink(x.Name)
+	sink(y.Name)
+	sink(z.Name) //~ report
+}
+
+
+=== pointer-with-its-address-in-a-literal-given-to-unknown-code
+package m
+
+import "encoding/json"
+
+type options struct{ Name string }
+
+func text(name string) []byte { return []byte(`{"Name": "` + name + `"}`) }
+
+func show(p **options) { println((*p).Name) }
+
+func f() {
+	var x, y options
+	p := &x
+	print := func() { show(&p) }
+	print()
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(y.Name)
+	p = &y
+	json.Unmarshal(text("ok"), p)
+	sink(y.Name)
+	json.Unmarshal(text(src()), p)
+	sink(y.Name) //~ report
+}
+
+=== pointer-given-to-unknown-code-after-ways-meet
+package m
+
+import "encoding/json"
+
+type options struct{ Name string }
+
+func text(name string) []byte { return []byte(`{"Name": "` + name + `"}`) }
+
+func show(p **options) { println((*p).Name) }
+
+func branch(isOn bool) {
+	var x, y options
+	p := &x
+	func() { show(&p) }()
+	if isOn {
+		y.Name = "a"
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(p.Name) //~ report
+	sink(y.Name)
+}
+
+func inOneWay(isOn bool) {
+	var x options
+	p := &x
+	if isOn {
+		func() { show(&p) }()
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+}
+
+func loop() {
+	var x, y options
+	p := &x
+	print := func() { show(&p) }
+	for i := 0; i < 2; i++ {
+		print()
+		y.Name = "a"
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(y.Name)
+}
+
+func moved(isOn bool) {
+	var x, y, z options
+	p := &x
+	func() { show(&p) }()
+	if isOn {
+		p = &y
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(y.Name) //~ report
+	p = &z
+	json.Unmarshal(text("ok"), p)
+	sink(z.Name)
+}
+
+func written(isOn bool) {
+	var x options
+	p := &x
+	func() { show(&p) }()
+	if isOn {
+		x.Name = "a"
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	x = options{}
+	sink(x.Name)
+	json.Unmarshal(text(src()), p)
+	sink(p.Name) //~ report
+}
+
+func otherWritten(isOn bool) {
+	var x, y, z options
+	p := &x
+	if isOn {
+		p = &y
+	}
+	y.Name = "a"
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(y.Name) //~ report
+	sink(z.Name)
+}
+
+func inOtherWay(isOn bool) {
+	var x options
+	p := &x
+	pp := &p
+	func() { show(&p) }()
+	if isOn {
+		func() { show(pp) }()
+	} else {
+		json.Unmarshal(text(src()), p)
+	}
+	sink(x.Name) //~ report
+}
+
+func inLiteral() {
+	var x, y options
+	p, q := &x, &y
+	func() {
+		json.Unmarshal(text(src()), p)
+		json.Unmarshal(text("ok"), q)
+	}()
+	sink(x.Name) //~ report
+	sink(y.Name)
+}
+
+=== sscanf
+package m
+
+import "fmt"
+
+func f() {
+	var s string
+	fmt.Sscanf(src(), "%s", &s)
+	sink(s) //~ report
+}
+
+=== read-into-buffer
+package m
+
+import "strings"
+
+func f() {
+	b := make([]byte, 9)
+	r := strings.NewReader(src())
+	n, _ := r.Read(b)
+	sink(b[:n]) //~ report, gap #18
+}
+
+=== read-all
+package m
+
+import (
+	"io"
+	"strings"
+)
+
+func f() {
+	b, err := io.ReadAll(io.LimitReader(strings.NewReader(src()), 9))
+	_ = err
+	sink(string(b)) //~ report
+}
+
+=== string-builder
+package m
+
+import "strings"
+
+func f() {
+	var b strings.Builder
+	b.WriteString(src())
+	sink(b.String()) //~ report, gap #18
+}
+
+=== scanner
+package m
+
+import (
+	"bufio"
+	"strings"
+)
+
+func f() {
+	s := bufio.NewScanner(strings.NewReader(src()))
+	for s.Scan() {
+		sink(s.Text()) //~ report
+	}
+}
+
+=== url-values-set
+package m
+
+import "net/url"
+
+func f() {
+	v := url.Values{}
+	v.Set("a", src())
+	sink(v.Encode()) //~ report, gap #18
+}
+
+=== context-value
+package m
+
+import "context"
+
+func f() {
+	ctx := context.WithValue(context.Background(), k, src())
+	sink(ctx.Value(k).(string)) //~ report
+}
+
+=== sync-map
+package m
+
+import "sync"
+
+func f() {
+	var m sync.Map
+	m.Store("a", src())
+	v, _ := m.Load("a")
+	sink(v) //~ report, gap #18
+}
+
+=== strings-cut
+package m
+
+import "strings"
+
+func f() {
+	a, _, ok := strings.Cut(src(), ":")
+	_ = ok
+	sink(a) //~ report
+}
+
+=== walk-callback
+package m
+
+import (
+	"os"
+	"path/filepath"
+)
+
+func f() {
+	filepath.Walk(src(), func(p string, i os.FileInfo, err error) error {
+		sink(p) //~ report, gap #18
+		return nil
+	})
+}
+
+=== handler-literal
+package m
+
+import (
+	"net/http"
+	"net/http/httptest"
+)
+
+func f() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		d := src(r)
+		sink(d) //~ report
+	})
+	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+}
+
+=== errors-as
+package m
+
+import "errors"
+
+type E struct{ m string }
+
+func (e *E) Error() string { return e.m }
+
+func g() error { return &E{m: src()} }
+
+func f() {
+	err := g()
+	var e *E
+	if errors.As(err, &e) {
+		sink(e.m) //~ report
+	}
+}

@@ -1,0 +1,1097 @@
+What a rule matches. Each program has its own rule, and its answers follow from what the rule says.
+
+=== rule-call
+--- rule
+pattern: gets(...)
+--- a.c
+void f(char *b) {
+    gets(b); //~ report
+    if (gets(b)) return; //~ report
+    fgets(b, 1, stdin);
+    // gets(b);
+    puts("gets(b)");
+}
+
+=== rule-argument-position
+--- rule
+pattern: printf($F)
+--- a.c
+void f(char *b) {
+    printf(b); //~ report
+    printf("%s", b);
+}
+
+=== rule-argument-anywhere
+--- rule
+pattern: open(..., O_CREAT, ...)
+--- a.c
+void f(char *b) {
+    open(b, O_CREAT); //~ report
+    open(b, O_CREAT, 0600); //~ report
+    open(b, O_RDONLY);
+}
+
+=== rule-metavariable-twice
+--- rule
+pattern: memcpy($D, $S, sizeof($S))
+--- a.c
+void f(char *a, char *b) {
+    memcpy(a, b, sizeof(b)); //~ report
+    memcpy(a, b, sizeof(a));
+}
+
+=== rule-string-any
+--- rule
+pattern: system("...")
+--- a.c
+void f(char *b) {
+    system("ls"); //~ report
+    system("l" "s"); //~ report
+    system(b);
+}
+
+=== rule-string-exact
+--- rule
+pattern: fopen($F, "w")
+--- a.c
+void f(char *b) {
+    fopen(b, "w"); //~ report
+    fopen(b, "r");
+    fopen("w", b);
+}
+
+=== rule-number
+--- rule
+pattern: chmod($F, 0777)
+--- a.c
+void f(char *b) {
+    chmod(b, 0777); //~ report
+    chmod(b, 0600);
+}
+
+=== rule-flag-among-others
+--- rule
+pattern: open($F, $X | O_CREAT)
+--- a.c
+void f(char *b) {
+    open(b, O_RDWR | O_CREAT); //~ report
+    open(b, O_CREAT | O_RDWR); //~ report, gap no-issue: the operands of `|` in another order
+    open(b, O_RDWR | O_TRUNC);
+}
+
+=== rule-arrow-and-dot
+--- rule
+pattern: $S->next
+--- a.c
+void f(struct s *p, struct s q) {
+    g(p->next); //~ report
+    g(p->a->next); //~ report
+    g(q.next);
+    g(p->prev);
+}
+
+=== rule-assignment
+--- rule
+pattern: $P = malloc(...)
+--- a.c
+void f(void) {
+    char *a = malloc(1); //~ report
+    a = malloc(2); //~ report
+    s.a = malloc(3); //~ report
+    a = calloc(1, 2);
+    malloc(4);
+}
+
+=== rule-assignment-with-cast
+--- rule
+pattern: $P = malloc(...)
+--- a.c
+void f(void) {
+    char *a = (char *)malloc(1); //~ report, gap #45
+    a = (char *)malloc(2); //~ report, gap #45
+    a = (char *)calloc(1, 2);
+}
+
+=== rule-return
+--- rule
+pattern: return $X;
+--- a.c
+int f(int a) {
+    if (a) return a; //~ report
+    return 0; //~ report
+}
+void g(void) {
+    return;
+}
+
+=== rule-statements-in-order
+--- rule
+pattern: |
+  free($P);
+  ...
+  free($P);
+--- a.c
+void f(char *a) {
+    free(a); //~ report
+    g();
+    free(a);
+}
+void h(char *a, char *b) {
+    free(a);
+    free(b);
+}
+
+=== rule-function
+--- rule
+pattern: |
+  $T $F(..., char *$P, ...) {
+      ...
+  }
+--- a.c
+int f(char *a) { return 1; } //~ report
+void g(int a, char *b) { } //~ report
+void h(int a) { }
+
+=== rule-if-with-braces-or-not
+--- rule
+pattern: |
+  if ($X) {
+      free($X);
+  }
+--- a.c
+void f(char *a, char *b) {
+    if (a) { //~ report
+        free(a);
+    }
+    if (a) {
+        free(b);
+    }
+}
+
+=== rule-cast
+--- rule
+pattern: (int)$X
+--- a.c
+void f(long a) {
+    g((int)a); //~ report
+    g((char)a);
+    g(a);
+}
+
+=== rule-sizeof-expression
+--- rule
+pattern: sizeof($X) * $Y
+--- a.c
+void f(int n) {
+    g(sizeof(n) * 2); //~ report
+    g(sizeof(n));
+}
+
+=== rule-include
+--- rule
+pattern: "#include <gets.h>"
+--- a.c
+#include <gets.h> //~ report
+#include <stdio.h> //~ clean, gap no-issue: a pattern for one `#include` matches every `#include`
+
+=== rule-code-in-macro-argument
+--- rule
+pattern: gets(...)
+--- a.c
+#define CHECK(x) do { if (!(x)) abort(); } while (0)
+void f(char *b) {
+    CHECK(gets(b)); //~ report
+}
+
+=== rule-both-branches-of-ifdef
+--- rule
+pattern: gets(...)
+--- a.c
+void f(char *b) {
+#ifdef A
+    gets(b); //~ report
+#else
+    gets(b + 1); //~ report
+#endif
+}
+
+=== rule-macro-without-semicolon
+--- rule
+pattern: gets(...)
+--- a.c
+#define LOCK() lock();
+void f(char *b) {
+    LOCK()
+    gets(b); //~ report
+}
+
+=== rule-either-not-and-inside
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: strcpy($D, $S)
+      - pattern: strcat($D, $S)
+  - pattern-not: strcpy($D, "...")
+  - pattern-inside: |
+      void f(...) {
+          ...
+      }
+--- a.c
+void f(char *a, char *b) {
+    strcpy(a, b); //~ report
+    strcat(a, b); //~ report
+    strcpy(a, "x");
+}
+void g(char *a, char *b) {
+    strcpy(a, b);
+}
+
+=== rule-focus
+--- rule
+patterns:
+  - pattern: strcpy($D, $S)
+  - focus-metavariable: $S
+--- a.c
+void f(char *a, char *b) {
+    strcpy(a,
+           b); //~ report
+}
+
+=== rule-somewhere-inside
+--- rule
+pattern: malloc(<... strlen($S) ...>)
+--- a.c
+void f(char *a) {
+    malloc(strlen(a)); //~ report, gap no-issue: `<... ...>` in a pattern
+    malloc(2 * strlen(a)); //~ report, gap no-issue: `<... ...>` in a pattern
+    malloc(1);
+}
+
+=== rule-metavariable-with-type
+--- rule
+pattern: free((char *$P))
+--- a.c
+void f(char *a, int *b) {
+    free(a); //~ report, gap no-issue: metavariables with a type
+    free(b);
+}
+
+=== rule-metavariable-regex
+--- rule
+patterns:
+  - pattern: $F($X, ...)
+  - metavariable-regex:
+      metavariable: $F
+      regex: "^str(cpy|cat)$"
+--- a.c
+void f(char *a, char *b) {
+    strcpy(a, b); //~ report
+    strncpy(a, b, 1);
+}
+
+=== rule-not-inside
+--- rule
+patterns:
+  - pattern: gets(...)
+  - pattern-not-inside: |
+      if ($X) {
+          ...
+      }
+--- a.c
+void f(char *b) {
+    gets(b); //~ report
+    if (b) {
+        gets(b);
+    }
+}
+
+=== rule-with-fix
+--- rule
+pattern: gets($B)
+fix: fgets($B, sizeof($B), stdin)
+--- a.c
+void f(char *b) {
+    gets(b); //~ report
+}
+
+=== rule-return-with-call-inside
+--- rule
+patterns:
+  - pattern: return $X;
+  - pattern: alloca(...)
+--- a.c
+void *f(int n) {
+    return alloca(n); //~ report
+}
+
+=== rule-constant-of-define
+--- rule
+pattern: open($F, 7)
+--- a.c
+#define MODE 7
+#define OTHER 8
+void f(char *b) {
+    open(b, MODE); //~ report, gap #29
+    open(b, OTHER);
+}
+
+=== rule-constant-of-function
+--- rule
+pattern: open($F, 7)
+--- a.c
+void f(char *b, int c) {
+    int m = 7;
+    open(b, m); //~ report, gap #29
+    int n = 7;
+    if (c) n = 8;
+    open(b, n);
+}
+
+=== rule-taint-other-functions
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - pattern: system(...)
+pattern-sanitizers:
+  - pattern: quote(...)
+--- a.c
+void f(void) {
+    char *q = getenv("Q");
+    system(q); //~ report
+    system(quote(q));
+    system("ls");
+}
+
+=== rule-taint-only-one-argument-is-the-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern: printf($F, ...)
+      - focus-metavariable: $F
+--- a.c
+void f(void) {
+    char *q = getenv("Q");
+    printf(q, 1); //~ report
+    printf("%s", q);
+}
+
+=== rule-taint-source-is-parameter
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $V
+      - pattern-inside: |
+          int main(int $C, char **$V) {
+              ...
+          }
+pattern-sinks:
+  - pattern: system(...)
+--- a.c
+int main(int argc, char **argv) {
+    system(argv[1]); //~ report
+}
+void f(char **argv) {
+    system(argv[1]);
+}
+
+=== rule-taint-sink-is-return
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: return $X;
+--- a.c
+int a(void) {
+    int x = src();
+    return x; //~ report
+}
+int b(void) {
+    int x = src();
+    return id(1) + x; //~ report, gap #27
+}
+int c(void) {
+    src();
+    return 1;
+}
+
+=== rule-taint-sink-is-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $X * $Y
+--- a.c
+void f(int a, int b) {
+    int x = src();
+    g(x * 2); //~ report
+    g(id(1) * x); //~ report
+    g(x, a * b);
+}
+
+=== rule-taint-sink-is-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A[$I]
+--- a.c
+int t[4];
+void f(void) {
+    int x = src();
+    g(t[x]); //~ report
+    g(t[1]);
+}
+
+=== rule-taint-source-fills-its-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: receive($S, $B, ...)
+      - focus-metavariable: $B
+    by-side-effect: true
+pattern-sinks:
+  - pattern: system(...)
+--- a.c
+void f(int s) {
+    char b[64] = "ls";
+    system(b);
+    receive(s, b, 64);
+    system(b); //~ report, gap #44
+}
+
+=== rule-taint-source-with-the-name-of-a-library-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: fgets(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+int fgets(char *to) { return 0; }
+void f(char *line) {
+    int count = fgets(line);
+    sink(line); //~ clean, gap #142
+    sink(count); //~ report
+}
+
+=== rule-taint-library-function-with-a-stub-in-another-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+void g(void) {
+    char b[64];
+    char *end = strcat(b, src());
+    sink(end); //~ report
+}
+void h(void) {
+    char b[64];
+    memcpy(b, src(), 64);
+    sink(b); //~ report
+}
+--- tests/stub.c
+char *strcpy(char *to, const char *from) { return to; }
+char *strcat(char *to, const char *from) { return 0; }
+--- other/copy.c
+void *memcpy(void *to, const void *from, unsigned long n) {
+    sink(from); //~ report
+    return to;
+}
+
+=== rule-taint-library-function-that-a-declaration-and-another-file-give
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+#include "copy.h"
+void f(void) {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+--- copy.h
+char *strcpy(char *to, const char *from);
+--- copy.c
+#include "copy.h"
+char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-function-that-the-file-or-its-header-defines
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+#include "copy.h"
+char *strcat(char *to, const char *from) { return to; }
+void f(void) {
+    char b[64];
+    b[0] = 0;
+    strcpy(b, src());
+    strcat(b, src());
+    sink(b);
+}
+--- copy.h
+char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-name-with-another-number-of-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+struct q { int n; };
+int read(struct q *, int);
+void f(struct q *x) {
+    sink(read(x, src()));
+}
+--- q.c
+struct q { int n; };
+int read(struct q *p, int v) { return 0; }
+
+=== rule-taint-library-name-of-an-own-function-that-takes-as-many
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+struct q { int n; };
+int read(struct q *, int, int);
+void f(struct q *x) {
+    sink(read(x, src(), 1)); //~ clean, gap no-issue: an own function with a library name and as many parameters, in another file
+}
+--- q.c
+struct q { int n; };
+int read(struct q *p, int v, int w) { return 0; }
+
+=== rule-taint-library-function-that-the-list-does-not-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    sink(strtok(src(), ",")); //~ report, gap no-issue: a stub of a library function that the list does not name
+}
+--- tests/stub.c
+char *strtok(char *s, const char *d) { return 0; }
+
+=== rule-taint-library-function-that-fills-a-buffer-with-a-stub
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    char b[9];
+    sprintf(b, "%s", src());
+    sprintf(b, "x");
+    sink(b); //~ clean, gap no-issue: a stub in another file may not replace the whole buffer
+}
+--- tests/stub.c
+int sprintf(char *to, const char *format, ...) { return 0; }
+
+=== rule-taint-source-without-side-effect-is-clean-after
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: fgets($B, ...)
+      - focus-metavariable: $B
+pattern-sinks:
+  - pattern: system(...)
+--- a.c
+void f(void) {
+    char b[64];
+    fgets(b, 64, stdin);
+    system(b);
+}
+
+=== rule-taint-focus-in-nested-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run(quote($V), $W)
+      - focus-metavariable: $V
+--- a.c
+void f(char *a) {
+    char *x = read();
+    run(quote(x), a); //~ report
+    run(quote(a), x);
+    run(quote(read()), a); //~ report
+    run(quote(a), read());
+}
+
+=== rule-taint-focus-on-base-of-field
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run($V->text, $W)
+      - focus-metavariable: $V
+--- a.c
+void f(struct page *a) {
+    struct page *x = read();
+    run(x->text, a); //~ report
+    run(a->text, x);
+    a->title = x;
+    run(a->text, 1);
+}
+
+=== rule-taint-focus-on-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run($T[$V])
+      - focus-metavariable: $V
+--- a.c
+void f(int *a, int *b) {
+    int x = read();
+    run(a[x]); //~ report
+    run(b[1]);
+}
+
+=== rule-not-inside-through-a-function-pointer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern: system(...)
+      - pattern-not-inside: |
+          void safe(...) { ... }
+--- a.c
+void f(void) {
+    int (*run)(const char *) = system;
+    run(getenv("A")); //~ report, gap no-issue: a sink with `pattern-not-inside`, called through a pointer
+}
+void safe(void) {
+    int (*run)(const char *) = system;
+    run(getenv("A"));
+}
+void g(void) {
+    system(getenv("A")); //~ report
+}
+
+=== regex-c-string-with-quotes
+--- rule
+patterns:
+  - pattern: f($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: '"abc'
+--- a.c
+void h(void) {
+	f("abc"); //~ report
+	f(L"abc");
+	f(u8"abc");
+	f("abc" "def"); //~ report
+}
+
+=== regex-c-prefix-and-contents
+--- rule
+patterns:
+  - pattern: f("$X")
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'abc$'
+--- a.c
+void h(void) {
+	f("abc"); //~ report
+	f(L"abc"); //~ report
+	f(u8"abc"); //~ report
+	f("ab" "c"); //~ report
+	f("a\142c");
+}
+
+=== regex-taint-c
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $F(...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: '^get(env|s)$'
+pattern-sinks:
+  - patterns:
+      - pattern: $F($X, ...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: '^exec[lv]p?$'
+--- a.c
+void f(void) {
+	char *a = getenv("X");
+	execl(a, "x"); //~ report
+	execlp(a, "x"); //~ report
+	execute(a);
+	char *b = getname("X");
+	execl(b, "x");
+}
+
+=== value-sink-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.c
+void direct(void) {
+    sink(src(), 1);
+    sink(1, src()); //~ report
+}
+void variable(void) {
+    char *a = src();
+    sink(a, 1);
+    sink(1, a); //~ report
+}
+void nested(void) {
+    sink(wrap(src()), 1);
+    sink(1, wrap(src())); //~ report
+}
+void twice(void) {
+    char *y = src();
+    sink(
+        y, //~ report
+        y); //~ report
+    sink(
+        g(y), //~ report
+        y); //~ report
+    sink(
+        y,
+        1);
+}
+void f(void) {
+    char *a = src();
+    sink(1, a + 1); //~ report
+    sink(a + 1, 1);
+    sink(1, a->name); //~ report
+    sink(a->name, 1);
+    sink(1, a[0]); //~ report
+    sink(a[0], 1);
+    sink(1, *a); //~ report
+    sink(*a, 1);
+    sink(1, (long)a); //~ report
+    sink((long)a, 1);
+    sink(1, &a); //~ report
+    sink(&a, 1);
+}
+
+=== value-sink-first-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $X
+--- a.c
+void direct(void) {
+    sink(src(), 1); //~ report
+    sink(1, src());
+}
+void variable(void) {
+    char *a = src();
+    sink(a, 1); //~ report
+    sink(1, a);
+}
+
+=== value-sink-argument-of-a-method
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: $O.sink($X, $Y)
+      - pattern: $Y
+--- a.c
+void direct(struct T o) {
+    o.sink(src(), 1);
+    o.sink(1, src()); //~ report
+}
+void variable(struct T o) {
+    char *a = src();
+    o.sink(a, 1);
+    o.sink(1, a); //~ report
+}
+
+=== value-source-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: get($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void result(char *c) {
+    char *x = get(1, read_line(c));
+    sink(x); //~ report
+    get(read_line(c), 1);
+    sink(c);
+}
+
+=== value-sanitizer-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    char *a = src();
+    sink(clean(1, a));
+    sink(clean(a, 1)); //~ report
+    sink(a); //~ report
+    sink(clean(1, wrap(src())));
+    sink(clean(wrap(src()), 1)); //~ report
+}
+
+=== value-index-in-a-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.c
+void f(char *b, char *c) {
+    int a = src();
+    sink(1, b[a]); //~ report
+    sink(b[a], 1);
+    sink(1, b[wrap(a)]); //~ report
+    sink(1, b[constant(a)]);
+    sink(1, c[b[a]]); //~ report
+    sink(1, &b[a]); //~ report
+    sink(1, (long)b[wrap(a)]); //~ report
+    sink(1, b[a] + 1); //~ report
+}
+void value_read_with_it(char *b) {
+    int y = b[src()];
+    sink(1, y);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-in-an-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(char *b) {
+    int a = src();
+    sink(b[a]); //~ report, gap #27
+    sink(b[1]);
+    sink(b[wrap(a)]); //~ report, gap #27
+    sink(clean(b[a]));
+    sink(b[clean(a)]);
+    sink(constant(b[a]));
+    log(b[a]);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-in-the-element-matched
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $T[$I]
+--- a.c
+void f(char *b) {
+    int a = src();
+    int y = b[a]; //~ report
+    y = b[1];
+    g(b[wrap(a)]); //~ report
+    g(b[constant(a)]);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-focused
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: sink($T[$I])
+      - focus-metavariable: $I
+--- a.c
+void f(char *b, char *c) {
+    int a = src();
+    sink(b[a]); //~ report
+    sink(c[1]);
+    sink(b[wrap(a)]); //~ report
+}
+
+=== value-index-deeper-in-the-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.c
+struct C { int q; int name; struct C *tab; };
+struct C s[64];
+void f(char *b) {
+    int a = src();
+    sink(1, second(a, b[a])); //~ report
+    sink(1, second(b[a], 2)); //~ report
+    sink(1, ((struct C){b[a], 1}).name); //~ report
+    sink(1, *&b[a]); //~ report
+    sink(1, s[a].q); //~ report
+    sink(1, s[0].tab[a].q); //~ report
+    sink(1, clean(b[a]));
+    sink(1, second(clean(b[a]), 2));
+    sink(1, b[clean(a)]);
+    sink(second(a, b[a]), 1);
+}
+int second(int q, int r) {
+    return r;
+}
+
+=== rule-chain-behind-an-open-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: '"$S" + ...'
+--- a.c
+void f(int a, int b) {
+    int x = src();
+    q("select " + x); //~ report
+    q("select " + x + a); //~ report
+    q("select " + a + x); //~ report
+    q("select " + a + b + x + 1); //~ report
+    q("select " + a + b);
+    q(a + " select " + x);
+}
+
+=== rule-further-operands-between-two
+--- rule
+pattern: a + ... + c
+--- a.c
+void f(int a, int b, int c, int d) {
+    g(a + b + c); //~ report
+    g(a + d + b + c); //~ report
+    g(a + c);
+    g(a + b);
+    g(b + a + c);
+}
+
+=== rule-bound-metavariable-before-an-open-operator
+--- rule
+pattern: pair($X, $X + ...)
+--- a.c
+void f(int a, int b, int c, int d) {
+    pair(a, a + b + c); //~ report
+    pair(a + b, a + b + c); //~ report
+    pair(a + b, a + b + c + d); //~ report
+    pair(a + b + c, a + b + c + d); //~ report
+    pair(a + c, a + b + c + d);
+    pair(b, a + b + c);
+    pair(a + b + c + d, a + b + c);
+}
+
+=== rule-chain-in-a-condition-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A && $B
+  - pattern: $A || $B
+--- a.c
+void f(int ready, int flag) {
+    int t = src();
+    if (t && ready && (flag = 1)) {} //~ report
+    while (ready && t && (flag = 1)) {} //~ report
+    if (t || ready || (flag = 1)) {} //~ report
+    int x = t && ready && (flag = 1); //~ report
+    if (t && (flag = 1)) {} //~ report, gap no-issue: a condition that assigns is tested part by part
+}
+
+=== rule-index-in-the-test-of-an-or-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.c
+void f(int *t, int w) {
+    int i = src();
+    sink(1, (t[i] || (w = 1)) + 2); //~ report
+    sink(1, t[i] ? 1 : 2);
+    sink(1, ({ t[i] || (w = 1); })); //~ report, gap no-issue: a statement expression is not followed to its value
+}

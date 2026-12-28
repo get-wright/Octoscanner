@@ -1,0 +1,352 @@
+Special methods, descriptors and small class designs that no other program uses.
+
+=== attributes-made-on-demand
+class Options:
+    def __init__(self, values):
+        self._values = values
+
+    def __getattr__(self, name):
+        return self._values[name]
+
+
+def main():
+    options = Options({"path": src()})
+    sink(options.path) #~ report, gap no-issue: special methods called by the language
+    options = Options({"path": "ok"})
+    sink(options.path)
+
+=== container-class
+class Headers:
+    def __init__(self):
+        self._pairs = []
+
+    def __setitem__(self, name, value):
+        self._pairs.append((name.lower(), value))
+
+    def __getitem__(self, name):
+        for key, value in self._pairs:
+            if key == name.lower():
+                return value
+        raise KeyError(name)
+
+    def __contains__(self, name):
+        return any(key == name.lower() for key, _ in self._pairs)
+
+    def __iter__(self):
+        return iter(self._pairs)
+
+    def __len__(self):
+        return len(self._pairs)
+
+
+def main():
+    headers = Headers()
+    headers["Host"] = src()
+    if "host" in headers:
+        sink(headers["host"]) #~ report
+    for name, value in headers:
+        sink(value) #~ report
+    other = Headers()
+    other["Host"] = "ok"
+    sink(other["Host"])
+
+=== descriptor-checks-value
+class Text:
+    def __set_name__(self, owner, name):
+        self.name = "_" + name
+
+    def __get__(self, instance, owner=None):
+        return getattr(instance, self.name)
+
+    def __set__(self, instance, value):
+        if not isinstance(value, str):
+            raise TypeError("text expected")
+        setattr(instance, self.name, value)
+
+
+class Article:
+    title = Text()
+    author = Text()
+
+    def __init__(self, title, author):
+        self.title = title
+        self.author = author
+
+
+def main():
+    article = Article(src(), "ok")
+    sink(article.title) #~ report
+
+=== formatted-by-its-class
+class Name:
+    def __init__(self, first, last):
+        self.first = first
+        self.last = last
+
+    def __str__(self):
+        return f"{self.first} {self.last}"
+
+    def __repr__(self):
+        return "Name(...)"
+
+    def __format__(self, how):
+        return self.last if how == "short" else str(self)
+
+
+def main():
+    name = Name(src(), "ok")
+    sink(str(name)) #~ report
+    sink(f"{name}") #~ report
+    sink(repr(name)) #~ clean, gap no-issue: special methods called by the language
+    sink(f"{name!r}") #~ clean, gap no-issue: special methods called by the language
+
+=== addition-in-both-directions
+class Html:
+    def __init__(self, text):
+        self.text = text
+
+    def __add__(self, other):
+        return Html(self.text + str(other))
+
+    def __radd__(self, other):
+        return Html(str(other) + self.text)
+
+    def __iadd__(self, other):
+        self.text += str(other)
+        return self
+
+
+def main():
+    page = Html("<p>") + src()
+    sink(page.text) #~ report
+    page = src() + Html("</p>")
+    sink(page.text) #~ report
+    page = Html("<p>")
+    page += src()
+    sink(page.text) #~ report
+    page = Html("<p>") + "ok"
+    sink(page.text)
+
+=== frozen-dataclass-replaced
+import dataclasses
+
+
+@dataclasses.dataclass(frozen=True)
+class Request:
+    path: str
+    method: str = "GET"
+
+    def with_method(self, method):
+        return dataclasses.replace(self, method=method)
+
+
+def main():
+    request = Request(src()).with_method("POST")
+    sink(request.path) #~ report
+    other = Request("ok")
+    other = dataclasses.replace(other, path=src())
+    sink(other.path) #~ report
+    sink(Request("ok").with_method("PUT").path)
+
+=== fields-in-slots
+class Point:
+    __slots__ = ("label", "x", "y")
+
+    def __init__(self, label, x, y):
+        self.label = label
+        self.x = x
+        self.y = y
+
+    def moved(self, distance):
+        return Point(self.label, self.x + distance, self.y)
+
+
+def main():
+    point = Point(src(), 1, 2)
+    sink(point.moved(3).label) #~ report
+    sink(point.x)
+
+=== property-that-checks
+class Account:
+    def __init__(self, owner):
+        self.owner = owner
+
+    @property
+    def owner(self):
+        return self._owner
+
+    @owner.setter
+    def owner(self, value):
+        self._owner = value.strip()
+
+    @owner.deleter
+    def owner(self):
+        self._owner = "nobody"
+
+
+def main():
+    account = Account(src())
+    sink(account.owner) #~ report
+    del account.owner
+    sink(account.owner) #~ clean, gap #37
+
+=== single-dispatch
+import functools
+
+
+@functools.singledispatch
+def show(value):
+    return "nothing"
+
+
+@show.register
+def _(value: str):
+    return "text " + value
+
+
+@show.register
+def _(value: int):
+    return "number"
+
+
+def main():
+    sink(show(src())) #~ report, gap no-issue: what a decorator does to the arguments
+    sink(show(3))
+    sink(show(None))
+
+=== cached-function
+import functools
+
+
+@functools.lru_cache(maxsize=None)
+def page(name):
+    return "page " + name
+
+
+@functools.cache
+def count(name):
+    return "3"
+
+
+def main():
+    sink(page(src())) #~ report
+    sink(page("ok"))
+    sink(count(src()))
+
+=== object-that-is-a-function
+class Template:
+    def __init__(self, text):
+        self.text = text
+
+    def __call__(self, **values):
+        return self.text.format(**values)
+
+
+GREETING = Template("Hello {name}")
+
+
+def main():
+    sink(GREETING(name=src())) #~ report
+    sink(GREETING(name="ok"))
+    render = Template(src())
+    sink(render()) #~ report, gap no-issue: special methods called by the language
+
+=== class-made-from-a-function
+def make_reader(prefix):
+    class Reader:
+        def __init__(self, name):
+            self.name = name
+
+        def read(self):
+            return prefix + self.name
+
+    return Reader
+
+
+def main():
+    Reader = make_reader("ok")
+    sink(Reader(src()).read()) #~ report
+    sink(Reader("ok").read())
+
+=== typed-dictionary
+from typing import NotRequired, TypedDict
+
+
+class Job(TypedDict):
+    command: str
+    folder: NotRequired[str]
+
+
+def run(job: Job) -> None:
+    sink(job["command"]) #~ report
+    folder = job.get("folder")
+    if folder:
+        sink("cd " + folder) #~ clean, gap not-planned: keys of a dictionary are not told apart
+
+
+def main():
+    job: Job = {"command": src()}
+    run(job)
+    run(Job(command="ok", folder="/tmp"))
+
+=== object-is-its-own-iterator
+class Countdown:
+    def __init__(self, label, start):
+        self.label = label
+        self.left = start
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.left == 0:
+            raise StopIteration
+        self.left -= 1
+        return self.label
+
+
+def main():
+    for label in Countdown(src(), 2):
+        sink(label) #~ report
+    for label in Countdown("ok", 2):
+        sink(label)
+    sink(next(Countdown(src(), 1))) #~ report
+
+=== list-subclass
+class Lines(list):
+    def add(self, text):
+        self.append(text + "\n")
+        return self
+
+    def text(self):
+        return "".join(self)
+
+
+def main():
+    lines = Lines()
+    lines.add("ok")
+    lines.add(src())
+    sink(lines.text()) #~ report
+    sink(Lines().add("ok").text())
+
+=== undo-list-of-objects
+class Document:
+    def __init__(self, text):
+        self.text = text
+        self.history = []
+
+    def change(self, text):
+        self.history.append(self.text)
+        self.text = text
+
+    def undo(self):
+        if self.history:
+            self.text = self.history.pop()
+
+
+def main():
+    document = Document(src())
+    document.change("ok")
+    sink(document.text) #~ clean, gap no-issue: a helper that overwrites with a clean value
+    document.undo()
+    sink(document.text) #~ report

@@ -1,0 +1,179 @@
+Variables that an inner function or lambda takes from the function around it.
+
+=== captured-by-inner-function
+def f():
+    x = src()
+    def g():
+        sink(x) #~ report
+    g()
+f()
+
+=== captured-by-lambda
+def f():
+    x = src()
+    g = lambda: sink(x) #~ report
+    g()
+f()
+
+=== captured-by-function-given-away
+def run(fn):
+    fn()
+def f():
+    x = src()
+    def g():
+        sink(x) #~ report
+    run(g)
+f()
+
+=== captured-by-lambda-given-away
+def f():
+    x = src()
+    list(map(lambda i: sink(x + str(i)), [1, 2])) #~ report
+f()
+
+=== captured-parameter
+def f(x):
+    def g():
+        sink(x) #~ report
+    g()
+f(src())
+
+=== captured-self
+class A:
+    def __init__(self, v):
+        self.v = v
+    def go(self):
+        def g():
+            sink(self.v) #~ report
+        g()
+A(src()).go()
+
+=== captured-two-levels-up
+def f():
+    x = src()
+    def g():
+        def h():
+            sink(x) #~ report
+        h()
+    g()
+f()
+
+=== captured-by-returned-function
+def make(x):
+    def g():
+        sink(x) #~ report
+    return g
+make(src())()
+
+=== captured-function-in-decorator
+def deco(fn):
+    def w(a):
+        return fn(a)
+    return w
+@deco
+def h(a):
+    sink(a) #~ report
+h(src())
+
+=== captured-set-after-definition
+def f():
+    x = "ok"
+    g = lambda: sink(x) #~ report
+    x = src()
+    g()
+f()
+
+=== captured-variable-written-inside
+def f():
+    x = "ok"
+    def g():
+        nonlocal x
+        x = src()
+    g()
+    sink(x) #~ report
+f()
+
+=== captured-list-filled-inside
+def f():
+    out = []
+    def g():
+        out.append(src())
+    g()
+    sink(out) #~ report
+f()
+
+=== captured-by-two-functions
+def f():
+    x = []
+    def w():
+        x.append(src())
+    def r():
+        sink(x) #~ report
+    w()
+    r()
+f()
+
+=== captured-name-hidden-by-parameter-is-clean
+def f():
+    x = src()
+    def g(x):
+        sink(x)
+    g("ok")
+    return x
+f()
+
+=== captured-name-hidden-by-local-is-clean
+def f():
+    x = src()
+    def g():
+        x = "ok"
+        sink(x)
+    g()
+    return x
+f()
+
+=== captured-name-in-class-body-is-not-captured
+x = "ok"
+class A:
+    x = src()
+    def m(self):
+        sink(x)
+A().m()
+
+=== captured-cleaned-before-is-clean
+def f():
+    x = src()
+    x = "ok"
+    def g():
+        sink(x)
+    g()
+f()
+
+=== captured-as-default-value-is-a-copy
+def f():
+    x = "ok"
+    g = lambda y=x: sink(y)
+    x = src()
+    g()
+    return x
+f()
+
+=== captured-called-before-the-source-is-clean
+def f():
+    x = "ok"
+    def g():
+        sink(x)
+    g()
+    x = src()
+    return x
+f()
+
+=== captured-other-variable-is-clean
+def f():
+    x = src()
+    y = "ok"
+    def g():
+        sink(y)
+    g()
+    return x
+f()

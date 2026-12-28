@@ -1,0 +1,674 @@
+Expressions, conditions, loops, references and exceptions inside one function.
+
+=== auto-variables
+int main() {
+    auto p = src();
+    sink(p); //~ report
+    const auto *q = p;
+    sink(q); //~ report
+    auto &&r = p;
+    sink(r); //~ report
+}
+
+=== reference-read
+int main() {
+    std::string s = src();
+    const std::string &r = s;
+    sink(r); //~ report
+    auto &q = s;
+    sink(q); //~ report
+}
+
+=== named-casts
+int main() {
+    char *p = src();
+    sink(const_cast<const char *>(p)); //~ report
+    void *v = p;
+    sink(static_cast<char *>(v)); //~ report
+    sink(reinterpret_cast<char *>(v)); //~ report
+}
+
+=== raw-string
+int main() {
+    std::string s = R"(a)" + std::string(src());
+    sink(s); //~ report
+}
+
+=== new-and-delete
+int main() {
+    std::string *p = new std::string(src());
+    sink(*p); //~ report
+    sink(p->c_str()); //~ report
+    delete p;
+    char *b = new char[64];
+    strcpy(b, src());
+    sink(b); //~ report
+    delete[] b;
+}
+
+=== copy-function-with-terminator
+static void cp(char *d, const char *s) {
+    while (*s) {
+        *d = *s;
+        d++;
+        s++;
+    }
+    *d = '\0';
+}
+int main() {
+    char b[64];
+    cp(b, src());
+    sink(b); //~ report
+}
+
+=== pointer-overwritten-through-pointer-is-clean
+int main() {
+    char *p = src();
+    char **q = &p;
+    *q = "x";
+    sink(p); //~ clean, gap not-planned: a second name for the same data
+}
+
+=== if-declares
+int main() {
+    if (char *p = src()) {
+        sink(p); //~ report
+    }
+}
+
+=== if-with-initializer
+int main() {
+    if (auto p = src(); p) {
+        sink(p); //~ report
+    }
+}
+
+=== if-declaration-calls
+int snk(const char *p) {
+    sink(p); //~ report
+    return 1;
+}
+int main() {
+    if (int rc = snk(src())) {
+        return rc - 1;
+    }
+}
+
+=== if-declares-clean-value
+int main() {
+    if (int rc = 1) {
+        char *p = src();
+        sink(p); //~ report
+    }
+}
+
+=== switch-with-initializer
+int main() {
+    switch (auto p = src(); p[0]) {
+    default:
+        sink(p); //~ report
+    }
+}
+
+=== switch-with-clean-initializer
+int main() {
+    char *p = src();
+    switch (int n = 1; n) {
+    case 1:
+        sink(p); //~ report
+    }
+}
+
+=== while-declares
+int n;
+char *nx(int) { return n++ ? 0 : src(); }
+int main() {
+    while (char *p = nx(1)) {
+        sink(p); //~ report
+    }
+}
+
+=== for-declares-pointer
+int main() {
+    for (const char *p = src(); *p; ++p) {
+        sink(p); //~ report
+        break;
+    }
+}
+
+=== range-for-copies
+#include <vector>
+int main() {
+    std::vector<std::string> v = {src()};
+    for (auto s : v) {
+        sink(s); //~ report
+    }
+}
+
+=== range-for-const-reference
+#include <vector>
+int main() {
+    std::vector<std::string> v = {src()};
+    for (const auto &s : v) {
+        sink(s); //~ report
+    }
+}
+
+=== range-for-over-call
+#include <vector>
+std::vector<std::string> g() {
+    return {src()};
+}
+int main() {
+    for (const auto &s : g()) {
+        sink(s); //~ report
+    }
+    for (const std::string &s : {std::string(src())}) {
+        sink(s); //~ report
+    }
+}
+
+=== range-for-over-characters
+int main() {
+    std::string v = src();
+    std::string o;
+    for (char c : v) {
+        o += c;
+    }
+    sink(o); //~ report
+}
+
+=== range-for-sets-variable
+#include <vector>
+int main() {
+    std::vector<int> v = {1};
+    std::string t;
+    for (int i : v) {
+        t = src();
+    }
+    sink(t); //~ report
+}
+
+=== range-for-over-clean-is-clean
+#include <vector>
+int main() {
+    std::string t = src();
+    std::vector<std::string> v = {"a"};
+    for (auto &s : v) {
+        sink(s);
+    }
+}
+
+=== for-by-index
+#include <vector>
+int main() {
+    std::vector<std::string> v = {src()};
+    for (size_t i = 0; i < v.size(); i++) {
+        sink(v[i]); //~ report
+        std::string s = v[i];
+        sink(s); //~ report
+    }
+}
+
+=== structured-binding-of-struct
+struct A { std::string v; int n; };
+A mk() {
+    return {src(), 1};
+}
+int main() {
+    auto [v, n] = mk();
+    sink(v); //~ report, gap no-issue: structured bindings
+    auto &[a, b] = *new A(mk());
+    sink(a); //~ report, gap no-issue: structured bindings
+}
+
+=== structured-binding-of-pair
+#include <utility>
+std::pair<std::string, int> mk() {
+    return {src(), 1};
+}
+int main() {
+    auto [v, n] = mk();
+    sink(v); //~ report, gap no-issue: structured bindings
+}
+
+=== structured-binding-in-range-for
+#include <map>
+int main() {
+    std::map<std::string, std::string> m;
+    m["a"] = src();
+    for (auto &[k, v] : m) {
+        sink(v); //~ report
+    }
+    for (const auto &kv : m) {
+        sink(kv.second); //~ report
+    }
+}
+
+=== try-body
+int main() {
+    try {
+        char *p = src();
+        sink(p); //~ report
+    } catch (...) { }
+}
+
+=== catch-body
+int main() {
+    try { throw 1; } catch (int) {
+        char *p = src();
+        sink(p); //~ report
+    }
+}
+
+=== function-try-block
+void f(char *p) try { sink(p); } catch (...) { } //~ report, gap no-issue: functions whose body is a `try` block
+int main() {
+    f(src());
+}
+
+=== exception-carries-value
+#include <stdexcept>
+int main() {
+    try { throw std::runtime_error(src()); } catch (const std::exception &e) {
+        sink(e.what()); //~ report, gap no-issue: values carried by an exception
+    }
+}
+
+=== exception-field
+struct E { std::string v; };
+void f() {
+    throw E{src()};
+}
+int main() {
+    try { f(); } catch (E &e) { sink(e.v); } //~ report, gap no-issue: values carried by an exception
+}
+
+=== range-for-left-by-break
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (auto &s : v) {
+        s = src();
+        break;
+    }
+    sink(v[0]); //~ report
+}
+
+=== range-for-left-by-return
+#include <vector>
+void fill(std::vector<std::string> &v) {
+    for (auto &s : v) {
+        s = src();
+        return;
+    }
+}
+int main() {
+    std::vector<std::string> v;
+    v.push_back("a");
+    fill(v);
+    sink(v[0]); //~ report
+}
+
+=== range-for-over-type-with-const-in-its-name
+#include <vector>
+struct constraint {
+    std::string v, w;
+};
+int main() {
+    std::vector<constraint> l(1);
+    for (constraint &c : l)
+        c.v = src();
+    sink(l[0].v); //~ report
+    sink(l[0].w);
+}
+
+=== range-for-with-initializer
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (std::string p = src(); auto &s : v) {
+        sink(p); //~ report
+        s = p;
+    }
+    sink(v[0]); //~ report
+}
+
+=== range-for-over-pointers
+#include <vector>
+struct T {
+    std::string v;
+};
+int main() {
+    T t;
+    std::vector<T *> l = {&t};
+    for (const auto &p : l)
+        p->v = src();
+    sink(l[0]->v); //~ report
+}
+
+=== range-for-sets-copy-is-clean
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (auto s : v) {
+        s = src();
+        sink(s); //~ report
+    }
+    sink(v[0]);
+}
+
+=== condition-hides-variable
+int main() {
+    char *p = src();
+    if (const char *p = "x") {
+        sink(p);
+    }
+    if (int n = 0) {
+        return n;
+    } else if (char *q = src()) {
+        sink(q); //~ report
+        sink(n);
+    }
+    sink(p); //~ report
+}
+
+=== condition-declares-after-initializer
+const char *id(const char *p) { return p; }
+int main() {
+    if (const char *q = src(); const char *p = id(q)) {
+        sink(p); //~ report
+    }
+    if (const char *q = "a"; const char *p = id(q)) {
+        sink(p);
+    }
+    switch (int n = nsrc()) {
+    default:
+        sink(n); //~ report
+    }
+}
+
+=== for-condition-declares
+int k;
+const char *nx() { return k++ ? 0 : src(); }
+int main() {
+    for (; const char *p = nx();) {
+        sink(p); //~ report, gap no-issue: a variable declared in the condition of a `for`
+    }
+}
+
+=== conditional-without-middle
+int main() {
+    const char *z = 0;
+    sink(src() ?: "x"); //~ report
+    sink(z ?: src()); //~ report
+    sink(z ?: "a");
+}
+
+=== range-for-over-array
+int main() {
+    const char *a[] = {src(), src()}, *b[] = {"a", "b"};
+    for (const char *s : a) sink(s); //~ report
+    for (auto *s : b) sink(s);
+    char *c[2] = {0, 0}, *d[2] = {0, 0};
+    for (char *&s : c) s = src();
+    for (char *s : d) s = src();
+    sink(c[0]); //~ report
+    sink(d[0]);
+}
+
+=== range-for-ends-with-the-loop
+#include <vector>
+int main() {
+    const char *s = "x";
+    std::vector<char *> v = {src()};
+    for (char *s : v) sink(s); //~ report
+    sink(s);
+}
+
+=== pointer-replaced-through-its-address
+int main() {
+    int n = nsrc(), *p = &n;
+    *&p = new int(1);
+    sink(n); //~ report
+    sink(*p);
+    char *s = src();
+    *&s = (char *)"x";
+    sink(s);
+    *&n = 'x';
+    sink(n);
+}
+
+=== value-of-character-write
+int main() {
+    char t[64] = "-";
+    strcpy(t + 1, src());
+    char c = (*t = 'x');
+    sink(c);
+    sink(t); //~ report
+    int n, *p = &n, m = (*p = nsrc());
+    sink(m); //~ report
+    int numbers[1] = {nsrc()};
+    int k = (*numbers |= 0);
+    sink(k); //~ report
+}
+
+=== character-type-with-other-name
+typedef unsigned char byte_t;
+int main() {
+    byte_t *b = (byte_t *)calloc(64, 1);
+    strcpy((char *)b + 1, src());
+    *b = 'x';
+    sink((char *)b); //~ report
+    b = (byte_t *)strdup("x");
+    sink((char *)b);
+}
+
+=== pointer-of-deduced-type-cut
+int main() {
+    char b[64] = "k=";
+    strcpy(b + 2, src());
+    auto p = strchr(b, '=');
+    *p = 0;
+    sink(p + 1); //~ report, gap no-issue: `*p = 0` when the type of `p` is deduced
+}
+
+=== write-in-operand-that-may-not-run
+int main() {
+    const char *p = src(), *r = src(), *s = src(), *t = src(), *u = src(), *q;
+    char a[] = "a";
+    int one = nsrc() > 0;
+    q = a ?: (p = "x");
+    sink(p); //~ report
+    q = one ? "a" : (r = "x");
+    sink(r); //~ report
+    int n = one || (s = "x");
+    sink(s); //~ report
+    n = !one && (t = "x");
+    sink(t); //~ report
+    q = one ? (u = "a") : (u = "x");
+    sink(u);
+    p = src();
+    q = (p = "x") ?: "y";
+    sink(p);
+    sink(q);
+}
+
+=== value-of-operand-that-may-not-run
+int main() {
+    const char *a = 0, *p = "x", *q = "y";
+    const char *v = a ?: (p = src());
+    sink(p); //~ report
+    sink(v); //~ report
+    v = p ? (q = "x") : (q = src());
+    sink(a);
+    int i = 0;
+    const char *s = src(), *c;
+    while (i < 3 && (c = s + i)) {
+        sink(c); //~ report
+        i++;
+    }
+}
+
+=== character-types-with-other-names
+typedef unsigned char byte_type;
+using bytes = byte_type *;
+using number = int;
+int main() {
+    bytes b = (bytes)calloc(64, 1);
+    strcpy((char *)b + 1, src());
+    int one = 1;
+    *b = one;
+    sink((char *)b + 1); //~ report
+    number *p = new number(nsrc());
+    sink(*p); //~ report
+    *p = one;
+    sink(*p);
+}
+
+=== write-in-condition-that-guards
+int main() {
+    const char *t[4] = {"a", "b", "c", 0};
+    int n = nsrc() > 0, i;
+    const char *p = src(), *q = src(), *r = src(), *s = src(), *u = src(), *w = src();
+    if (n && (p = "x")) sink(p);
+    for (i = 0; i < 3 && (q = t[i]); i++) sink(q);
+    i = 0;
+    while (i < 3 && !((r = t[i]) == 0)) {
+        sink(r);
+        i++;
+    }
+    i = 0;
+    do i++;
+    while ((s = "x") && i < 3);
+    sink(s);
+    if (!n || (u = strdup("x")) == 0) return 1;
+    sink(u);
+    const char *v = n && (w = "x") ? w : "k";
+    sink(v);
+}
+
+=== index-with-initializer-in-braces
+typedef int number;
+struct W { char *q; };
+int main() {
+    char m[64] = {0}, *s = src();
+    W w = {m};
+    number i{0};
+    for (; i < 6; i++) *(w.q + i) = s[i];
+    sink(w.q); //~ report
+    sink(i);
+}
+
+=== written-through-either-operand
+int main() {
+    char a[64] = "a", b[64] = "b", *p;
+    char *s = src();
+    strcpy((p = a) ? a : b, s);
+    sink(a); //~ report
+}
+
+=== empty-body-keeps-the-writes
+int main() {
+    char a[9] = "", b[9] = "", c[9] = "", d[9] = "", e[9] = "", f[9] = "";
+    const char *k = src();
+    int i = 2;
+    while (i-- && !strcpy(a, src())) ;
+    sink(a); //~ report
+    for (strcpy(b, src()); i > 5; i--) ;
+    sink(b); //~ report
+    for (i = 2; i-- && strcpy(c, src()); )
+        /* nothing */;
+    sink(c); //~ report
+    for (i = 2; i--; strcpy(d, src())) ;
+    sink(d); //~ report
+    do ; while (!strcpy(e, src()));
+    sink(e); //~ report
+    if (strcpy(f, src())) ;
+    sink(f); //~ report
+    while (!(k = "x")) ;
+    sink(k);
+}
+
+=== empty-body-sink-in-condition
+int main() {
+    int i = 2;
+    if (sink(src()), i) ; //~ report
+    if (sink("x"), i) ;
+    while (i--)
+        if (sink(src()), i) ; //~ report
+    while (sink(src()), 0) ; //~ report
+    for (sink(src()); sink("x"), 0; ) ; //~ report
+    for (; sink(src()), 0; ) ; //~ report
+    do ; while (sink(src()), 0); //~ report
+}
+
+=== empty-body-with-else
+int main() {
+    char *s = src(), *t = src(), *u = src();
+    int i = 1;
+    if (i) ; else s = "x";
+    sink(s); //~ report
+    if (!i) t = "x"; else ;
+    sink(t); //~ report
+    if ((u = "x")) ; else ;
+    sink(u);
+    if (!i) ;
+    else if (sink(src()), i) ; //~ report
+    else ;
+    if (!i) ;
+    else sink(src()); //~ report
+}
+
+=== empty-body-of-a-copy-loop
+void cp(char *d, const char *s) { while ((*d++ = *s++)) ; }
+void cpn(char *d, const char *s, int n) { for (; n-- && (*d = *s); d++, s++) ; }
+int main() {
+    char a[99] = "", b[99] = "", c[99] = "", k[9] = "x";
+    cp(a, src());
+    sink(a); //~ report
+    cpn(b, src(), 9);
+    sink(b); //~ report
+    cp(c, k);
+    sink(c);
+}
+
+=== empty-body-condition-is-searched
+--- rule
+pattern: copy($D, ...)
+--- a.cc
+int main() {
+    int i = 2;
+    while (copy(1, i)) ; //~ report
+    if (copy(2, i)) ; //~ report
+    for (copy(3, i); copy(4, i); copy(5, i)) ; //~ report
+    do ; while (copy(6, i)); //~ report
+    if (i) ; else copy(7, i); //~ report
+    while (other(1, i)) ;
+}
+
+=== empty-body-after-a-syntax-error
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+int main() {
+    char *s = src();
+    int i = 0;
+    if (i)) ; else sink(s); //~ report
+}
+
+=== empty-body-with-declarations
+int main() {
+    char a[9] = "", b[9] = "", c[9] = "";
+    int n[2] = {0};
+    if (int i = 1; i && strcpy(a, src())) ;
+    sink(a); //~ report
+    while (char *p = strcpy(b, src())) if (*p) break; else ;
+    sink(b); //~ report
+    for (strcpy(c, src()); int x : n) ;
+    sink(c); //~ report
+}

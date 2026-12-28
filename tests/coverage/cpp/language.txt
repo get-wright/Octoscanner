@@ -1,0 +1,578 @@
+Declarations, statements, expressions and class features of C++ that no other program uses.
+
+=== scoped-enumeration-and-constants
+#include <string>
+
+enum class Level : unsigned char { low = 1, high };
+
+constexpr int kLimit = 3;
+static_assert(kLimit > 2, "the limit is too low");
+
+static std::string describe(Level level, const std::string &other) {
+    using enum Level;
+    switch (level) {
+    case low:
+        return "low";
+    case high:
+        return "high " + other;
+    }
+    return other;
+}
+
+int main() {
+    std::string text = src();
+    sink(describe(Level::high, text)); //~ report
+    std::string name = "ok";
+    sink(describe(Level::high, name));
+    sink(kLimit);
+}
+
+=== c-functions-named-with-std
+#include <cstdio>
+#include <cstring>
+
+int main() {
+    char name[32] = "", line[64] = "", title[32] = "";
+    std::strcpy(name, src());
+    sink(name); //~ report
+    std::snprintf(line, sizeof line, "hello %s", src());
+    sink(line); //~ report
+    ::strncpy(title, src(), sizeof title - 1);
+    sink(title); //~ report
+    char copy[64];
+    std::memcpy(copy, line, sizeof copy);
+    sink(copy); //~ report
+}
+
+=== compile-time-choice
+#include <string>
+#include <type_traits>
+
+template <typename T>
+static std::string text_of(const T &value) {
+    if constexpr (std::is_arithmetic_v<T>)
+        return std::to_string(value);
+    else
+        return "text " + value;
+}
+
+int main() {
+    std::string text = src();
+    sink(text_of(text)); //~ report
+    sink(text_of(3));
+}
+
+=== concept-and-requires
+#include <concepts>
+#include <string>
+
+template <typename T>
+concept HasName = requires(const T &value) {
+    { value.name() } -> std::convertible_to<std::string>;
+};
+
+struct Person {
+    std::string given;
+    std::string name() const { return given; }
+};
+
+struct Nobody {
+    std::string name() const { return "nobody"; }
+};
+
+static std::string greet(const HasName auto &who) {
+    return "hello " + who.name();
+}
+
+template <typename T>
+    requires std::integral<T>
+static T twice(T number) {
+    return number + number;
+}
+
+int main() {
+    Person person{src()};
+    sink(greet(person)); //~ report
+    sink(greet(Nobody{}));
+    sink(twice(3));
+}
+
+=== variable-template-and-alias-template
+#include <map>
+#include <string>
+
+template <typename T>
+using ByName = std::map<std::string, T>;
+
+template <typename T>
+inline T fallback = T();
+
+int main() {
+    ByName<std::string> pages;
+    pages["home"] = src();
+    sink(pages["home"]); //~ report
+    fallback<std::string> = src();
+    sink(fallback<std::string>); //~ report, gap no-issue: a variable template
+    sink(fallback<int>);
+}
+
+=== parameter-pack-folded
+#include <sstream>
+#include <string>
+
+template <typename First, typename... Rest>
+static std::string join(const First &first, const Rest &...rest) {
+    std::ostringstream out;
+    out << first;
+    ((out << ' ' << rest), ...);
+    return out.str();
+}
+
+int main() {
+    sink(join("GET", src(), "HTTP/1.1")); //~ report
+    sink(join("GET", "/", 1));
+}
+
+=== references-kept-in-objects
+#include <string>
+
+class Counter {
+public:
+    Counter(std::string &log) : log_(log) {}
+    void add(const std::string &text) { log_ += text; }
+
+private:
+    std::string &log_;
+};
+
+int main() {
+    std::string log = "start ";
+    std::string text = src();
+    Counter counter(log);
+    counter.add(text);
+    sink(log); //~ report, gap not-planned: a second name for the same data
+}
+
+=== static-members-and-friends
+#include <string>
+
+class Settings {
+public:
+    static Settings &instance() {
+        static Settings settings;
+        return settings;
+    }
+    void set(const std::string &path) { path_ = path; }
+    const std::string &path() const { return path_; }
+    static inline int opened = 0;
+
+private:
+    Settings() = default;
+    std::string path_;
+};
+
+int main() {
+    std::string given = src();
+    Settings::instance().set(given);
+    Settings::opened = 1;
+    sink(Settings::instance().path()); //~ report, gap #38 #48
+    sink(Settings::opened);
+}
+
+=== operators-that-give-access
+#include <string>
+
+class Handle {
+public:
+    explicit Handle(std::string *text) : text_(text) {}
+    std::string &operator*() const { return *text_; }
+    std::string *operator->() const { return text_; }
+    explicit operator bool() const { return text_ != nullptr; }
+
+private:
+    std::string *text_;
+};
+
+int main() {
+    std::string text = src();
+    Handle handle(&text);
+    if (handle) {
+        sink(*handle); //~ report
+        sink(handle->substr(0)); //~ report
+    }
+    sink(static_cast<bool>(handle)); //~ clean, gap no-issue: overloaded operators
+}
+
+=== operators-that-compare-and-count
+#include <compare>
+#include <string>
+
+struct Version {
+    int major = 0;
+    int minor = 0;
+    std::string label;
+
+    auto operator<=>(const Version &other) const { return major <=> other.major; }
+    bool operator==(const Version &other) const { return major == other.major; }
+    Version &operator++() {
+        ++minor;
+        return *this;
+    }
+};
+
+int main() {
+    Version first{1, 0, src()};
+    Version second{2, 0, "ok"};
+    const Version &newest = first < second ? second : first;
+    sink((++first).label); //~ report
+    sink(first == second); //~ clean, gap no-issue: the result of a comparison
+    sink(newest.minor); //~ clean, gap no-issue: one tainted value taints the whole initializer
+}
+
+=== lambda-with-own-state
+#include <string>
+#include <utility>
+
+int main() {
+    std::string text = src();
+    auto collect = [all = std::string()](const std::string &part) mutable {
+        all += part;
+        return all;
+    };
+    collect("ok");
+    sink(collect(text)); //~ report
+    auto keep = [text = std::move(text)] { return text; };
+    sink(keep()); //~ report
+    auto hide = [](const auto &) { return "***"; };
+    sink(hide(collect));
+}
+
+=== lambda-that-returns-a-lambda
+#include <functional>
+#include <string>
+
+static std::function<std::string(const std::string &)> prefix(const std::string &first) {
+    return [first](const std::string &second) { return first + second; };
+}
+
+int main() {
+    auto hello = prefix("hello ");
+    sink(hello(src())); //~ report
+    sink(hello("ok"));
+    auto from_input = prefix(src());
+    sink(from_input("ok")); //~ report
+}
+
+=== functions-bound-to-arguments
+#include <functional>
+#include <string>
+
+static std::string wrap(const std::string &before, const std::string &text) {
+    return before + text;
+}
+
+struct Greeter {
+    std::string word;
+    std::string greet(const std::string &name) const { return word + name; }
+};
+
+int main() {
+    auto quoted = std::bind(wrap, "> ", std::placeholders::_1);
+    sink(quoted(src())); //~ report
+    sink(quoted("ok"));
+    Greeter greeter{"hello "};
+    sink(std::invoke(&Greeter::greet, greeter, src())); //~ report
+    sink(std::invoke(&Greeter::greet, greeter, "ok"));
+}
+
+=== initializer-lists
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+class Command {
+public:
+    Command(std::initializer_list<std::string> words) : words_(words) {}
+    std::string text() const {
+        std::string out;
+        for (const auto &word : words_)
+            out += word + " ";
+        return out;
+    }
+
+private:
+    std::vector<std::string> words_;
+};
+
+int main() {
+    Command run{"rm", src()};
+    sink(run.text()); //~ report
+    Command list = {"ls", "-l"};
+    sink(list.text());
+}
+
+=== named-fields-in-braces
+#include <string>
+
+struct Options {
+    std::string host = "localhost";
+    std::string path = "/";
+    int port = 80;
+};
+
+static std::string address(const Options &options) {
+    return options.host + options.path;
+}
+
+int main() {
+    Options options{.path = src()};
+    sink(address(options)); //~ report
+    sink(address({.host = "ok"}));
+    sink(Options{.port = 8080}.port);
+}
+
+=== coroutine-that-yields
+#include <coroutine>
+#include <exception>
+#include <string>
+#include <utility>
+
+class Lines {
+public:
+    struct promise_type {
+        std::string line;
+        Lines get_return_object() { return Lines(std::coroutine_handle<promise_type>::from_promise(*this)); }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        std::suspend_always yield_value(std::string value) {
+            line = std::move(value);
+            return {};
+        }
+        void return_void() {}
+        void unhandled_exception() { std::terminate(); }
+    };
+
+    explicit Lines(std::coroutine_handle<promise_type> handle) : handle_(handle) {}
+    ~Lines() { handle_.destroy(); }
+
+    bool next() {
+        handle_.resume();
+        return !handle_.done();
+    }
+    const std::string &line() const { return handle_.promise().line; }
+
+private:
+    std::coroutine_handle<promise_type> handle_;
+};
+
+static Lines read(const std::string first) {
+    co_yield first;
+    co_yield "last";
+}
+
+int main() {
+    std::string text = src();
+    Lines lines = read(text);
+    while (lines.next()) {
+        sink(lines.line()); //~ report, gap no-issue: coroutines
+    }
+    std::string clean = "ok";
+    Lines others = read(clean);
+    if (others.next()) {
+        sink(others.line());
+    }
+}
+
+=== thread-and-future
+#include <future>
+#include <string>
+#include <thread>
+
+static std::string load(const std::string &name) {
+    return "content of " + name;
+}
+
+static void store(const std::string &name, std::string &out) {
+    out = name;
+}
+
+int main() {
+    auto page = std::async(std::launch::async, load, src());
+    auto title = std::async(std::launch::async, load, "ok");
+    sink(page.get()); //~ report
+    sink(title.get());
+    std::string first, second;
+    std::thread one(store, src(), std::ref(first));
+    std::thread two([&second] { store("ok", second); });
+    one.join();
+    two.join();
+    sink(first); //~ report, gap #18
+    sink(second);
+}
+
+=== exchange-and-swap
+#include <string>
+#include <utility>
+
+int main() {
+    std::string current = src();
+    std::string old = std::exchange(current, "ok");
+    sink(old); //~ report
+    sink(current); //~ clean, gap #18
+    std::string other = "ok";
+    using std::swap;
+    swap(old, other);
+    sink(other); //~ report, gap #18
+    sink(old); //~ clean, gap #18
+}
+
+=== cast-that-asks-the-type
+#include <memory>
+#include <string>
+#include <typeinfo>
+
+struct Message {
+    virtual ~Message() = default;
+};
+
+struct Text : Message {
+    std::string body;
+    explicit Text(std::string body) : body(std::move(body)) {}
+};
+
+struct Ping : Message {
+    int number = 3;
+};
+
+static void show(const Message &message) {
+    if (const auto *text = dynamic_cast<const Text *>(&message)) {
+        sink(text->body); //~ report
+    } else if (typeid(message) == typeid(Ping)) {
+        sink(static_cast<const Ping &>(message).number);
+    }
+}
+
+int main() {
+    std::string body = src();
+    show(Text(body));
+    show(Ping());
+}
+
+=== attributes-and-old-loops
+#include <string>
+
+[[nodiscard]] static std::string pick([[maybe_unused]] int unused, std::string text) {
+    int left = 2;
+    do {
+        if (left == 1) [[unlikely]]
+            break;
+        --left;
+        text += ".";
+    } while (left > 0);
+    return text;
+}
+
+int main() {
+    std::string text = src();
+    sink(pick(1, text)); //~ report
+    int tries = 0;
+again:
+    if (++tries < 2)
+        goto again;
+    sink(tries);
+}
+
+=== functions-chosen-by-value-category
+#include <string>
+#include <utility>
+
+class Request {
+public:
+    explicit Request(std::string path) : path_(std::move(path)) {}
+    const std::string &path() const & { return path_; }
+    std::string path() && { return std::move(path_); }
+
+private:
+    std::string path_;
+};
+
+int main() {
+    std::string text = src();
+    Request request(text);
+    sink(request.path()); //~ report
+    sink(std::move(request).path()); //~ report
+    std::string clean = "ok";
+    sink(Request(clean).path());
+}
+
+=== literal-operators-and-long-text
+#include <string>
+
+using namespace std::string_literals;
+
+int main() {
+    auto query = "SELECT * FROM user WHERE name = '"s + src() + "'"s;
+    sink(query); //~ report
+    auto page = R"(<p>)" + std::string(src()) + R"(</p>)";
+    sink(page); //~ report
+    auto fixed = "SELECT "s + "1"
+                 " FROM user";
+    sink(fixed);
+}
+
+=== template-members-and-dependent-names
+#include <string>
+#include <vector>
+
+template <typename Container>
+static typename Container::value_type last(const Container &values) {
+    typename Container::const_iterator place = values.end();
+    --place;
+    return *place;
+}
+
+template <std::size_t Size>
+struct Row {
+    std::string cells[Size];
+    template <std::size_t Index>
+    const std::string &cell() const {
+        return cells[Index];
+    }
+};
+
+int main() {
+    std::vector<std::string> words{"ok", src()};
+    sink(last(words)); //~ report
+    Row<2> row;
+    row.cells[1] = src();
+    sink(row.cell<1>()); //~ report
+    sink(last(std::vector<std::string>{"ok"}));
+}
+
+=== inherited-with-using-and-access
+#include <string>
+
+class Base {
+public:
+    void set(const std::string &text) { text_ = text; }
+    std::string show(int count) const { return std::string(count, '-'); }
+
+protected:
+    std::string text_;
+};
+
+class Derived : private Base {
+public:
+    using Base::set;
+    using Base::show;
+    std::string show(const std::string &before) const { return before + text_; }
+};
+
+int main() {
+    std::string text = src();
+    Derived derived;
+    derived.set(text);
+    std::string before = "> ";
+    sink(derived.show(before)); //~ report
+    sink(derived.show(3));
+}

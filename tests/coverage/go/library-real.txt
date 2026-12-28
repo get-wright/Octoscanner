@@ -1,0 +1,266 @@
+Standard library functions that carry data, as real programs use them, and that `library.txt` leaves out.
+
+=== library-text-functions
+package m
+
+import (
+	"strings"
+	"unicode"
+)
+
+func f() {
+	text := src()
+	sink(strings.ToUpper(strings.TrimSpace(text))) //~ report
+	sink(strings.ReplaceAll("name", "name", text)) //~ report
+	sink(strings.Repeat("ok", 2))
+	for _, word := range strings.Fields(text) {
+		sink(word) //~ report
+	}
+	sink(strings.Split(text, ",")[0]) //~ report
+	sink(strings.Join([]string{"ok", text}, "-")) //~ report
+	sink(strings.TrimFunc(text, unicode.IsSpace)) //~ report
+	sink(strings.Map(func(r rune) rune { return r }, text)) //~ report
+	sink(strings.NewReplacer("x", "y").Replace(text)) //~ report
+	before, after, _ := strings.Cut("ok="+text, "=")
+	sink(after) //~ report
+	_ = before
+}
+
+=== library-questions-about-text
+package m
+
+import "strings"
+
+func f() {
+	text := src()
+	sink(strings.Contains(text, "a")) //~ clean, gap #18
+	sink(strings.HasPrefix(text, "a")) //~ clean, gap #18
+	sink(strings.Count(text, "a")) //~ clean, gap #18
+	sink(strings.EqualFold(text, "a")) //~ clean, gap #18
+}
+
+=== library-format-functions
+package m
+
+import (
+	"bytes"
+	"fmt"
+)
+
+type point struct{ x, y int }
+
+func f() {
+	text := src()
+	sink(fmt.Sprint("a", text)) //~ report
+	sink(fmt.Sprintln(text)) //~ report
+	sink(fmt.Sprintf("%-10s|%v", "ok", []string{text})) //~ report
+	sink(fmt.Sprintf("%+v", point{1, 2}))
+	var out bytes.Buffer
+	fmt.Fprintf(&out, "name=%s", text)
+	sink(out.String()) //~ report
+	sink(fmt.Errorf("bad: %w", fmt.Errorf("name %s", text)).Error()) //~ report
+}
+
+=== library-numbers-and-text
+package m
+
+import "strconv"
+
+func f() {
+	number := nsrc()
+	text := strconv.Itoa(number)
+	back, err := strconv.Atoi(text)
+	if err != nil {
+		return
+	}
+	sink(back) //~ report
+	big, _ := strconv.ParseInt(strconv.FormatInt(int64(number), 16), 16, 64)
+	sink(int(big)) //~ report
+	sink(strconv.Quote(src())) //~ report
+	sink(strconv.Quote("ok"))
+}
+
+=== library-paths
+package m
+
+import (
+	"path"
+	"path/filepath"
+)
+
+func f() {
+	name := src()
+	sink(filepath.Join("/srv", name)) //~ report
+	sink(filepath.Clean("/srv/" + name)) //~ report
+	sink(path.Base("/srv/" + name)) //~ report
+	folder, file := filepath.Split("/srv/" + name)
+	sink(file) //~ report
+	_ = folder
+}
+
+=== library-lists-and-maps
+package m
+
+import (
+	"slices"
+	"sort"
+)
+
+func f() {
+	names := []string{"b", src()}
+	sort.Strings(names)
+	sink(names[0]) //~ report
+	slices.Reverse(names)
+	sink(names[1]) //~ report
+	copied := slices.Clone(names)
+	sink(copied[1]) //~ report
+	sink(slices.Contains(names, "b")) //~ clean, gap #18
+	sort.Slice(names, func(i, j int) bool { return names[i] < names[j] })
+	sink(names[0]) //~ report
+	others := []string{"b", "a"}
+	slices.Sort(others)
+	sink(others[0])
+}
+
+=== library-regular-expressions
+package m
+
+import "regexp"
+
+var pattern = regexp.MustCompile(`^(\w+)$`)
+
+func f() {
+	name := src()
+	if match := pattern.FindStringSubmatch(name); match != nil {
+		sink(match[1]) //~ report
+	}
+	sink(pattern.ReplaceAllString("ok", name)) //~ report
+	sink(pattern.ReplaceAllString("ok", "fine"))
+	sink(pattern.MatchString(name)) //~ clean, gap #18
+}
+
+=== library-bytes-and-encodings
+package m
+
+import (
+	"bytes"
+	"encoding/base64"
+	"net/url"
+)
+
+func f() {
+	data := []byte(src())
+	sink(string(bytes.TrimSpace(data))) //~ report
+	encoded := base64.StdEncoding.EncodeToString(data)
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return
+	}
+	sink(string(decoded)) //~ report
+	text, _ := url.QueryUnescape(url.QueryEscape(src()))
+	sink(text) //~ report
+	parsed, err := url.Parse("http://localhost/" + src())
+	if err != nil {
+		return
+	}
+	sink(parsed.Path) //~ report
+	sink(parsed.String()) //~ report
+}
+
+=== library-readers-and-writers
+package m
+
+import (
+	"bufio"
+	"bytes"
+	"io"
+	"strings"
+)
+
+func f() {
+	var out bytes.Buffer
+	io.Copy(&out, strings.NewReader(src()))
+	sink(out.String()) //~ report
+	reader := bufio.NewReader(strings.NewReader(src() + "\n"))
+	line, _ := reader.ReadString('\n')
+	sink(line) //~ report
+	var both strings.Builder
+	writer := bufio.NewWriter(&both)
+	writer.WriteString(src())
+	writer.Flush()
+	sink(both.String()) //~ report, gap #18
+	joined, _ := io.ReadAll(io.MultiReader(strings.NewReader("ok"), strings.NewReader(src())))
+	sink(string(joined)) //~ report
+}
+
+=== library-json-in-streams-and-maps
+package m
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+)
+
+func f() {
+	var values map[string]any
+	input := strings.NewReader(`{"name": "` + src() + `"}`)
+	if err := json.NewDecoder(input).Decode(&values); err != nil {
+		return
+	}
+	sink(values["name"].(string)) //~ report
+	var out bytes.Buffer
+	json.NewEncoder(&out).Encode(map[string]string{"name": src()})
+	sink(out.String()) //~ report, gap #18
+	text, _ := json.MarshalIndent([]string{"ok"}, "", " ")
+	sink(string(text))
+}
+
+=== library-templates
+package m
+
+import (
+	"strings"
+	"text/template"
+)
+
+var greeting = template.Must(template.New("greeting").Parse("Hello {{.Name}}"))
+
+func render(name string) string {
+	var out strings.Builder
+	if err := greeting.Execute(&out, struct{ Name string }{name}); err != nil {
+		return ""
+	}
+	return out.String()
+}
+
+func f() {
+	sink(render(src())) //~ report
+	sink(render("ok"))
+}
+
+=== library-files
+package m
+
+import (
+	"os"
+	"path/filepath"
+)
+
+func f() {
+	folder, err := os.MkdirTemp("", "program")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(folder)
+	name := filepath.Join(folder, "note.txt")
+	if err := os.WriteFile(name, []byte(src()), 0o600); err != nil {
+		return
+	}
+	file, err := os.Create(filepath.Join(folder, src()))
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	sink(file.Name()) //~ report
+}

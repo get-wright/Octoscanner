@@ -1,0 +1,463 @@
+Assignments, expressions and control flow inside one function.
+
+=== reassigned-clean
+int main() {
+    char *p = src();
+    p = "x";
+    sink(p);
+}
+
+=== buffer-overwritten-clean
+int main() {
+    char b[64];
+    strcpy(b, src());
+    strcpy(b, "x");
+    sink(b);
+}
+
+=== constant-result-is-clean
+static const char *k(char *s) { return "x"; }
+int main() {
+    sink(k(src()));
+}
+
+=== sizeof-is-clean
+int main() {
+    int n = sizeof(src());
+    sink(n);
+    char *p = src();
+    int m = sizeof(p);
+    sink(m);
+}
+
+=== chained-assignment
+int main() {
+    char *p, *q;
+    p = q = src();
+    sink(p); //~ report
+    sink(q); //~ report
+}
+
+=== comma-expression
+int main() {
+    int a;
+    char *p = (a = 1, src());
+    sink(p); //~ report
+    char *q;
+    q = "x", p = src();
+    sink(p); //~ report
+    sink(q);
+}
+
+=== conditional-expression
+int main(int argc,char**v) {
+    char *p = argc ? src() : "x";
+    sink(p); //~ report
+    sink(argc > 9 ? "a" : "b");
+}
+
+=== conditional-without-middle
+int main() {
+    char *p = src() ?: "x";
+    sink(p); //~ report
+}
+
+=== assignment-in-if
+int main() {
+    char *p;
+    if ((p = src()) != NULL) sink(p); //~ report
+}
+
+=== assignment-in-while
+static int n;
+static char *next(void) { return n++ < 2 ? src() : 0; }
+int main() {
+    char *p;
+    while ((p = next()) != NULL) {
+        sink(p); //~ report
+    }
+}
+
+=== assignment-in-guard
+int main() {
+    char *p;
+    if (!(p = src()) || p[0] == 0) return 1;
+    sink(p); //~ report
+}
+
+=== goto-forward
+int main(int argc,char**v) {
+    char *p = "x";
+    if (argc) {
+        p = src();
+        goto out;
+    }
+    p = "y";
+out:
+    sink(p); //~ report
+    return 0;
+}
+
+=== switch-falls-through
+int main(int argc,char**v) {
+    char *p = "x";
+    switch (argc) {
+    case 1:
+        p = src();
+    case 2:
+        sink(p); //~ report
+        break;
+    case 3:
+        p = "z";
+        break;
+    default:
+        p = "q";
+    }
+    sink(p); //~ report
+}
+
+=== switch-default-in-the-middle
+static void f(int n) {
+    char *p = src();
+    switch (n) {
+    case 5:
+        return;
+    default:
+        sink(p); //~ report
+        break;
+    case 2:
+        p = "x";
+        sink(p);
+    }
+}
+int main() {
+    f(1);
+    f(2);
+}
+
+=== switch-into-a-loop
+int main(int argc,char**v) {
+    int n=2;
+    char *p = src();
+    switch (n % 4) {
+    case 0:
+        do {
+            sink(p); //~ report
+        case 3:
+            ;
+        case 2:
+            sink(p); //~ report
+        case 1:
+            ;
+        } while (--n > 0);
+    }
+}
+
+=== switch-case-range
+int main(int argc,char**v) {
+    char *p = src();
+    switch (argc) {
+    case 0 ... 5:
+        sink(p); //~ report
+    }
+}
+
+=== do-while-once
+int main() {
+    char *p = "x";
+    do {
+        p = src();
+        if (!p) break;
+        sink(p); //~ report
+    } while (0);
+    sink(p); //~ report
+}
+
+=== for-with-declarations
+int main() {
+    for (char *p = src(), *e = p + 1; p < e; p++) sink(p); //~ report
+}
+
+=== integer-arithmetic
+int main() {
+    int n = nsrc();
+    int m = n;
+    sink(m); //~ report
+    int a = 0;
+    a += n;
+    sink(a); //~ report
+    a = n | 0;
+    sink(a); //~ report
+    a = -(-n);
+    sink(a); //~ report
+}
+
+=== bit-fields
+struct B { unsigned a:13; unsigned b:3; };
+int main() {
+    struct B b;
+    b.a = nsrc();
+    b.b = 1;
+    sink(b.a); //~ report
+    sink(b.b);
+}
+
+=== inner-block-hides-variable
+int main() {
+    char *p = "x";
+    {
+        char *p = src();
+        sink(p); //~ report
+    }
+    sink(p); //~ clean, gap no-issue: a variable of an inner block mixed up with the outer one
+}
+
+=== statement-expression
+int main() {
+    char *p = ({ char *t = src(); t; });
+    sink(p); //~ report
+}
+
+=== typeof-declaration
+int main() {
+    __typeof__(src()) p = src();
+    sink(p); //~ report
+}
+
+=== casts-through-integer-and-void
+#include <stdint.h>
+int main() {
+    char *s = src();
+    uintptr_t u = (uintptr_t)s;
+    char *p = (char *)u;
+    sink(p); //~ report
+    void *v = s;
+    sink((char *)v); //~ report
+}
+
+=== computed-goto
+int main() {
+    char *p = src();
+    void *t[] = { &&l };
+    goto *t[0];
+l:
+    sink(p); //~ report
+}
+
+=== attribute-on-variable
+int main() {
+    char *p __attribute__((unused)) = src();
+    sink(p); //~ report, gap no-issue: attributes between a name and its initializer
+}
+
+=== attribute-cleanup
+static void fr(char **p) { sink(*p); } //~ report, gap no-issue: functions that run when a variable goes away
+int main() {
+    __attribute__((cleanup(fr))) char *p = src();
+    return 0;
+}
+
+=== variadic-va-arg
+#include <stdarg.h>
+void logit(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    char *p = va_arg(ap, char *);
+    sink(p); //~ report, gap #30
+    va_end(ap);
+}
+int main() {
+    logit(1, src());
+}
+
+=== variadic-vsnprintf
+#include <stdarg.h>
+void logit(const char *fmt, ...) {
+    char b[64];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    sink(b); //~ report, gap #30
+}
+int main() {
+    logit("%s", src());
+}
+
+=== variadic-declared-parameter
+#include <stdarg.h>
+void logit(const char *fmt, ...) { sink(fmt); } //~ report
+int main() {
+    logit(src(), 1);
+}
+
+=== conditional-without-middle-nested
+static char *f(char *p) {
+    sink(p); //~ report
+    return p;
+}
+int main(int argc, char **v) {
+    char *z = argc > 5 ? "q" : 0;
+    char *p = z ?: (argc > 9 ? "x" : f(src()));
+    sink(p); //~ report
+    sink(z ?: "a");
+}
+
+=== write-in-operand-that-may-not-run
+int main() {
+    char *p = src(), *r = src(), *s = src(), *t = src(), *u = src(), *q;
+    char a[] = "a";
+    int one = nsrc() > 0;
+    q = a ?: (p = "x");
+    sink(p); //~ report
+    q = one ? "a" : (r = "x");
+    sink(r); //~ report
+    int n = one || (s = "x");
+    sink(s); //~ report
+    n = !one && (t = "x");
+    sink(t); //~ report
+    q = one ? (u = "a") : (u = "x");
+    sink(u);
+    p = src();
+    q = (p = "x") ?: "y";
+    sink(p);
+    sink(q);
+}
+
+=== value-of-operand-that-may-not-run
+int main() {
+    char *a = 0, *p = "x", *q = "y";
+    char *v = a ?: (p = src());
+    sink(p); //~ report
+    sink(v); //~ report
+    v = p ? (q = "x") : (q = src());
+    sink(a);
+    int i = 0;
+    char *s = src(), *c;
+    while (i < 3 && (c = s + i)) {
+        sink(c); //~ report
+        i++;
+    }
+}
+
+=== write-in-condition-that-guards
+int main() {
+    char *t[4] = {"a", "b", "c", 0};
+    int n = nsrc() > 0, i;
+    char *p = src(), *q = src(), *r = src(), *s = src(), *u = src(), *w = src();
+    if (n && (p = "x")) sink(p);
+    for (i = 0; i < 3 && (q = t[i]); i++) sink(q);
+    i = 0;
+    while (i < 3 && !((r = t[i]) == 0)) {
+        sink(r);
+        i++;
+    }
+    i = 0;
+    do i++;
+    while ((s = "x") && i < 3);
+    sink(s);
+    if (!n || (u = strdup("x")) == 0) return 1;
+    sink(u);
+    char *v = n && (w = "x") ? w : "k";
+    sink(v);
+}
+
+=== written-through-either-operand
+int main() {
+    char a[64] = "a", b[64] = "b", *p;
+    char *s = src();
+    strcpy((p = a) ? a : b, s);
+    sink(a); //~ report
+}
+
+=== empty-body-keeps-the-writes
+int main() {
+    char a[9] = "", b[9] = "", c[9] = "", d[9] = "", e[9] = "", f[9] = "", *k = src();
+    int i = 2;
+    while (i-- && !strcpy(a, src())) ;
+    sink(a); //~ report
+    for (strcpy(b, src()); i > 5; i--) ;
+    sink(b); //~ report
+    for (i = 2; i-- && strcpy(c, src()); )
+        /* nothing */;
+    sink(c); //~ report
+    for (i = 2; i--; strcpy(d, src())) ;
+    sink(d); //~ report
+    do ; while (!strcpy(e, src()));
+    sink(e); //~ report
+    if (strcpy(f, src())) ;
+    sink(f); //~ report
+    while (!(k = "x")) ;
+    sink(k);
+}
+
+=== empty-body-sink-in-condition
+int main() {
+    int i = 2;
+    if (sink(src()), i) ; //~ report
+    if (sink("x"), i) ;
+    while (i--)
+        if (sink(src()), i) ; //~ report
+    while (sink(src()), 0) ; //~ report
+    for (sink(src()); sink("x"), 0; ) ; //~ report
+    for (; sink(src()), 0; ) ; //~ report
+    do ; while (sink(src()), 0); //~ report
+}
+
+=== empty-body-with-else
+int main() {
+    char *s = src(), *t = src(), *u = src();
+    int i = 1;
+    if (i) ; else s = "x";
+    sink(s); //~ report
+    if (!i) t = "x"; else ;
+    sink(t); //~ report
+    if ((u = "x")) ; else ;
+    sink(u);
+    if (!i) ;
+    else if (sink(src()), i) ; //~ report
+    else ;
+    if (!i) ;
+    else sink(src()); //~ report
+}
+
+=== empty-body-of-a-copy-loop
+void cp(char *d, const char *s) { while ((*d++ = *s++)) ; }
+void cpn(char *d, const char *s, int n) { for (; n-- && (*d = *s); d++, s++) ; }
+int main() {
+    char a[99] = "", b[99] = "", c[99] = "", k[9] = "x";
+    cp(a, src());
+    sink(a); //~ report
+    cpn(b, src(), 9);
+    sink(b); //~ report
+    cp(c, k);
+    sink(c);
+}
+
+=== empty-body-condition-is-searched
+--- rule
+pattern: copy($D, ...)
+--- a.c
+int main() {
+    int i = 2;
+    while (copy(1, i)) ; //~ report
+    if (copy(2, i)) ; //~ report
+    for (copy(3, i); copy(4, i); copy(5, i)) ; //~ report
+    do ; while (copy(6, i)); //~ report
+    if (i) ; else copy(7, i); //~ report
+    while (other(1, i)) ;
+}
+
+=== empty-body-after-a-syntax-error
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+int main() {
+    char *s = src();
+    int i = 0;
+    if (i)) ; else sink(s); //~ report
+}

@@ -1,0 +1,2307 @@
+Imports, module variables and class attributes.
+
+=== import-inside-function
+--- a.py
+def main():
+    from b import f
+    f(src())
+    import b
+    b.f(src())
+--- b.py
+def f(x):
+    sink(x) #~ report
+
+=== relative-imports
+--- a.py
+from p.m import g
+def main():
+    g(src())
+--- p/__init__.py
+--- p/m.py
+from .n import f
+from . import n
+from . import n as nn
+def g(x):
+    f(x)
+    n.f2(x)
+    nn.f3(x)
+--- p/n.py
+def f(x):
+    sink(x) #~ report
+def f2(x):
+    sink(x) #~ report
+def f3(x):
+    sink(x) #~ report
+
+=== star-import
+--- a.py
+from b import *
+def main():
+    f(src())
+--- b.py
+def f(x):
+    sink(x) #~ report
+
+=== star-import-re-exported
+--- a.py
+from p import f, g
+import p
+def main():
+    f(src())
+    g(src())
+    p.h(src())
+--- p/__init__.py
+from .m import *
+from .m import g
+from .q import h as h
+--- p/m.py
+def f(x):
+    sink(x) #~ report
+def g(x):
+    sink(x) #~ report
+--- p/q.py
+def h(x):
+    sink(x) #~ report
+
+=== import-with-fallback
+--- a.py
+try:
+    from fast import f
+except ImportError:
+    from b import f
+def main():
+    f(src())
+--- b.py
+def f(x):
+    sink(x) #~ report
+
+=== import-from-two-modules
+--- a.py
+try:
+    from real import f
+except ImportError:
+    from stub import f
+def main():
+    f(src())
+--- real.py
+def f(x):
+    sink(x) #~ report
+--- stub.py
+def f(x):
+    pass
+
+=== import-for-type-checking
+--- a.py
+from __future__ import annotations
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from b import Repo
+def go(r: Repo, x):
+    r.q(x)
+def main():
+    from b import Repo
+    go(Repo(), src())
+--- b.py
+class Repo:
+    def q(self, x):
+        sink(x) #~ report
+
+=== namespace-package
+--- a.py
+from ns.b import f
+import ns.b
+def main():
+    f(src())
+    ns.b.g(src())
+--- ns/b.py
+def f(x):
+    sink(x) #~ report
+def g(x):
+    sink(x) #~ report
+
+=== src-layout
+--- a.py
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+from pk.b import f
+def main():
+    f(src())
+--- src/pk/__init__.py
+--- src/pk/b.py
+def f(x):
+    sink(x) #~ report
+
+=== import-alias
+--- a.py
+import p.m as pm
+def main():
+    pm.f(src())
+--- p/__init__.py
+--- p/m.py
+def f(x):
+    sink(x) #~ report
+
+=== imported-class
+--- a.py
+from b import Repo
+def main():
+    Repo(src()).run()
+    r = Repo(src())
+    sink(r.x) #~ report
+--- b.py
+class Repo:
+    def __init__(self, x):
+        self.x = x
+    def run(self):
+        sink(self.x) #~ report
+
+=== imported-base-class
+--- a.py
+from b import Base
+class A(Base):
+    def go(self):
+        self.q(src())
+        sink(self.get()) #~ report
+def main():
+    A().go()
+--- b.py
+class Base:
+    def q(self, x):
+        sink(x) #~ report
+    def get(self):
+        return src()
+
+=== package-attribute
+--- a.py
+import p
+def main():
+    p.m.f(src())
+--- p/__init__.py
+from . import m
+--- p/m.py
+def f(x):
+    sink(x) #~ report
+
+=== import-cycle
+--- a.py
+import b
+def back(x):
+    sink(x) #~ report
+def main():
+    b.f(src())
+--- b.py
+def f(x):
+    import a
+    a.back(x)
+
+=== imported-classmethod
+--- a.py
+from b import A
+def main():
+    A.c(src())
+    sink(A.r("ok", k=src())) #~ report
+--- b.py
+class A:
+    @classmethod
+    def c(cls, x):
+        sink(x) #~ report
+    @classmethod
+    def r(cls, a, k=None):
+        return k
+
+=== imported-object
+--- a.py
+from b import repo
+import b
+def main():
+    repo.q(src())
+    b.repo.q2(src())
+--- b.py
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+    def q2(self, x):
+        sink(x) #~ report, gap #36
+repo = Repo()
+
+=== imported-factory
+--- a.py
+from b import get
+def main():
+    get().q(src())
+--- b.py
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def get():
+    return Repo()
+
+=== imported-service-with-repository
+--- a.py
+from services import make_service
+def main():
+    s = make_service()
+    s.handle(src())
+--- services.py
+from repo import Repo
+class Service:
+    def __init__(self, repo):
+        self.repo = repo
+    def handle(self, x):
+        self.repo.find(x)
+def make_service():
+    return Service(Repo())
+--- repo.py
+class Repo:
+    def find(self, x):
+        sink(x) #~ report, gap #36
+
+=== local-hides-imported-module
+--- a.py
+import db
+class C:
+    def q(self, x):
+        sink(x) #~ report
+def main():
+    db = C()
+    db.q(src())
+--- db.py
+def q(x):
+    pass
+
+=== local-hides-imported-module-as-parameter
+--- a.py
+import db
+class C:
+    def q(self, x):
+        return x
+def f(db):
+    return db.q(src())
+def main():
+    sink(f(C())) #~ report
+    sink(db.q(src()))
+--- db.py
+def q(x):
+    return "ok"
+
+=== import-in-function-that-may-fail
+--- a.py
+def f(x):
+    try:
+        from b import show
+    except ImportError:
+        show = None
+    show(x)
+def g(x):
+    try:
+        import b as m
+    except ImportError:
+        m = None
+    m.show(x)
+def main():
+    f(src())
+    g(src())
+--- b.py
+def show(x):
+    sink(x) #~ report
+
+=== module-level-calls
+def f(x):
+    sink(x) #~ report
+def main():
+    pass
+if True:
+    f(src())
+for i in [1]:
+    f(src())
+try:
+    f(src())
+except Exception:
+    pass
+with open("/dev/null"):
+    f(src())
+
+=== class-body-calls
+def f(x):
+    sink(x) #~ report, gap no-issue: calls in class bodies and decorator arguments
+class A:
+    f(src())
+    y = src()
+    f(y)
+def main():
+    pass
+
+=== module-object
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+repo = Repo()
+def main():
+    repo.q(src())
+
+=== start-up-value-read-in-function
+KEY = src()
+def f():
+    sink(KEY) #~ report, gap #47
+def main():
+    f()
+
+=== start-up-value-imported-by-name
+--- a.py
+from b import KEY
+def main():
+    sink(KEY) #~ report, gap #47
+--- b.py
+KEY = src()
+
+=== start-up-value-imported-by-module
+--- a.py
+import b
+def main():
+    sink(b.KEY) #~ report, gap #47
+--- b.py
+KEY = src()
+
+=== start-up-value-derived
+--- a.py
+import b
+def main():
+    sink(b.URL) #~ report, gap #47
+    sink(b.OTHER)
+--- b.py
+KEY = src()
+URL = "https://x/" + KEY
+OTHER = "y"
+
+=== start-up-value-in-class
+class A:
+    x = src()
+    def go(self):
+        sink(self.x) #~ report, gap #47
+def main():
+    sink(A.x) #~ report, gap #47
+    sink(A().x) #~ report, gap #47
+    A().go()
+
+=== start-up-value-replaced-is-clean
+KEY = src()
+KEY = "x"
+def main():
+    sink(KEY)
+
+=== start-up-value-hidden-by-local
+KEY = src()
+def f():
+    KEY = "x"
+    sink(KEY)
+def main():
+    f()
+
+=== start-up-value-of-another-module
+--- a.py
+import b
+KEY = "x"
+def main():
+    sink(KEY)
+--- b.py
+KEY = src()
+
+=== global-set-by-function
+g = None
+def st():
+    global g
+    g = src()
+def use():
+    sink(g) #~ report, gap #48
+def main():
+    st(); use()
+
+=== global-set-by-setter
+g = None
+def st(v):
+    global g
+    g = v
+def use():
+    sink(g) #~ report, gap #48
+def main():
+    st(src()); use()
+
+=== global-read-by-getter
+g = None
+def st():
+    global g
+    g = src()
+def get():
+    return g
+def main():
+    st()
+    sink(get()) #~ report, gap #48
+
+=== global-dict-filled
+C = {}
+def st():
+    C["a"] = src()
+def use():
+    sink(C["a"]) #~ report, gap #48
+def main():
+    st(); use()
+
+=== global-list-filled
+C = []
+def st():
+    C.append(src())
+def use():
+    sink(C[0]) #~ report, gap #48
+def main():
+    st(); use()
+
+=== global-object-field
+class S: pass
+cfg = S()
+def st():
+    cfg.path = src()
+    cfg.name = "x"
+def main():
+    st()
+    sink(cfg.path) #~ report, gap #48
+    sink(cfg.name)
+
+=== class-attribute-set-by-function
+class C:
+    k = None
+def st():
+    C.k = src()
+def main():
+    st()
+    sink(C.k) #~ report, gap #48
+
+=== global-of-another-module-set
+--- a.py
+import b
+def main():
+    b.g = src()
+    b.use()
+--- b.py
+g = None
+def use():
+    sink(g) #~ report, gap #48
+
+=== global-overwritten-in-reader-is-clean
+g = None
+def st():
+    global g
+    g = src()
+def use():
+    global g
+    g = "x"
+    sink(g)
+def main():
+    st(); use()
+
+=== global-cleared-elsewhere-is-clean
+g = None
+def st():
+    global g
+    g = src()
+def cl():
+    global g
+    g = "x"
+def use():
+    sink(g)
+def main():
+    st(); cl(); use()
+
+=== global-dict-other-key-is-clean
+C = {}
+def st():
+    C["a"] = src()
+    C["b"] = "x"
+def main():
+    st()
+    sink(C["b"])
+
+=== global-in-one-function
+G = ""
+def main():
+    global G
+    G = src()
+    sink(G) #~ report
+
+=== mutable-default-argument
+def f(x, acc=[]):
+    acc.append(x)
+    return acc
+def main():
+    f(src())
+    sink(f("a")[0]) #~ report, gap no-issue: a default value that keeps changes
+
+=== function-attribute
+def f(x):
+    f.last = x
+def main():
+    f(src())
+    sink(f.last) #~ report, gap no-issue: attributes of functions
+
+=== second-name-for-object
+class S: pass
+def main():
+    s = S(); t = s
+    t.a = src()
+    sink(s.a) #~ report, gap not-planned: a second name for the same data
+
+=== second-name-for-field
+class S:
+    def __init__(self): self.d = {}
+    def fill(self):
+        d = self.d
+        d["a"] = src()
+def main():
+    s = S(); s.fill()
+    sink(s.d["a"]) #~ report, gap not-planned: a second name for the same data
+
+=== second-name-rebound-is-clean
+class S: pass
+def main():
+    s = S(); s.a = "x"; t = s
+    t = S()
+    t.a = src()
+    sink(s.a)
+
+=== second-name-for-string-is-clean
+def main():
+    s = "x"; t = s
+    t = src()
+    sink(s)
+
+=== methods-called-together
+class C:
+    def st(self): self.q = src()
+    def use(self): sink(self.q) #~ report
+def main():
+    c = C(); c.st(); c.use()
+
+=== methods-called-by-two-functions
+class C:
+    def st(self): self.q = src()
+    def use(self): sink(self.q) #~ report, gap no-issue: the class of a parameter without annotation
+def one(c): c.st()
+def two(c): c.use()
+def main():
+    c = C(); one(c); two(c)
+
+=== methods-on-other-object-is-clean
+class C:
+    q = "x"
+    def st(self): self.q = src()
+    def use(self): sink(self.q)
+def main():
+    a = C(); b = C()
+    a.st(); b.use()
+
+=== import-in-function-as-default-of-inner-function
+--- a.py
+def outer():
+    from m import show
+    def same(x, show=show):
+        show(x)
+    def other(x, call=show):
+        call(x)
+    same(src())
+    other(src())
+
+def main():
+    outer()
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== import-in-function-that-a-variable-replaces
+--- a.py
+def main():
+    from m import show
+    show("ok")
+    show = str
+    sink(show(src())) #~ report
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-in-outer-function-hides-module-function
+--- a.py
+def show(x):
+    sink(x)
+
+def show_text():
+    show("ok")
+
+def main():
+    from m import show
+    def inner():
+        return show(src())
+    sink(inner())
+    show_text()
+    sink(src()) #~ report
+--- m.py
+def show(x):
+    return "ok"
+
+=== import-in-function-that-is-wrapped
+--- a.py
+def main():
+    from m import show
+    show = (lambda call: call)(show)
+    show(src())
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== default-with-the-name-of-an-import-in-the-function
+--- a.py
+def show(x):
+    return "ok"
+
+def f(call=show):
+    from m import show
+    show("ok")
+    call(src())
+
+def main():
+    f()
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-replaces-default-value
+--- a.py
+def show(x):
+    sink(x)
+def run(x, call=show):
+    from m import emit as call
+    call(x)
+def main():
+    run(src())
+    show("ok")
+--- m.py
+def emit(x):
+    sink(x) #~ report
+
+=== import-replaces-default-value-on-one-path
+--- a.py
+def show(x):
+    sink(x) #~ report
+def run(x, flag, call=show):
+    if flag:
+        from m import emit as call
+    call(x)
+def main():
+    run(src(), True)
+    run(src(), False)
+--- m.py
+def emit(x):
+    sink(x) #~ report
+
+=== import-replaces-variable
+--- a.py
+def main():
+    text = src()
+    sink(text) #~ report
+    from m import text
+    sink(text)
+--- m.py
+text = "ok"
+
+=== import-replaced-in-operand-that-may-not-run
+--- a.py
+def quiet(x):
+    return "ok"
+def by_or(flag):
+    from m import show
+    flag or (show := quiet)
+    show(src())
+def by_else(flag):
+    from m import show
+    "a" if flag else (show := quiet)
+    show(src())
+def always(flag):
+    from m import other
+    other("ok")
+    (other := quiet) or flag
+    "a" if (other := quiet) else "b"
+    (other := quiet) if flag else (other := quiet)
+    other(src())
+def main():
+    by_or(True)
+    by_else(True)
+    by_or(False)
+    by_else(False)
+    always(True)
+    always(False)
+--- m.py
+def show(x):
+    sink(x) #~ report
+def other(x):
+    sink(x)
+
+=== default-value-with-the-name-of-another-import
+--- a.py
+def show(x):
+    sink(x) #~ report
+def run(x, call=show):
+    from m import show
+    show("ok")
+    call(x)
+def main():
+    run(src())
+--- m.py
+def show(x):
+    return "ok"
+
+=== import-replaces-variable-of-another-scope
+--- a.py
+text = "ok"
+def by_global():
+    global text
+    text = src()
+    from m import text
+    sink(text)
+def by_nonlocal():
+    text = src()
+    def inner():
+        nonlocal text
+        from m import text
+        sink(text) #~ clean, gap no-issue: an earlier call may have imported it, which keeps the value
+    inner()
+def by_own():
+    text = src()
+    def inner():
+        from m import text
+        sink(text)
+    inner()
+    sink(text) #~ report
+def main():
+    by_global()
+    by_nonlocal()
+    by_own()
+--- m.py
+text = "ok"
+
+=== import-replaces-default-value-of-outer-function
+--- a.py
+def show(x):
+    sink(x)
+def by_own(x, call=show):
+    call("ok")
+    def inner():
+        from m import quiet as call
+        call(x)
+    inner()
+def by_capture(x, call=show):
+    from m import quiet as call
+    def inner():
+        call(x)
+    inner()
+def main():
+    by_own(src())
+    by_capture(src())
+    sink(src()) #~ report
+--- m.py
+def quiet(x):
+    return "ok"
+
+=== import-again-keeps-attributes
+--- a.py
+def main():
+    m = None
+    import m
+    m.text = src()
+    import m
+    sink(m.text) #~ report
+    import p
+    p.text = src()
+    import p.q
+    sink(p.text) #~ report
+--- m.py
+text = "ok"
+--- p/__init__.py
+--- p/q.py
+text = "ok"
+
+=== import-replaced-in-condition
+--- a.py
+def quiet(x):
+    return "ok"
+def by_and(flag):
+    from m import show
+    if flag and (show := quiet):
+        show(src())
+def by_guard(flag):
+    from m import show
+    if not flag or not (show := quiet):
+        return
+    show(src())
+def main():
+    from m import show
+    show("ok")
+    by_and(True)
+    by_guard(True)
+    sink(src()) #~ report
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-replaced-in-while-condition
+--- a.py
+def quiet(x):
+    return "ok"
+def main():
+    n = 1
+    from m import show
+    show("ok")
+    while n and (show := quiet):
+        show(src())
+        n = 0
+    sink(src()) #~ report
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-that-is-wrapped-in-function
+--- a.py
+def same(f, n=0):
+    return f
+def by_argument():
+    from m import show
+    show = same(show, n=1)
+    show(src())
+def by_operand(other):
+    from m import show
+    show = other or show
+    show(src())
+def by_attribute():
+    from m import quiet
+    quiet("ok")
+    quiet = quiet.other
+    quiet(src())
+def main():
+    by_argument()
+    by_operand(None)
+    by_attribute()
+--- m.py
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    sink(x)
+quiet.other = str
+
+=== import-again-with-another-name
+--- a.py
+def main():
+    from m import box
+    box.text = src()
+    from m import box, other
+    sink(box.text) #~ report
+    import m
+    m.text = src()
+    import m as m
+    sink(m.text) #~ report
+--- m.py
+class box: pass
+other = 1
+
+=== import-again-after-another-value
+--- a.py
+def main():
+    from m import text
+    sink(text)
+    text = src()
+    sink(text) #~ report
+    from m import text
+    sink(text)
+--- m.py
+text = "ok"
+
+=== import-with-nonlocal-two-functions-further-in
+--- a.py
+def run(x):
+    from m import show
+    def outer():
+        def inner():
+            nonlocal show
+            show(x)
+            show = str
+        inner()
+    outer()
+def main():
+    run(src())
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== import-again-after-one-that-may-fail
+--- a.py
+def main():
+    try:
+        import m
+    except ImportError:
+        m = None
+    m.text = src()
+    import m
+    sink(m.text) #~ report
+--- m.py
+text = "ok"
+
+=== import-in-loop-that-goes-on-to-its-else
+--- a.py
+def main():
+    show = None
+    for i in [1, 2]:
+        from m import show
+        if i:
+            continue
+        show = str
+    else:
+        show(src())
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== import-again-in-another-spelling
+--- a.py
+def main():
+    q = None
+    try:
+        from p import q
+    except ImportError:
+        pass
+    q.text = src()
+    import p.q as q
+    sink(q.text) #~ report
+--- p/__init__.py
+--- p/q.py
+text = "ok"
+
+=== calls-of-a-name-from-two-modules
+--- a.py
+try:
+    from m import ident, show
+except ImportError:
+    from n import ident, show
+try:
+    from n import ident as other
+except ImportError:
+    from m import ident as other
+sink(ident(src())) #~ report
+sink(other(src())) #~ report
+show(src())
+def later():
+    sink(ident(src())) #~ report
+    sink(other(src())) #~ report
+    show(src())
+later()
+--- m.py
+def ident(x):
+    return x
+def show(x):
+    sink(x) #~ report
+--- n.py
+def ident(x):
+    return "ok"
+def show(x):
+    sink(x) #~ report
+
+=== calls-of-a-local-name-from-two-modules
+--- a.py
+def main():
+    try:
+        from m import ident, show
+    except ImportError:
+        from n import ident, show
+    try:
+        from n import ident as other
+    except ImportError:
+        from m import ident as other
+    sink(ident(src())) #~ report
+    sink(other(src())) #~ report
+    show(src())
+def outer():
+    try:
+        from m import ident, show_later
+    except ImportError:
+        from n import ident, show_later
+    def later():
+        sink(ident(src())) #~ report
+        show_later(src())
+    later()
+main()
+outer()
+--- m.py
+def ident(x):
+    return x
+def show(x):
+    sink(x) #~ report
+def show_later(x):
+    sink(x) #~ report
+--- n.py
+def ident(x):
+    return "ok"
+def show(x):
+    sink(x) #~ report
+def show_later(x):
+    sink(x) #~ report
+
+=== calls-use-the-import-at-their-place
+--- a.py
+from m import show
+show(src())
+from n import show
+show("ok")
+from m import quiet
+quiet("ok")
+from n import quiet
+quiet(src())
+def main():
+    from n import late
+    late("ok")
+    from m import late
+    late(src())
+main()
+--- m.py
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    sink(x)
+def late(x):
+    sink(x) #~ report
+--- n.py
+def show(x):
+    sink(x)
+def quiet(x):
+    pass
+def late(x):
+    sink(x)
+
+=== base-class-from-two-modules
+--- a.py
+try:
+    from m import Base
+except ImportError:
+    from n import Base
+class Child(Base):
+    def run(self, x):
+        self.show(x)
+Child().show(src())
+child = Child()
+child.save(src())
+child.run(src())
+def use(b: Base):
+    b.hint(src())
+use(child)
+--- m.py
+class Base:
+    def show(self, x):
+        sink(x) #~ report
+    def save(self, x):
+        sink(x) #~ report
+    def hint(self, x):
+        sink(x) #~ report
+--- n.py
+class Base:
+    def show(self, x):
+        sink(x) #~ report
+    def save(self, x):
+        sink(x) #~ report
+    def hint(self, x):
+        sink(x) #~ report
+
+=== module-alias-for-two-modules
+--- a.py
+try:
+    import m as k
+except ImportError:
+    import n as k
+k.show(src())
+def main():
+    k.save(src())
+main()
+--- m.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+--- n.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+
+=== import-and-then-a-definition
+--- a.py
+from n import show
+show("ok")
+def show(x):
+    sink(x) #~ report
+show(src())
+def save(x):
+    sink(x)
+save("ok")
+from n import save
+save(src())
+--- n.py
+def show(x):
+    sink(x)
+def save(x):
+    sink(x) #~ report
+
+=== import-or-a-definition
+--- a.py
+try:
+    from m import show
+except ImportError:
+    def show(x):
+        sink(x) #~ report
+show(src())
+def main():
+    try:
+        from m import save
+    except ImportError:
+        def save(x):
+            sink(x) #~ report
+    save(src())
+main()
+--- m.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+
+=== default-value-from-two-modules
+--- a.py
+try:
+    from m import show
+except ImportError:
+    from n import show
+def main(call=show):
+    call(src())
+main()
+--- m.py
+def show(x):
+    sink(x) #~ report
+--- n.py
+def show(x):
+    sink(x) #~ report
+
+=== package-passes-on-a-name-from-two-modules
+--- a.py
+from pkg import show
+import pkg
+show(src())
+pkg.save(src())
+--- pkg/__init__.py
+try:
+    from ._fast import show, save
+except ImportError:
+    from ._slow import show, save
+--- pkg/_fast.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+--- pkg/_slow.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+
+=== package-passes-on-all-names-of-two-modules
+--- a.py
+from pkg import show
+show(src())
+--- pkg/__init__.py
+try:
+    from ._fast import *
+except ImportError:
+    from ._slow import *
+--- pkg/_fast.py
+def show(x):
+    sink(x) #~ report
+--- pkg/_slow.py
+def show(x):
+    sink(x) #~ report
+
+=== import-that-may-fail-and-none
+--- a.py
+try:
+    from m import ident, clean, show
+except ImportError:
+    ident = clean = show = None
+sink(ident(src())) #~ report
+sink(clean(src()))
+show(src())
+def main():
+    try:
+        from m import clean
+    except ImportError:
+        clean = None
+    sink(clean(src()))
+main()
+--- m.py
+def ident(x):
+    return x
+def clean(x):
+    return "ok"
+def show(x):
+    sink(x) #~ report
+
+=== local-import-and-then-a-variable
+--- a.py
+def same(x):
+    return x
+def main():
+    from m import clean
+    def later():
+        sink(clean(src())) #~ report
+    clean = same
+    later()
+def on_one_path(replace):
+    from m import clean
+    if replace:
+        clean = same
+    sink(clean(src())) #~ report
+main()
+on_one_path(True)
+--- m.py
+def clean(x):
+    return "ok"
+
+=== two-ways-to-the-same-function
+--- a.py
+from pkg import clean, show
+sink(clean(src()))
+show(src())
+--- pkg/__init__.py
+try:
+    from ._fast import clean, show
+except ImportError:
+    from ._slow import clean, show
+--- pkg/_fast.py
+from ._slow import clean, show
+--- pkg/_slow.py
+def clean(x):
+    return "ok"
+def show(x):
+    sink(x) #~ report
+
+=== names-that-lead-in-a-circle
+--- a.py
+from m import first, show
+if first:
+    first(src())
+show(src())
+--- m.py
+second = None
+first = second
+second = first
+from n import show
+--- n.py
+try:
+    from m import show
+except ImportError:
+    def show(x):
+        sink(x) #~ report
+
+=== package-with-a-module-of-the-same-name
+--- a.py
+from pkg import show, other
+import pkg.other as module
+show(src())
+other.run(src())
+module.run(src())
+--- pkg/__init__.py
+from .show import show
+from . import other
+--- pkg/show.py
+def show(x):
+    sink(x) #~ report
+--- pkg/other.py
+def run(x):
+    sink(x) #~ report
+
+=== star-imports-that-share-a-module
+--- a.py
+from m import *
+from n import *
+from o import *
+show(src())
+--- m.py
+def show(x):
+    sink(x) #~ report
+--- n.py
+from common import *
+--- o.py
+from common import *
+--- common.py
+def other():
+    pass
+
+=== star-imports-in-a-circle
+--- a.py
+from m import *
+from n import *
+show(src())
+def later():
+    save(src())
+def save(x):
+    sink(x) #~ report
+later()
+from n import *
+--- m.py
+def show(x):
+    sink(x) #~ report
+--- n.py
+from a import *
+
+=== star-import-of-a-private-name-in-a-growing-list
+--- a.py
+from m import *
+_show(src())
+--- m.py
+__all__ = ["_show"]
+__all__ += ["save"]
+def _show(x):
+    sink(x) #~ report
+def save(x):
+    pass
+
+=== many-conditional-base-classes
+--- a.py
+try:
+    from m import A, B, C, D, E
+except ImportError:
+    from n import A, B, C, D, E
+class K(A, B, C, D, E):
+    pass
+K().show(src())
+--- m.py
+class A:
+    def show(self, x):
+        sink(x) #~ report
+class B: pass
+class C: pass
+class D: pass
+class E: pass
+--- n.py
+class A:
+    def show(self, x):
+        sink(x) #~ report
+class B: pass
+class C: pass
+class D: pass
+class E: pass
+
+=== two-variables-for-a-module-imported-twice
+--- a.py
+try:
+    import extra
+    from names import first as show
+except ImportError:
+    from names import second as show
+show(src())
+--- extra.py
+--- names.py
+import m as lib
+first = lib.show
+import n as lib
+second = lib.show
+--- m.py
+def show(x):
+    sink(x) #~ report
+--- n.py
+def show(x):
+    sink(x) #~ report
+
+=== import-or-none-or-a-definition
+--- a.py
+try:
+    from m import show
+except ImportError:
+    show = None
+try:
+    import extra
+except ImportError:
+    def show(x):
+        sink(x) #~ report
+if show:
+    show(src())
+--- extra.py
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== star-import-that-may-not-bring-the-name
+--- a.py
+from lib import show, save
+from helper import *
+show(src())
+from passes_on import *
+save(src())
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+--- helper.py
+def show(x):
+    pass
+def other():
+    pass
+__all__ = ["show"]
+del __all__
+__all__ = ["other"]
+--- passes_on.py
+from inner import *
+--- inner.py
+def save(x):
+    pass
+def another():
+    pass
+__all__ = ["save"]
+del __all__
+__all__ = ["another"]
+
+=== star-import-in-a-branch
+--- a.py
+from lib import show, save, late, defined, imported
+def maybe(x):
+    return len(x) > 100
+if maybe("ok"):
+    from m import *
+show(src())
+from passes_on import *
+save(src())
+if maybe("ok"):
+    from outside_the_project import *
+late(src())
+from has_in_branch import *
+defined(src())
+imported(src())
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+def late(x):
+    sink(x) #~ report
+def defined(x):
+    sink(x) #~ report
+def imported(x):
+    sink(x) #~ report
+--- m.py
+def show(x):
+    pass
+--- has_in_branch.py
+if len("ok") > 100:
+    def defined(x):
+        pass
+    from inner import save as imported
+--- passes_on.py
+if len("ok") > 100:
+    from inner import *
+--- inner.py
+def save(x):
+    pass
+
+=== import-of-a-class-or-a-function
+--- a.py
+try:
+    from m import show, make
+except ImportError:
+    from n import show, make
+show(src())
+made = make(src())
+if isinstance(made, str):
+    sink(made) #~ report
+else:
+    sink(made.text) #~ report
+try:
+    from n import save
+except ImportError:
+    from m import save
+save(src())
+try:
+    from m import late
+except ImportError:
+    def late(x):
+        sink(x) #~ report
+late(src())
+--- m.py
+class show:
+    def __init__(self, x):
+        sink(x) #~ report
+class make:
+    def __init__(self, x):
+        self.text = x
+class save:
+    def __init__(self, x):
+        sink(x) #~ report
+class late:
+    def __init__(self, x):
+        sink(x) #~ report
+--- n.py
+def show(x):
+    sink(x) #~ report
+def make(x):
+    return x
+def save(x):
+    sink(x) #~ report
+
+=== star-import-of-a-name-that-was-deleted
+--- a.py
+from lib import show, save
+from m import *
+show(src())
+save(src())
+late(src())
+if len("ok") > 100:
+    replaced(src())
+from other import replaced
+replaced("ok")
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+--- m.py
+show = None
+del show
+def save(x):
+    pass
+if len("ok") > 100:
+    def show(x):
+        pass
+if len("ok") == 2:
+    del save
+from other import *
+if len("ok") > 100:
+    late = None
+    del late
+def replaced(x):
+    return x
+if len("ok") == 2:
+    del replaced
+--- other.py
+def late(x):
+    sink(x) #~ report
+def replaced(x):
+    sink(x)
+
+=== parameter-with-the-name-of-a-none
+--- a.py
+def same(x):
+    return x
+def process(clean, late):
+    if late:
+        from m import clean
+    sink(clean(src())) #~ report
+def other():
+    clean = None
+    return clean
+other()
+process(same, False)
+--- m.py
+def clean(x):
+    return "ok"
+
+=== import-of-a-module-that-its-package-has-a-name-for
+--- a.py
+import pkg
+pkg.early.show(src())
+import pkg.early
+pkg.early.show(src())
+import pkg.kept
+pkg.kept.show(src())
+def main():
+    import pkg.inner.deep
+    pkg.inner.deep.show(src())
+    from pkg.kept import show
+    show("ok")
+--- pkg/__init__.py
+from .kept import kept
+class early:
+    def show(x):
+        sink(x) #~ report
+class inner:
+    pass
+--- pkg/early.py
+def show(x):
+    sink(x) #~ report
+--- pkg/kept.py
+class kept:
+    def show(x):
+        sink(x) #~ report
+def show(x):
+    sink(x)
+--- pkg/inner/__init__.py
+--- pkg/inner/deep.py
+def show(x):
+    sink(x) #~ report
+
+=== object-of-a-class-in-a-module
+--- a.py
+import m as lib
+import pkg.sub
+made = lib.Make(src())
+sink(made.text) #~ report
+sink(lib.text)
+sink(lib)
+other = pkg.sub.Make("ok")
+sink(other.text)
+if isinstance(made, lib.Make):
+    import m as either
+else:
+    import n as either
+again = either.Make(src())
+sink(again.text) #~ report
+--- m.py
+text = "ok"
+class Make:
+    def __init__(self, x):
+        self.text = x
+--- n.py
+def Make(x):
+    return "ok"
+--- pkg/__init__.py
+--- pkg/sub.py
+from m import Make
+
+=== raise-that-a-with-statement-catches
+--- a.py
+from contextlib import suppress
+from lib import show, save
+from other import late
+late("ok")
+from lib import late
+try:
+    import ends
+except ValueError:
+    pass
+show(src())
+save(src())
+with suppress(ValueError):
+    raise ValueError()
+def after():
+    late(src())
+after()
+from other import optional
+with suppress(ImportError):
+    from missing import optional
+def use():
+    optional(src())
+use()
+def inside(flag):
+    from other import once
+    if flag:
+        from lib import once
+        with suppress(ValueError):
+            raise ValueError()
+        once(src())
+    else:
+        once("ok")
+inside("yes")
+inside("")
+def returns(flag):
+    from lib import again
+    if flag:
+        from other import again
+        again("ok")
+        with suppress(ValueError):
+            return
+    again(src())
+returns("yes")
+returns("")
+--- lib.py
+from contextlib import suppress
+from other import show, save
+show("ok")
+save("ok")
+def show(x):
+    sink(x) #~ report
+from real import save
+def late(x):
+    sink(x) #~ report
+def once(x):
+    sink(x) #~ report, gap no-issue: code after a `raise` that a `with` statement catches
+def again(x):
+    sink(x) #~ report
+with suppress(ValueError):
+    raise ValueError()
+--- real.py
+def save(x):
+    sink(x) #~ report
+--- other.py
+def show(x):
+    sink(x)
+def save(x):
+    sink(x)
+def late(x):
+    sink(x)
+def once(x):
+    sink(x)
+def again(x):
+    sink(x)
+def last(x):
+    return x
+def optional(x):
+    sink(x) #~ report
+--- ends.py
+from other import last
+def last(x):
+    sink(x) #~ report
+from real import save as final
+import user
+raise ValueError()
+--- user.py
+from ends import last, final
+last(src())
+final(src())
+--- missing.py
+if len("ok") == 2:
+    raise ImportError()
+def optional(x):
+    return x
+
+=== function-that-an-assignment-replaces
+--- a.py
+from lib import show, keep
+from own import late, once
+try:
+    from missing import call
+except ImportError:
+    def call(x):
+        return "k"
+call = keep
+sink(call(src())) #~ report
+def save(x):
+    return x
+save = show
+save(src())
+late(src())
+once(src())
+--- own.py
+from lib import last, other
+def late(x):
+    return x
+late = last
+class once:
+    pass
+once = other
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def keep(x):
+    return x
+def last(x):
+    sink(x) #~ report
+def other(x):
+    sink(x) #~ report
+
+=== class-with-the-name-of-a-function
+--- a.py
+from adapter import run, plain, replaced
+run(src())
+plain(src())
+replaced(src())
+--- adapter.py
+class Legacy:
+    def __init__(self, x):
+        self.x = x
+try:
+    import missing
+    run = Legacy
+except ImportError:
+    def run(x):
+        sink(x) #~ report
+plain = Legacy
+def plain(x):
+    sink(x) #~ report
+def replaced(x):
+    sink(x)
+replaced("ok")
+replaced = Legacy
+
+=== variable-that-holds-something-of-a-module
+--- a.py
+import m
+from late import show, Kind, made
+def main():
+    call = m.first
+    call(src())
+    kind = m.Make
+    sink(kind(src()).text) #~ report
+    module = m
+    module.second(src())
+    done = kind.run
+    done(None, "ok")
+    show(src())
+    sink(Kind(src()).text) #~ report
+    made(src())
+main()
+--- m.py
+def first(x):
+    sink(x) #~ report
+def second(x):
+    sink(x) #~ report
+def third(x):
+    sink(x) #~ report
+def fourth(x):
+    sink(x) #~ report
+class Make:
+    def __init__(self, x):
+        self.text = x
+    def run(self, x):
+        sink(x)
+--- late.py
+import m
+def show(x):
+    return x
+show = m.third
+Kind = m.Make
+if len("ok") == 2:
+    made = m.fourth
+else:
+    made = str
+
+=== import-star-after-an-assignment
+--- a.py
+def loud(x):
+    sink(x)
+def left(x):
+    sink(x) #~ report
+show = loud
+keep = left
+from b import *
+def main():
+    loud("ok")
+    show(src())
+    keep(src())
+main()
+--- b.py
+def show(x):
+    pass
+
+=== function-replaced-before-the-function-that-uses-it-is-there
+def f(x):
+    sink(x)
+def quiet(x):
+    pass
+f("k")
+f = quiet
+def go():
+    f(src())
+go()
+
+=== function-replaced-twice-after-module-calls
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def loud(x):
+    sink(x) #~ report
+def go():
+    f(src())
+go()
+f = loud
+go()
+f = quiet
+
+=== function-replaced-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def main_():
+    f(src())
+main_()
+f = quiet
+
+=== star-import-after-module-call
+--- a.py
+def emit(x):
+    sink(x) #~ report
+def go():
+    emit(src())
+go()
+from b import *
+--- b.py
+def emit(x):
+    pass
+
+=== function-replaced-before-module-call-is-not-followed
+def f(x):
+    sink(x)
+def quiet(x):
+    pass
+def go():
+    f(src())
+other = f
+f = quiet
+go()
+other("k")
+
+=== star-import-before-module-call
+--- a.py
+def emit(x):
+    pass
+def go():
+    emit(src())
+from b import *
+go()
+--- b.py
+def emit(x):
+    sink(x) #~ report
+
+=== call-through-a-variable-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+h = go
+h()
+f = quiet
+
+=== decorator-runs-the-function-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def run(g):
+    g()
+    return g
+@run
+def go():
+    f(src())
+f = quiet
+
+=== constructor-runs-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+class A:
+    def __init__(self):
+        f(src())
+A()
+f = quiet
+
+=== lambda-runs-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+sorted([1], key=lambda v: f(src()))
+f = quiet
+
+=== function-run-through-another-while-loading
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+def main_():
+    go()
+main_()
+f = quiet
+
+=== function-run-by-a-class-body
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+class A:
+    go()
+f = quiet
+
+=== name-deleted-and-bound-again-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+del f
+f = quiet
+
+=== name-bound-by-for-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+for f in [quiet]:
+    pass
+
+=== name-bound-by-walrus-after-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+go()
+if (f := quiet):
+    pass
+
+=== imported-name-replaced-by-def-after-module-call
+--- a.py
+from b import emit
+def go():
+    emit(src())
+go()
+def emit(x):
+    pass
+--- b.py
+def emit(x):
+    sink(x) #~ report
+
+=== imported-module-replaced-after-module-call
+--- a.py
+import b as m
+def go():
+    m.emit(src())
+go()
+import c as m
+--- b.py
+def emit(x):
+    sink(x) #~ report
+--- c.py
+def emit(x):
+    pass
+
+=== function-replaced-by-a-def-after-module-call
+def f(x):
+    sink(x) #~ report, gap #68
+def go():
+    f(src())
+go()
+def f(x):
+    pass
+
+=== function-run-by-an-operator-while-loading
+def f(x):
+    sink(x) #~ report, gap no-issue: a method that an operator runs, with no call in the file before
+def quiet(x):
+    pass
+class M(type):
+    def __neg__(c):
+        f(src())
+class A(metaclass=M):
+    pass
+-A
+f = quiet
+
+=== name-that-nothing-can-call-at-the-end-after-a-module-call
+--- a.py
+import b
+b.f = b.same
+b.go()
+--- b.py
+def quiet(x):
+    return None
+def same(x):
+    return x
+f = quiet
+def go():
+    sink(f(src())) #~ report
+print("loaded")
+f = None
+
+=== function-deleted-after-a-module-call
+def f(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def go():
+    f(src())
+class Base:
+    def __init_subclass__(cls):
+        go()
+class B(Base):
+    pass
+f = quiet
+print("ready")
+del f
+
+=== star-import-replaced-by-a-star-import-after-module-call
+--- a.py
+from loud import *
+def go():
+    emit(src())
+go()
+from quiet import *
+--- loud.py
+def emit(x):
+    sink(x) #~ report
+--- quiet.py
+def emit(x):
+    pass
+
+=== name-replaced-in-a-branch-that-raises
+def loud(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+g = quiet
+def go():
+    g(src())
+if len("ok") == 2:
+    g = loud
+    raise SystemExit(go())
+
+=== function-that-a-def-in-a-branch-replaces-after-module-call
+def f(x):
+    sink(x) #~ report, gap #68
+def go():
+    f(src())
+go()
+if len("ok") == 2:
+    def f(x):
+        pass
+
+=== replaced-name-held-in-a-variable-inside-the-function
+def f(x):
+    sink(x) #~ report, gap no-issue: what a name was before is not passed on through a variable
+def quiet(x):
+    pass
+def go():
+    g = f
+    g(src())
+go()
+f = quiet
+
+=== value-that-a-call-made-replaced-after-a-module-call
+def same(x):
+    return x
+def make():
+    return same
+def quiet(x):
+    return None
+f = make()
+def go():
+    sink(f(src())) #~ report, gap no-issue: a value that a call made is not kept as what a name was before
+go()
+f = quiet
+
+=== same-function-called-before-and-constructed-after
+def setup(first, value=None):
+    sink(first) #~ report
+class Made:
+    __init__ = setup
+run = setup
+def go():
+    run(src())
+go()
+run = Made
+
+=== same-method-called-unbound-before-and-bound-after
+class Box:
+    def put(self, value=None):
+        sink(self) #~ report
+run = Box.put
+def go():
+    run(src())
+go()
+run = Box().put
+
+=== import-replaced-by-a-decorated-function
+from loud import emit
+def go():
+    emit(src())
+def run(fn):
+    go()
+    return fn
+@run
+def emit(x):
+    pass
+--- loud.py
+def emit(x):
+    sink(x) #~ report
+
+=== value-replaced-by-a-decorated-class
+def loud(x):
+    sink(x) #~ report
+f = loud
+def go():
+    f(src())
+def run(cls):
+    go()
+    return cls
+@run
+class f:
+    pass
+
+=== decorated-function-that-its-decorator-runs
+def loud(x):
+    sink(x) #~ report
+f = loud
+def run(fn):
+    fn()
+    return fn
+@run
+def go():
+    f(src())
+f = print
+
+=== object-made-while-the-module-loads-by-a-replaced-class
+class Loud:
+    def emit(self, x):
+        sink(x) #~ report
+class Quiet:
+    def emit(self, x):
+        pass
+Factory = Loud
+def go():
+    obj = Factory()
+    obj.emit(src())
+go()
+Factory = Quiet
+
+=== object-of-a-class-that-a-later-import-replaces
+from loud import Thing
+def go():
+    obj = Thing()
+    obj.emit(src())
+go()
+from quiet import Thing
+--- loud.py
+class Thing:
+    def emit(self, x):
+        sink(x) #~ report
+--- quiet.py
+class Thing:
+    def emit(self, x):
+        pass
+
+=== object-of-a-replaced-class-in-an-attribute
+class Loud:
+    def emit(self, x):
+        sink(x) #~ report, gap no-issue: an attribute gets the classes of a name as it is in the end
+class Quiet:
+    def emit(self, x):
+        pass
+Factory = Loud
+class Holder:
+    def __init__(self):
+        self.obj = Factory()
+    def use(self):
+        self.obj.emit(src())
+def go():
+    Holder().use()
+go()
+Factory = Quiet

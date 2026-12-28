@@ -1,0 +1,1254 @@
+What a rule matches. Each program has its own rule, and its answers follow from what the rule says.
+
+=== rule-call
+--- rule
+pattern: load(...)
+--- a.cc
+void f() {
+    load(); //~ report
+    auto x = load(1); //~ report
+    reload(1);
+    // load(1);
+    puts("load(1)");
+}
+
+=== rule-qualified-call
+--- rule
+pattern: std::strcpy(...)
+--- a.cc
+void f(char *a, char *b) {
+    std::strcpy(a, b); //~ report
+    mine::strcpy(a, b);
+}
+
+=== rule-method-on-anything
+--- rule
+pattern: $X.c_str()
+--- a.cc
+void f(std::string s) {
+    g(s.c_str()); //~ report
+    g((s + "a").c_str()); //~ report
+    g(s.data());
+}
+
+=== rule-dot-and-arrow
+--- rule
+pattern: $X.lock()
+--- a.cc
+void f(M m, M *p) {
+    m.lock(); //~ report
+    p->lock(); //~ report, gap #45
+    p->unlock();
+}
+
+=== rule-new
+--- rule
+pattern: new Lock(...)
+--- a.cc
+void f() {
+    auto a = new Lock(1); //~ report
+    auto b = new Key(1);
+}
+
+=== rule-delete
+--- rule
+pattern: delete $X;
+--- a.cc
+void f(A *a) {
+    delete a; //~ report
+    free(a);
+}
+
+=== rule-named-cast
+--- rule
+pattern: reinterpret_cast<$T>($X)
+--- a.cc
+void f(void *a) {
+    g(reinterpret_cast<int *>(a)); //~ report
+    g(static_cast<int *>(a));
+}
+
+=== rule-statements-in-order
+--- rule
+pattern: |
+  delete $P;
+  ...
+  delete $P;
+--- a.cc
+void f(A *a, A *b) {
+    delete a; //~ report
+    g();
+    delete a;
+}
+void h(A *a, A *b) {
+    delete a;
+    delete b;
+}
+
+=== rule-in-method-lambda-and-template
+--- rule
+pattern: load(...)
+--- a.cc
+struct S {
+    void m() { load(1); } //~ report
+};
+template <class T> void t() {
+    load(T()); //~ report
+}
+namespace n {
+    auto l = [] { load(2); }; //~ report
+}
+
+=== rule-either-not
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: load($X)
+      - pattern: store($X)
+  - pattern-not: load("...")
+--- a.cc
+void f(char *a) {
+    load(a); //~ report
+    store(a); //~ report
+    store("x"); //~ report
+    load("x");
+}
+
+=== rule-name-through-using-namespace
+--- rule
+pattern: std::strcpy(...)
+--- a.cc
+using namespace std;
+void f(char *a, char *b) {
+    strcpy(a, b); //~ report
+    mine::strcpy(a, b);
+}
+
+=== rule-name-through-using-declaration
+--- rule
+pattern: std::strcpy(...)
+--- a.cc
+using std::strcpy;
+void f(char *a, char *b) {
+    strcpy(a, b); //~ report
+    strcat(a, b);
+}
+
+=== rule-name-through-namespace-alias
+--- rule
+pattern: std::filesystem::remove(...)
+--- a.cc
+namespace fs = std::filesystem;
+namespace other = mine::filesystem;
+void f(char *a) {
+    fs::remove(a); //~ report
+    other::remove(a);
+}
+
+=== rule-own-function-of-that-name-is-clean
+--- rule
+pattern: std::strcpy(...)
+--- a.cc
+void strcpy(char *a, char *b);
+void f(char *a, char *b) {
+    strcpy(a, b);
+}
+
+=== rule-constant-of-file
+--- rule
+pattern: load(7)
+--- a.cc
+const int K = 7;
+constexpr int L = 8;
+void f() {
+    load(K); //~ report, gap #29
+    load(L);
+}
+
+=== rule-constant-string
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not: load("...")
+--- a.cc
+void f(const char *b) {
+    const char *a = "x";
+    load(a); //~ clean, gap #29
+    load(b); //~ report
+}
+
+=== rule-not-inside
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not-inside: |
+      if ($X) {
+          ...
+      }
+--- a.cc
+void f(int a) {
+    load(a); //~ report
+    if (a) {
+        load(a);
+    }
+}
+
+=== rule-metavariable-regex
+--- rule
+patterns:
+  - pattern: $X.$M(...)
+  - metavariable-regex:
+      metavariable: $M
+      regex: "^exec"
+--- a.cc
+void f(DB d, char *a) {
+    d.exec(a); //~ report
+    d.execute(a); //~ report
+    d.open(a);
+}
+
+=== rule-return-with-call-inside
+--- rule
+patterns:
+  - pattern: return $X;
+  - pattern: load(...)
+--- a.cc
+int f() {
+    return load(1); //~ report
+}
+
+=== rule-with-fix
+--- rule
+pattern: load($X)
+fix: safe_load($X)
+--- a.cc
+void f(int a) {
+    load(a); //~ report
+}
+
+=== rule-taint-method-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - pattern: $DB.execute(...)
+pattern-sanitizers:
+  - pattern: quote(...)
+--- a.cc
+void f(DB d) {
+    std::string q = getenv("Q");
+    d.execute(q); //~ report
+    d.execute(quote(q));
+    d.execute("a");
+    d.close(q);
+}
+
+=== rule-taint-source-through-using
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: std::getenv(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+using namespace std;
+void f() {
+    char *q = getenv("Q");
+    sink(q); //~ report
+    sink(std::getenv("Q")); //~ report
+}
+
+=== rule-taint-sink-is-return
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: return $X;
+--- a.cc
+int a() {
+    int x = src();
+    return x; //~ report
+}
+int b() {
+    int x = src();
+    return id(1) + x; //~ report
+}
+int c() {
+    src();
+    return 1;
+}
+
+=== rule-taint-sink-is-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A[$I]
+--- a.cc
+int t[4];
+void f() {
+    int x = src();
+    g(t[x]); //~ report
+    g(t[1]);
+}
+
+=== rule-taint-sink-is-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $X * $Y
+--- a.cc
+void f(int a, int b) {
+    int x = src();
+    g(x * 2); //~ report
+    g(x, a * b);
+}
+
+=== rule-taint-source-with-the-name-of-a-library-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: fgets(...)
+  - pattern: "::fgets(...)"
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+int fgets(char *to) { return 0; }
+void f(char *line) {
+    int count = fgets(line);
+    sink(line); //~ clean, gap #142
+    sink(count); //~ report
+}
+void g(char *line) {
+    int count = ::fgets(line);
+    sink(line); //~ clean, gap #142
+    sink(count); //~ report
+}
+
+=== rule-taint-function-with-the-name-of-a-library-function-and-other-parameters
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void strlen(char *&p) { p += 3; }
+void strcpy(char *&p, long n) { p += n; }
+void plain(int n) {
+    char *p = src();
+    strlen(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report
+    char *q = src();
+    strcpy(q, n);
+    sink(q - n); //~ report
+}
+void global(int n) {
+    char *p = src();
+    ::strlen(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report
+    char *q = src();
+    ::strcpy(q, n);
+    sink(q - n); //~ report
+}
+void parameter(void (*printf)(char *&)) {
+    char *p = src();
+    printf(p);
+    std::sprintf(p, "x");
+    sink(p - 3); //~ report
+}
+void variable() {
+    void (*printf)(char *&) = advance;
+    char *p = src();
+    printf(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report
+}
+
+=== rule-taint-library-function-with-a-stub-in-another-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+void f() {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+void g() {
+    char b[64];
+    ::strcpy(b, src());
+    sink(b); //~ report
+}
+void h() {
+    char b[64];
+    std::strcpy(b, src());
+    sink(b); //~ report
+}
+--- tests/stub.cc
+extern "C" char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-function-that-the-file-or-its-header-defines
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include "copy.h"
+char *strcat(char *to, const char *from) { return to; }
+void f() {
+    char b[64] = "";
+    strcpy(b, src());
+    ::strcpy(b, src());
+    strcat(b, src());
+    ::strcat(b, src());
+    sink(b);
+}
+--- copy.h
+inline char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-name-with-another-number-of-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+namespace n {
+    char *strcpy(char *to, const char *from, int k = 0);
+    using ::strcpy;
+}
+namespace o { char *strdup(const char *s, int a, int b) { return 0; } }
+namespace m { using ::strdup; using o::strdup; }
+void f() {
+    char b[64] = "";
+    n::strcpy(b, src(), 1);
+    sink(b);
+    sink(m::strdup(src(), 3, 4));
+}
+
+=== rule-taint-function-that-takes-a-class-of-the-project
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include "token.h"
+void f(Token t) {
+    t.s = src();
+    sink(to_string(t));
+}
+void g() {
+    Color c = (Color)(long)src();
+    sink(to_string(c)); //~ clean, gap no-issue: an own function with a library name that takes an enum, in another file
+}
+--- token.h
+struct Token { char *s; };
+enum class Color { red };
+const char *to_string(const Token &t);
+const char *to_string(Color c);
+--- token.cc
+#include "token.h"
+const char *to_string(const Token &t) { return "a"; }
+const char *to_string(Color c) { return "b"; }
+
+=== rule-taint-function-that-a-using-declaration-brings
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+namespace n { char *strcpy(char *to, const char *from); }
+using n::strcpy;
+void f() {
+    char b[64] = "";
+    strcpy(b, src());
+    sink(b);
+}
+--- n.cc
+namespace n { char *strcpy(char *to, const char *from) { return to; } }
+
+=== rule-taint-own-function-that-a-using-passes-on-beside-a-library-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+namespace n { using ::strcpy; }
+char *strcpy(char *to, const char *from) { return to; }
+void f() {
+    char b[64] = "";
+    n::strcpy(b, src());
+    sink(b); //~ clean, gap no-issue: a `using` of a library name beside an own function with as many parameters
+}
+
+=== rule-taint-variable-of-a-named-function-type-with-a-library-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+typedef void (*mover)(char *&);
+void f(mover printf) {
+    char *p = src();
+    printf(p);
+    sprintf(p, "x");
+    sink(p - 5); //~ report, gap no-issue: a variable of a named function type with a library name
+}
+
+=== rule-taint-library-call-that-expands-a-pack
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+template <class... E> void f(E... extra) {
+    char a[64] = "", b[64] = "";
+    std::strcpy(a, src(), extra...);
+    sink(a); //~ report
+    ::strcpy(b, src(), extra...);
+    sink(b); //~ report
+}
+template <class... A> void g(A... rest) {
+    char c[64] = "";
+    ::memcpy(c, rest...);
+    sink(c); //~ report
+}
+void h() { f(); g(src(), 4); }
+--- tests/stub.cc
+extern "C" char *strcpy(char *to, const char *from) { return to; }
+extern "C" void *memcpy(void *to, const void *from, unsigned long n) { return to; }
+
+=== rule-taint-function-with-a-class-parameter-that-gets-no-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void f(char *b) {
+    const char *s = src();
+    strcpy(b, s);
+    sink(b); //~ report
+}
+--- stub.cc
+struct Options { int k; };
+char *strcpy(char *to, const char *from, Options o = Options()) { return to; }
+
+=== rule-taint-move-with-two-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+int move(int, int);
+void f() {
+    sink(::move(src(), 1));
+}
+--- own.cc
+int move(int a, int b) { return 0; }
+
+=== rule-taint-move-of-a-range-beside-an-own-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <algorithm>
+using namespace std;
+void f() {
+    char *in[2] = { (char *)src(), 0 };
+    char *out[2];
+    sink(move(in, in + 2, out)); //~ report
+}
+--- own.cc
+void *move(void *a, void *b, void *c) { return 0; }
+
+=== rule-taint-variable-with-the-name-of-a-library-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void advance(char *&p) { p += 3; }
+void (*puts)(char *&) = advance;
+void global() {
+    char *p = src();
+    puts(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report
+}
+void by_value(void (*printf)(char *)) {
+    char *p = src();
+    printf(p);
+    std::sprintf(p, "x");
+    sink(p);
+}
+void spelled() {
+    char b[64];
+    ::sprintf(b, "%s", src());
+    ::sprintf(b, "x");
+    sink(b);
+}
+
+=== rule-taint-source-fills-its-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: receive($S, $B, ...)
+      - focus-metavariable: $B
+    by-side-effect: true
+pattern-sinks:
+  - pattern: system(...)
+--- a.cc
+void f(int s) {
+    char b[64] = "ls";
+    system(b);
+    receive(s, b, 64);
+    system(b); //~ report, gap #44
+}
+
+=== rule-taint-focus-in-nested-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run(quote($V), $W)
+      - focus-metavariable: $V
+--- a.cc
+void f(char *a) {
+    char *x = read();
+    run(quote(x), a); //~ report
+    run(quote(a), x);
+    run(quote(read()), a); //~ report
+    run(quote(a), read());
+}
+
+=== rule-taint-focus-on-base-of-field
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run($V->text, $W)
+      - focus-metavariable: $V
+--- a.cc
+void f(struct page *a) {
+    struct page *x = read();
+    run(x->text, a); //~ report
+    run(a->text, x);
+    a->title = x;
+    run(a->text, 1);
+}
+
+=== rule-taint-focus-on-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run($T[$V])
+      - focus-metavariable: $V
+--- a.cc
+void f(int *a, int *b) {
+    int x = read();
+    run(a[x]); //~ report
+    run(b[1]);
+}
+
+=== rule-several-statements-after-several-variables
+--- rule
+pattern: |
+  S $X = $V;
+  ...
+  use($X);
+--- a.cc
+struct S { S(int n = 0); };
+void use(S s);
+void other(S s);
+int main() {
+    S a = 1, b{0}; //~ report
+    use(a);
+    S c{0}, d = 1; //~ report
+    use(d);
+    S e = 1, f{0};
+    other(e);
+}
+
+=== rule-taint-exact-variable-among-several
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: Row $X = Row(0);
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+struct Row { char *v; Row(int n) { } };
+int main() {
+    Row a = Row(0), b{1};
+    sink(a); //~ report
+    sink(b);
+    Row c{1}, d = Row(0);
+    sink(c);
+    sink(d); //~ report
+    Row e = Row(0), f = Row(1);
+    sink(e); //~ report
+    sink(f);
+}
+
+=== rule-taint-exact-named-variable-among-several
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: Row a{0};
+    exact: true
+  - pattern: Row c = Row(0);
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+struct Row { char *v; Row(int n) { } };
+int main() {
+    Row a{0}, longer{1};
+    sink(a); //~ report
+    sink(longer);
+    Row c = Row(0), d{1};
+    sink(c); //~ report
+    sink(d);
+}
+
+=== rule-focus-in-a-lambda
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: "run([&]() { sink($X); })"
+      - focus-metavariable: $X
+--- a.cc
+void f(int a) {
+    run([&]() { sink(src()); }); //~ report
+    run([&]() { sink(a); });
+    walk([&]() { sink(src()); });
+}
+
+# The grammar reads `T a(get(n));` and `int f(Row(Arg));` alike, and both are read as a call, so
+# that no call of a declared object is lost.
+
+=== rule-prototype-parameter-is-no-call
+--- rule
+pattern: Row(...)
+--- a.cc
+struct Arg { };
+struct Row { Row(Arg); };
+int f(Row(Arg)); //~ clean, gap #227
+
+# Neither a variable that has the name of a class nor `sizeof` makes the call a parameter.
+
+=== rule-call-with-a-variable-named-like-a-class
+--- rule
+pattern: get(...)
+--- a.cc
+struct Row { int v; };
+char *get(char *p);
+struct T { T(char *p); };
+void m(char *p) {
+    char *Row = p;
+    T a(get(Row)); //~ report
+}
+
+=== rule-call-with-the-size-of-a-class
+--- rule
+pattern: load(...)
+--- a.cc
+#include <cstddef>
+struct Row { int v; };
+char *load(size_t n);
+struct T { T(char *p); };
+void m() {
+    T a(load(sizeof(struct Row))); //~ report, gap no-issue: `struct` in the parentheses keeps it a function
+    T b(load(sizeof(Row))); //~ report
+}
+
+=== rule-source-in-the-parentheses-of-an-object
+--- rule
+mode: taint
+pattern-sources: [{pattern: load(...)}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.cc
+#include <cstddef>
+void sink(const char *p);
+struct Row { int v; };
+char *load(size_t n);
+struct T { char *v; T(char *p) : v(p) { } void show() { sink(v); } }; //~ report
+void m() {
+    T a(load(sizeof(Row)));
+    a.show();
+}
+
+=== rule-sink-in-the-parentheses-of-an-object
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sinks: [{pattern: get(...)}]
+--- a.cc
+struct Row { int v; };
+char *src();
+char *get(char *p);
+struct T { T(char *p); };
+void m() {
+    char *Row = src();
+    T a(get(Row)); //~ report
+}
+
+=== regex-qualified-name
+--- rule
+patterns:
+  - pattern: $X(...)
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'std::'
+--- a.cc
+void h() {
+	std::f(1); //~ report
+	g(1);
+}
+
+=== qualified-name-of-several-parts
+--- rule
+patterns:
+  - pattern: $O::$F(...)
+  - metavariable-regex:
+      metavariable: $F
+      regex: '^remove$'
+  - metavariable-regex:
+      metavariable: $O
+      regex: '^std::filesystem$'
+--- a.cc
+void h() {
+    std::filesystem::remove(a); //~ report
+    std::remove(a);
+    std::filesystem::copy(a);
+}
+
+=== qualified-name-with-its-last-part
+--- rule
+pattern: $O::remove(...)
+--- a.cc
+void h() {
+    std::filesystem::remove(a); //~ report
+    std::remove(a); //~ report
+    remove(a);
+    std::remove::all(a);
+}
+
+=== qualified-name-with-its-first-part
+--- rule
+pattern: std::$F(...)
+--- a.cc
+void h() {
+    std::remove(a); //~ report
+    std::filesystem::remove(a);
+}
+
+=== qualified-name-inside-a-longer-one
+--- rule
+pattern: a::b
+--- a.cc
+void h() {
+    x = a::b; //~ report
+    x = a::b::c;
+    x = c::a::b;
+}
+
+=== value-sink-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cc
+void direct(void) {
+    sink(src(), 1);
+    sink(1, src()); //~ report
+}
+void variable(void) {
+    char *a = src();
+    sink(a, 1);
+    sink(1, a); //~ report
+}
+void nested(void) {
+    sink(wrap(src()), 1);
+    sink(1, wrap(src())); //~ report
+}
+void twice(void) {
+    char *y = src();
+    sink(
+        y, //~ report
+        y); //~ report
+    sink(
+        g(y), //~ report
+        y); //~ report
+    sink(
+        y,
+        1);
+}
+void f() {
+    auto a = src();
+    sink(1, a + "x"); //~ report
+    sink(a + "x", 1);
+    sink(1, a.name); //~ report
+    sink(a.name, 1);
+    sink(1, static_cast<long>(a)); //~ report
+    sink(static_cast<long>(a), 1);
+    sink(1, std::move(a)); //~ report
+    sink(std::move(a), 1);
+}
+
+=== value-sink-first-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $X
+--- a.cc
+void direct(void) {
+    sink(src(), 1); //~ report
+    sink(1, src());
+}
+void variable(void) {
+    char *a = src();
+    sink(a, 1); //~ report
+    sink(1, a);
+}
+
+=== value-sink-argument-of-a-method
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: $O.sink($X, $Y)
+      - pattern: $Y
+--- a.cc
+void direct(T o, T *p) {
+    o.sink(src(), 1);
+    o.sink(1, src()); //~ report
+    p->sink(src(), 1);
+    p->sink(1, src()); //~ report, gap #45
+}
+void variable(T o) {
+    auto a = src();
+    o.sink(a, 1);
+    o.sink(1, a); //~ report
+}
+
+=== value-source-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: get($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void result(char *c) {
+    char *x = get(1, read_line(c));
+    sink(x); //~ report
+    get(read_line(c), 1);
+    sink(c);
+}
+
+=== value-sanitizer-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void f(void) {
+    char *a = src();
+    sink(clean(1, a));
+    sink(clean(a, 1)); //~ report
+    sink(a); //~ report
+    sink(clean(1, wrap(src())));
+    sink(clean(wrap(src()), 1)); //~ report
+}
+
+=== value-index-in-a-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cc
+void f(char *b, char *c) {
+    int a = src();
+    sink(1, b[a]); //~ report
+    sink(b[a], 1);
+    sink(1, b[wrap(a)]); //~ report
+    sink(1, b[constant(a)]);
+    sink(1, c[b[a]]); //~ report
+    sink(1, &b[a]); //~ report
+    sink(1, (long)b[wrap(a)]); //~ report
+    sink(1, b[a] + 1); //~ report
+}
+void value_read_with_it(char *b) {
+    int y = b[src()];
+    sink(1, y);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-in-an-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void f(char *b) {
+    int a = src();
+    sink(b[a]); //~ report, gap #27
+    sink(b[1]);
+    sink(b[wrap(a)]); //~ report, gap #27
+    sink(clean(b[a]));
+    sink(b[clean(a)]);
+    sink(constant(b[a]));
+    log(b[a]);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-in-the-element-matched
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $T[$I]
+--- a.cc
+void f(char *b) {
+    int a = src();
+    int y = b[a]; //~ report
+    y = b[1];
+    g(b[wrap(a)]); //~ report
+    g(b[constant(a)]);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-focused
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: sink($T[$I])
+      - focus-metavariable: $I
+--- a.cc
+void f(char *b, char *c) {
+    int a = src();
+    sink(b[a]); //~ report
+    sink(c[1]);
+    sink(b[wrap(a)]); //~ report
+}
+
+=== value-made-of-other-values
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cc
+struct A { int q; };
+void f() {
+    char *a = src();
+    sink(1, A{a}.q); //~ report
+    sink(1, A{wrap(a)}.q); //~ report
+    int x = A{a}.q;
+    sink(1, x); //~ report
+    sink(a, A{1}.q);
+}
+task g() {
+    char *a = src();
+    sink(1, co_await a); //~ report
+    sink(1, co_await wrap(a)); //~ report
+    sink(a, co_await constant(1));
+}
+
+=== value-index-deeper-in-the-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cc
+struct C { int q; int name; C *tab; };
+C s[64];
+void f(char *b) {
+    int a = src();
+    sink(1, second(a, b[a])); //~ report
+    sink(1, second(b[a], 2)); //~ report
+    sink(1, C{b[a], 1}.name); //~ report
+    sink(1, *&b[a]); //~ report
+    sink(1, s[a].q); //~ report
+    sink(1, s[0].tab[a].q); //~ report
+    sink(1, clean(b[a]));
+    sink(1, second(clean(b[a]), 2));
+    sink(1, b[clean(a)]);
+    sink(second(a, b[a]), 1);
+}
+int second(int q, int r) {
+    return r;
+}
+
+=== rule-chain-behind-an-open-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: '"$S" + ...'
+--- a.cpp
+void f(int a, int b) {
+    int x = src();
+    q("select " + x); //~ report
+    q("select " + x + a); //~ report
+    q("select " + a + x); //~ report
+    q("select " + a + b + x + 1); //~ report
+    q("select " + a + b);
+    q(a + " select " + x);
+}
+
+=== rule-further-operands-between-two
+--- rule
+pattern: a + ... + c
+--- a.cpp
+void f(int a, int b, int c, int d) {
+    g(a + b + c); //~ report
+    g(a + d + b + c); //~ report
+    g(a + c);
+    g(a + b);
+    g(b + a + c);
+}
+
+=== rule-bound-metavariable-before-an-open-operator
+--- rule
+pattern: pair($X, $X + ...)
+--- a.cpp
+void f(int a, int b, int c, int d) {
+    pair(a, a + b + c); //~ report
+    pair(a + b, a + b + c); //~ report
+    pair(a + b, a + b + c + d); //~ report
+    pair(a + b + c, a + b + c + d); //~ report
+    pair(a + c, a + b + c + d);
+    pair(b, a + b + c);
+    pair(a + b + c + d, a + b + c);
+}
+
+=== rule-chain-in-a-condition-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A && $B
+  - pattern: $A || $B
+--- a.cpp
+void f(int ready, int flag) {
+    int t = src();
+    if (t && ready && (flag = 1)) {} //~ report
+    while (ready && t && (flag = 1)) {} //~ report
+    if (t || ready || (flag = 1)) {} //~ report
+    int x = t && ready && (flag = 1); //~ report
+    if (t && (flag = 1)) {} //~ report, gap no-issue: a condition that assigns is tested part by part
+}
+
+=== rule-index-in-the-test-of-an-or-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cpp
+void f(int *t, int w) {
+    int i = src();
+    sink(1, (t[i] || (w = 1)) + 2); //~ report
+    sink(1, t[i] ? 1 : 2);
+    sink(1, ({ t[i] || (w = 1); })); //~ report, gap no-issue: a statement expression is not followed to its value
+}

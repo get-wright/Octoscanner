@@ -1,0 +1,1969 @@
+What a rule matches. Each program has its own rule, and its answers follow from what the rule says.
+
+=== rule-call
+--- rule
+pattern: load(...)
+--- a.py
+load() #~ report
+load(1, x=2) #~ report
+y = [load(z)] #~ report
+other.load(1)
+loader(1)
+load
+# load(1)
+"load(1)"
+
+=== rule-call-by-module
+--- rule
+pattern: store.load(...)
+--- a.py
+import store
+store.load(1) #~ report
+store.load( #~ report
+    1,
+)
+store.load.later(1)
+shelf.load(1)
+
+=== rule-argument-position
+--- rule
+pattern: load($X, 1)
+--- a.py
+load(a, 1) #~ report
+load(b(2), 1) #~ report
+load(1)
+load(1, a)
+load(a, 1, 2)
+
+=== rule-argument-anywhere
+--- rule
+pattern: load(..., 1, ...)
+--- a.py
+load(1) #~ report
+load(a, 1) #~ report
+load(a, 1, b, c) #~ report
+load(a, 2)
+load([1])
+
+=== rule-keyword-argument
+--- rule
+pattern: load(..., safe=False, ...)
+--- a.py
+load(a, safe=False) #~ report
+load(safe=False, other=1) #~ report
+load(other=1, safe=False) #~ report
+load(a, safe=True)
+load(a, False)
+load(a, unsafe=False)
+
+=== rule-keyword-arguments-in-any-order
+--- rule
+pattern: load(a=1, b=2)
+--- a.py
+load(b=2, a=1) #~ report
+load(a=1, b=2) #~ report
+load(a=2, b=1)
+
+=== rule-metavariable-twice
+--- rule
+pattern: $X == $X
+--- a.py
+a == a #~ report
+f(1) == f(1) #~ report
+a == b
+f(1) == f(2)
+
+=== rule-method-on-anything
+--- rule
+pattern: $X.execute($Q)
+--- a.py
+db.execute(q) #~ report
+self.db.cursor().execute("a") #~ report
+execute(q)
+db.execute(q, 1)
+db.executemany(q)
+
+=== rule-string-any
+--- rule
+pattern: load("...")
+--- a.py
+load("a") #~ report
+load('') #~ report
+load("""a""") #~ report
+load(a)
+load(1)
+
+=== rule-string-exact
+--- rule
+pattern: load("abc")
+--- a.py
+load("abc") #~ report
+load('abc') #~ report
+load("abcd")
+load(abc)
+
+=== rule-number
+--- rule
+pattern: chmod($F, 0o777)
+--- a.py
+chmod(f, 0o777) #~ report
+chmod(f, 511) #~ report, gap no-issue: the same number in another notation
+chmod(f, 0o644)
+
+=== rule-assignment
+--- rule
+pattern: $X = load(...)
+--- a.py
+a = load(1) #~ report
+self.a = load() #~ report
+a: int = load(1) #~ report
+b = other(1)
+load(1)
+
+=== rule-return
+--- rule
+pattern: return load(...)
+--- a.py
+def f():
+    return load(1) #~ report
+def g():
+    x = load(1)
+    return x
+
+=== rule-statements-in-order
+--- rule
+pattern: |
+  $F = open(...)
+  ...
+  $F.read()
+--- a.py
+f = open("a") #~ report
+g = 1
+f.read()
+
+def h():
+    f = open("a")
+    g.read()
+
+=== rule-function
+--- rule
+pattern: |
+  def $F(..., $P, ...):
+      ...
+      return $P
+--- a.py
+def f(a): #~ report
+    return a
+def g(a, b): #~ report
+    b = 1
+    return b
+def h(a):
+    return 1
+
+=== rule-class-with-base
+--- rule
+pattern: |
+  class $C(Base):
+      ...
+--- a.py
+class A(Base): #~ report
+    x = 1
+class B(Other):
+    x = 1
+class C:
+    pass
+
+=== rule-if
+--- rule
+pattern: |
+  if $X:
+      load(...)
+--- a.py
+if a: #~ report
+    load(1)
+if a:
+    other(1)
+load(1)
+
+=== rule-try-except-pass
+--- rule
+pattern: |
+  try:
+      ...
+  except $E:
+      pass
+--- a.py
+try: #~ report
+    f()
+    g()
+except ValueError:
+    pass
+try:
+    f()
+except ValueError:
+    g()
+
+=== rule-decorated-function
+--- rule
+pattern: |
+  @route(...)
+  def $F(...):
+      ...
+--- a.py
+@route("/a") #~ report
+def f():
+    pass
+def g():
+    pass
+@other("/a")
+def h():
+    pass
+
+=== rule-second-decorator
+--- rule
+pattern: |
+  @route(...)
+  def $F(...):
+      ...
+--- a.py
+def login(f):
+    return f
+def route(path):
+    return login
+@login #~ report
+@route("/a")
+def f():
+    pass
+@route("/b") #~ report
+@login
+def g():
+    pass
+@login
+def h():
+    pass
+
+=== rule-two-decorators-in-any-order
+--- rule
+pattern: |
+  @audit
+  @login
+  def $F(...):
+      ...
+--- a.py
+def login(f):
+    return f
+def audit(f):
+    return f
+def other(f):
+    return f
+@audit #~ report
+@login
+def f():
+    pass
+@login #~ report
+@audit
+def g():
+    pass
+@login #~ report
+@other
+@audit
+def h():
+    pass
+@login
+@other
+def i():
+    pass
+
+=== rule-the-same-decorator-twice
+--- rule
+pattern: |
+  @allow($A)
+  @allow($B)
+  def $F(...):
+      ...
+--- a.py
+def allow(role):
+    return lambda f: f
+def cached(f):
+    return f
+@allow("admin") #~ report
+@cached
+@allow("staff")
+def f():
+    pass
+@allow("admin") #~ report
+@allow("admin")
+def g():
+    pass
+@allow("admin")
+@cached
+def h():
+    pass
+
+=== rule-decorator-named-by-a-metavariable
+--- rule
+pattern: |
+  @$APP.route(...)
+  def $F(...):
+      ...
+--- a.py
+class App:
+    def route(self, path):
+        return lambda f: f
+app = App()
+def login(f):
+    return f
+def route(path):
+    return login
+@login #~ report
+@app.route("/a")
+def f():
+    pass
+@login
+@route("/b")
+def g():
+    pass
+
+=== rule-decorated-class
+--- rule
+pattern: |
+  @register
+  class $C:
+      ...
+--- a.py
+def register(c):
+    return c
+def final(c):
+    return c
+@final #~ report
+@register
+class A:
+    pass
+@register #~ report
+class B:
+    pass
+@final
+class C:
+    pass
+
+=== rule-import
+--- rule
+pattern: import pickle
+--- a.py
+import pickle #~ report
+import json
+"import pickle"
+
+=== rule-dictionary-entry
+--- rule
+pattern: '{..., "debug": True, ...}'
+--- a.py
+a = {"debug": True} #~ report
+b = {"a": 1, "debug": True, "c": 2} #~ report
+c = {"debug": False}
+
+=== rule-comment-and-layout-do-not-matter
+--- rule
+pattern: load(1, 2)
+--- a.py
+load( 1,2 ) #~ report
+load( #~ report
+    1,  # one
+    2,
+)
+(load)(1, 2) #~ report
+
+=== rule-line-continued-with-backslash
+--- rule
+pattern: $X = $A + $B
+--- a.py
+x = a + \ #~ report
+    b
+y = a + b #~ report
+
+=== rule-line-continued-in-every-position
+--- rule
+pattern-either:
+  - pattern: load($A, $B)
+  - pattern: $X.save("ab c")
+  - pattern: $A is not $B
+  - pattern: from m import n
+  - pattern: assert $A, $B
+--- a.py
+load( \ #~ report
+    1, \
+    2)
+load \ #~ report
+    (1, 2) # a comment
+db \ #~ report
+    .save("ab c")
+db.save("ab \ #~ report
+c")
+db.save("ab \
+    c")
+if a is \ #~ report
+        not b: pass
+if a is\ #~ report
+  not b: pass
+if a is \
+        b: pass
+from m \ #~ report
+    import n
+from m \
+    import o
+assert x, \ #~ report
+    y
+load(1, \
+    2, \
+    3)
+
+=== rule-with-line-continued-with-backslash
+--- rule
+pattern: |
+  $X = \
+    load($Y)
+--- a.py
+a = load(1) #~ report
+b = \ #~ report
+    load(1)
+c = store(1)
+
+=== rule-either
+--- rule
+pattern-either:
+  - pattern: load(...)
+  - pattern: store(...)
+--- a.py
+load(1) #~ report
+store(1) #~ report
+other(1)
+
+=== rule-not
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not: load("...")
+--- a.py
+load(a) #~ report
+load() #~ report
+load("a")
+
+=== rule-inside-function
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-inside: |
+      def handler(...):
+          ...
+--- a.py
+def handler(x):
+    if x:
+        load(x) #~ report
+def other(x):
+    load(x)
+load(1)
+
+=== rule-inside-shares-metavariable
+--- rule
+patterns:
+  - pattern: load($X)
+  - pattern-inside: |
+      def $F(..., $X, ...):
+          ...
+--- a.py
+def f(a, b):
+    load(a) #~ report
+    load(c)
+
+=== rule-focus
+--- rule
+patterns:
+  - pattern: load($A, $B)
+  - focus-metavariable: $B
+--- a.py
+load(
+    a,
+    b, #~ report
+)
+
+=== rule-regex
+--- rule
+pattern-regex: "tok_[0-9]+"
+--- a.py
+a = "tok_12" #~ report, gap no-issue: `pattern-regex`
+# tok_34 #~ report, gap no-issue: `pattern-regex`
+b = "tok_"
+
+=== rule-name-only-where-it-is-a-variable
+--- rule
+pattern: argv
+--- a.py
+print(argv) #~ report
+print(sys.argv) #~ clean, gap no-issue: a bare name also matches an attribute or keyword
+print(f(argv=1)) #~ clean, gap no-issue: a bare name also matches an attribute or keyword
+
+=== rule-method-chain
+--- rule
+pattern: $X.a(). ... .b()
+--- a.py
+q.a().b() #~ report, gap no-issue: `. ... .` between calls of a chain
+q.a().c().b() #~ report, gap no-issue: `. ... .` between calls of a chain
+q.b()
+
+=== rule-somewhere-inside
+--- rule
+pattern: load(<... secret() ...>)
+--- a.py
+load(secret()) #~ report, gap no-issue: `<... ...>` in a pattern
+load("a" + str(secret())) #~ report, gap no-issue: `<... ...>` in a pattern
+load(1)
+
+=== rule-ellipsis-metavariable
+--- rule
+pattern: load($A, $...REST)
+--- a.py
+load(1, 2, 3) #~ report, gap no-issue: metavariables that stand for several arguments
+load(1) #~ report, gap no-issue: metavariables that stand for several arguments
+load()
+
+=== rule-anonymous-metavariable
+--- rule
+pattern: load($_, $_)
+--- a.py
+load(1, 2) #~ report, gap #43
+load(1, 1) #~ report, gap #43
+load(1)
+
+=== rule-string-by-regex
+--- rule
+pattern: load("=~/^http:/")
+--- a.py
+load("http://a") #~ report, gap #43
+load("https://a")
+load(http)
+
+=== rule-metavariable-pattern
+--- rule
+patterns:
+  - pattern: load($X)
+  - metavariable-pattern:
+      metavariable: $X
+      pattern-either:
+        - pattern: a
+        - pattern: b(...)
+--- a.py
+load(a) #~ report, gap #43
+load(b(1)) #~ report, gap #43
+load(c)
+
+=== rule-metavariable-regex
+--- rule
+patterns:
+  - pattern: $F(...)
+  - metavariable-regex:
+      metavariable: $F
+      regex: "^(load|store)$"
+--- a.py
+load(1) #~ report
+store(1) #~ report
+loader(1)
+
+=== rule-metavariable-regex-starts-at-the-beginning
+--- rule
+patterns:
+  - pattern: $F(...)
+  - metavariable-regex:
+      metavariable: $F
+      regex: load
+--- a.py
+load(1) #~ report
+load_all(1) #~ report
+reload(1)
+
+=== rule-metavariable-regex-negated
+--- rule
+patterns:
+  - pattern: load($X)
+  - metavariable-regex:
+      metavariable: $X
+      regex: "^(?!safe_)"
+--- a.py
+load(raw) #~ report
+load(safe_a)
+
+=== rule-metavariable-comparison
+--- rule
+patterns:
+  - pattern: load($N)
+  - metavariable-comparison:
+      metavariable: $N
+      comparison: $N > 10
+--- a.py
+load(11) #~ report, gap no-issue: `metavariable-comparison`
+load(10)
+
+=== rule-not-inside
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not-inside: |
+      def test(...):
+          ...
+--- a.py
+load(1) #~ report
+def f():
+    load(1) #~ report
+def test():
+    load(1)
+
+=== rule-inside-one-of-two
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-either:
+      - pattern-inside: |
+          def a(...):
+              ...
+      - pattern-inside: |
+          def b(...):
+              ...
+--- a.py
+def a():
+    load(1) #~ report
+def b():
+    load(1) #~ report
+def c():
+    load(1)
+
+=== rule-with-fix
+--- rule
+pattern: load($X)
+fix: safe_load($X)
+--- a.py
+load(1) #~ report
+safe_load(1)
+
+=== rule-with-fix-by-regex
+--- rule
+pattern: load($X)
+fix-regex:
+  regex: load
+  replacement: safe_load
+--- a.py
+load(1) #~ report
+safe_load(1)
+
+=== rule-return-with-call-inside
+--- rule
+patterns:
+  - pattern: return $X
+  - pattern: load(...)
+--- a.py
+def f():
+    return load(1) #~ report
+def g():
+    return 1
+def h():
+    load(1)
+
+=== rule-call-with-argument-inside
+--- rule
+patterns:
+  - pattern: $F(..., $X, ...)
+  - pattern: secret()
+--- a.py
+load(secret()) #~ report
+load(1)
+
+=== rule-name-imported-from-module
+--- rule
+pattern: subprocess.run(...)
+--- a.py
+from subprocess import run
+run(1) #~ report
+other.run(1)
+
+=== rule-name-imported-under-another-name
+--- rule
+pattern: subprocess.run(...)
+--- a.py
+import subprocess as sp
+from subprocess import run as go
+sp.run(1) #~ report
+go(1) #~ report
+run(1)
+
+=== rule-name-imported-from-package
+--- rule
+pattern: xml.dom.parse(...)
+--- a.py
+from xml import dom
+from xml.dom import parse
+dom.parse(1) #~ report
+parse(1) #~ report
+
+=== rule-name-imported-from-another-module-is-clean
+--- rule
+pattern: subprocess.run(...)
+--- a.py
+from mine import run
+run(1)
+
+=== rule-imported-name-hidden-is-clean
+--- rule
+pattern: subprocess.run(...)
+--- a.py
+from subprocess import run
+def f(run):
+    run(1)
+def g():
+    run = print
+    run(1)
+
+=== rule-own-function-of-that-name-is-clean
+--- rule
+pattern: subprocess.run(...)
+--- a.py
+def run(x):
+    pass
+run(1)
+
+=== rule-imported-name-in-pattern-not
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not: load(safe.wrap(...))
+--- a.py
+from safe import wrap
+load(1) #~ report
+load(wrap(1))
+
+=== rule-constant-of-module
+--- rule
+pattern: load("abc")
+--- a.py
+K = "abc"
+L = "abd"
+load(K) #~ report, gap #29
+def f():
+    load(K) #~ report, gap #29
+    load(L)
+
+=== rule-constant-of-function
+--- rule
+pattern: load("...")
+--- a.py
+def f():
+    k = "abc"
+    load(k) #~ report, gap #29
+def g(k):
+    load(k)
+
+=== rule-constant-joined
+--- rule
+pattern: load("abc")
+--- a.py
+load("ab" + "c") #~ report, gap #29
+load("ab" "c") #~ report
+
+=== rule-variable-set-twice-is-not-constant
+--- rule
+pattern: load("...")
+--- a.py
+k = "a"
+if x:
+    k = f()
+load(k)
+
+=== rule-constant-in-pattern-not
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not: load("...")
+--- a.py
+K = "abc"
+load(K) #~ clean, gap #29
+load(a) #~ report
+
+=== rule-taint-other-functions
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.args.get(...)
+pattern-sinks:
+  - pattern: db.execute(...)
+pattern-sanitizers:
+  - pattern: quote(...)
+--- a.py
+def f():
+    q = request.args.get("q")
+    db.execute(q) #~ report
+    db.execute(quote(q))
+    db.execute("a")
+    db.other(q)
+
+=== rule-taint-sanitizer-then-reused
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: clean(...)
+--- a.py
+def f():
+    x = src()
+    y = clean(x)
+    sink(y)
+    sink(x) #~ report
+    x = clean(x)
+    sink(x)
+    sink(clean(src()) + src()) #~ report
+
+=== rule-taint-source-is-parameter
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $P
+      - pattern-inside: |
+          @route(...)
+          def $F(..., $P, ...):
+              ...
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+@route("/a")
+def f(a):
+    sink(a) #~ report
+def g(a):
+    sink(a)
+
+=== rule-taint-only-one-argument-is-the-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: sink($A, $B)
+      - focus-metavariable: $A
+--- a.py
+x = src()
+sink(x, 1) #~ report
+sink(1, x)
+
+=== rule-taint-sanitizer-imported
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: html.escape(...)
+--- a.py
+import html
+from html import escape
+x = src()
+sink(x) #~ report
+sink(html.escape(x))
+sink(escape(x))
+
+=== rule-taint-sink-is-return
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: return $X
+--- a.py
+def a():
+    return src() #~ report, gap #27
+def b():
+    x = src()
+    return x #~ report
+def c():
+    x = src()
+    return str(1) + x #~ report, gap #27
+def d():
+    src()
+    return 1
+
+=== rule-taint-sink-is-raise
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: raise $X
+--- a.py
+def a():
+    raise ValueError(src()) #~ report
+def b():
+    x = src()
+    raise ValueError(1, "%s" % x) #~ report
+def c():
+    x = src()
+    raise ValueError(1)
+
+=== rule-taint-sink-is-condition
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: |
+          if $C:
+              ...
+      - focus-metavariable: $C
+--- a.py
+x = src()
+if x: #~ report
+    pass
+if x > 1: #~ report
+    pass
+if f(1):
+    print(x)
+
+=== rule-taint-sink-is-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $X * $Y
+--- a.py
+x = src()
+a = x * 2 #~ report
+b = 2 * x #~ report
+foo(x, a1 * b1)
+c = f(1) * x #~ report
+
+=== rule-taint-sink-is-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A[$I]
+--- a.py
+x = src()
+t = [1, 2]
+t[x] #~ report, gap #27
+t[0]
+
+=== rule-taint-source-fills-its-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: read_into($B)
+      - focus-metavariable: $B
+    by-side-effect: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+b = bytearray(8)
+sink(b)
+read_into(b)
+sink(b) #~ report, gap #44
+
+=== rule-taint-sanitizer-checks-its-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - patterns:
+      - pattern: check($X)
+      - focus-metavariable: $X
+    by-side-effect: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+x = src()
+sink(x) #~ report, gap #44
+check(x)
+sink(x)
+
+=== rule-taint-focus-in-nested-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.run(quote($V), $W)
+      - focus-metavariable: $V
+--- a.py
+def f(a):
+    x = read()
+    db.run(quote(x), a) #~ report
+    db.run(quote(a), x)
+    db.run(quote(read()), a) #~ report
+    db.run(quote(a), read())
+
+=== rule-taint-focus-on-base-of-field
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.run($V.text, $W)
+      - focus-metavariable: $V
+--- a.py
+def f(a):
+    x = read()
+    db.run(x.text, a) #~ report
+    db.run(a.text, x)
+    a.title = x
+    db.run(a.text, 1)
+
+=== rule-taint-focus-on-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.run($T[$V])
+      - focus-metavariable: $V
+--- a.py
+def f(a, b):
+    x = read()
+    db.run(a[x]) #~ report
+    db.run(b[1])
+
+=== name-after-a-raise-that-a-with-statement-catches
+--- rule
+pattern: legacy.show(...)
+--- a.py
+from contextlib import suppress
+def main():
+    from real import show
+    show(0)
+    from legacy import show
+    with suppress(ValueError):
+        raise ValueError()
+    show(1) #~ report
+def returns(lock, flag):
+    from real import show
+    if flag:
+        from legacy import show
+        with lock:
+            return
+    show(2)
+def defines(lock):
+    from legacy import show
+    with lock:
+        def stop():
+            raise ValueError()
+        def load():
+            import legacy
+        show = print
+    show(3)
+    from legacy import show
+    with lock:
+        class Stop:
+            raise ValueError()
+        show = print
+    show(4) #~ report
+
+=== name-inside-the-target-of-a-loop
+--- rule
+pattern: json.dumps(...)
+--- a.py
+import json as j
+found = {}
+def main(items):
+    for found[j.dumps(1)] in items: #~ report
+        pass
+    for last, found[j.dumps(2)] in items: #~ report
+        pass
+    for found[j.dumps(3)] in (1, 2): #~ report
+        pass
+
+=== rule-after-assert-false-under-with-in-a-module
+--- rule
+pattern: subprocess.call(..., shell=True)
+--- a.py
+import contextlib
+import subprocess as sp
+with contextlib.suppress(AssertionError):
+    assert False, "never"
+sp.call("ls", shell=True) #~ report
+
+=== rule-after-assert-false-under-with-in-a-function
+--- rule
+pattern: subprocess.call(..., shell=True)
+--- a.py
+import contextlib
+def main():
+    import subprocess as sp
+    with contextlib.suppress(AssertionError):
+        assert False
+    sp.call("ls", shell=True) #~ report
+
+=== rule-after-assert-false-under-with-in-a-class-body
+--- rule
+pattern: subprocess.call(..., shell=True)
+--- a.py
+import contextlib
+class A:
+    import subprocess as sp
+    with contextlib.suppress(AssertionError):
+        assert False
+    sp.call("ls", shell=True) #~ report
+
+=== rule-module-replaced-after-module-call
+--- rule
+pattern: subprocess.run(...)
+--- a.py
+import subprocess as sp
+def go():
+    sp.run("ls") #~ report
+go()
+import other as sp
+
+=== rule-sanitizer-that-a-later-import-replaces
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: lib.clean(...)
+--- a.py
+from lib import clean
+def page():
+    sink(clean(src())) #~ report
+print("loading")
+from compat import clean
+page()
+--- lib.py
+def clean(x):
+    return "clean"
+--- compat.py
+def clean(x):
+    return x
+
+=== rule-pattern-not-that-a-later-import-replaces
+--- rule
+patterns:
+  - pattern: $F(1)
+  - pattern-not: lib.clean(...)
+--- a.py
+from lib import clean
+def page():
+    clean(1) #~ report
+print("loading")
+from compat import clean
+page()
+--- lib.py
+def clean(x):
+    return x
+--- compat.py
+def clean(x):
+    return x
+
+=== rule-source-that-only-an-older-import-names
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: lib.read()
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+from lib import read
+def page():
+    sink(read()) #~ report
+page()
+from compat import read
+--- lib.py
+def read():
+    return "tainted"
+--- compat.py
+def read():
+    return "clean"
+
+=== rule-on-the-origin-of-what-an-older-import-passes-on
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: origin.emit(...)
+--- a.py
+import facade as api
+def go():
+    api.emit(src()) #~ report
+go()
+import other as api
+--- facade.py
+from origin import emit
+--- origin.py
+def emit(x):
+    pass
+--- other.py
+def emit(x):
+    pass
+
+=== rule-sanitizer-by-the-name-at-the-end
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: lib.clean(...)
+--- a.py
+from compat import clean
+def page():
+    sink(clean(src())) #~ report, gap no-issue: a sanitizer by the name at the end holds for the call
+page()
+from lib import clean
+--- lib.py
+def clean(x):
+    return ""
+--- compat.py
+def clean(x):
+    return x
+
+=== value-sink-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def direct():
+    sink(src(), 1)
+    sink(1, src()) #~ report
+def variable():
+    a = src()
+    sink(a, 1)
+    sink(1, a) #~ report
+def nested():
+    sink(wrap(src()), 1)
+    sink(1, wrap(src())) #~ report
+def made_from_it():
+    a = src()
+    sink(1, a + 1) #~ report
+    sink(a + 1, 1)
+    sink(1, a.name) #~ report
+    sink(a.name, 1)
+    sink(1, [a, wrap(1)]) #~ report
+    sink([a, wrap(1)], 1)
+    sink(1, a + wrap(1)) #~ report
+def clean_result(a):
+    sink(1, constant(src()))
+def constant(x):
+    return 1
+def other_call():
+    sink(src())
+    log(1, src())
+def every_use():
+    y = src()
+    sink(
+        y, #~ report
+        y) #~ report
+    sink(
+        g(y), #~ report
+        y) #~ report
+    sink(
+        y,
+        1)
+
+=== value-sink-first-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $X
+--- a.py
+def direct():
+    sink(src(), 1) #~ report
+    sink(1, src())
+def variable():
+    a = src()
+    sink(a, 1) #~ report
+    sink(1, a)
+
+=== value-sink-argument-of-a-method
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: $O.sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def direct(o):
+    o.sink(src(), 1)
+    o.sink(1, src()) #~ report
+def variable(o):
+    a = src()
+    o.sink(a, 1)
+    o.sink(1, a) #~ report
+def receiver():
+    a = src()
+    a.sink(1, 1)
+
+=== value-sink-keyword-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink(..., k=$K)
+      - pattern: $K
+--- a.py
+def direct():
+    sink(src(), k=1)
+    sink(1, k=src()) #~ report
+def variable():
+    a = src()
+    sink(a, k=1)
+    sink(1, k=a) #~ report
+    sink(1, other=a)
+
+=== value-sink-without-a-metavariable
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink(...)
+      - pattern: $X.name
+--- a.py
+def f(b):
+    a = src()
+    sink(a.name, b) #~ report
+    sink(b.name, a)
+    sink(a.other, b.name)
+    sink(src().name) #~ report
+
+=== value-sink-literal
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink(...)
+      - pattern: '"k"'
+--- a.py
+def f():
+    a = src()
+    sink("k", a)
+    sink(a, "j")
+
+=== value-sink-call-pattern-checks-its-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: use(...)
+      - pattern: getter(...)
+--- a.py
+def f():
+    a = src()
+    use(getter(a)) #~ report
+    use(getter(src())) #~ report
+    use(getter(2), a)
+
+=== value-sink-whole-statement
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: |
+          with lock():
+              ...
+      - pattern: $C
+--- a.py
+def f():
+    a = src()
+    with lock(): #~ clean, gap no-issue: a bare metavariable also matches the statement around it
+        run(a) #~ report
+        x = run(a) #~ report
+        run(1)
+    run(a)
+
+=== value-sink-statement-as-a-whole
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: |
+          with lock():
+              $C
+      - pattern: $C
+--- a.py
+def f():
+    a = src()
+    with lock():
+        run(a) #~ report
+
+=== value-sink-not-exact
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - exact: false
+    patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f():
+    a = src()
+    sink(1, a) #~ report
+    sink(a, 1)
+    sink(1, src()) #~ report
+    sink(src(), 1)
+    sink(1, [a]) #~ report
+
+=== value-source-parameter
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: |
+          def f($P):
+              ...
+      - pattern: $P
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(p):
+    sink(p) #~ report
+def g(q):
+    sink(q)
+
+=== value-source-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: get($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def variable(a, b):
+    get(a, b)
+    sink(a)
+    sink(b)
+def result(c):
+    x = get(1, read(c))
+    sink(x) #~ report
+    y = get(read(c), 1)
+    sink(c)
+
+=== value-sanitizer-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - exact: false
+    patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f():
+    a = src()
+    sink(clean(1, a))
+    sink(clean(a, 1)) #~ report
+    sink(a) #~ report
+def nested():
+    sink(clean(1, wrap(src())))
+    sink(clean(wrap(src()), 1)) #~ report
+def direct():
+    sink(clean(1, src()))
+    sink(clean(src(), 1)) #~ report
+
+=== value-sanitizer-second-argument-exact
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - exact: true
+    patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f():
+    a = src()
+    sink(clean(1, a))
+    sink(clean(a, 1)) #~ report
+    sink(a) #~ report
+def nested():
+    sink(clean(1, wrap(src())))
+    sink(clean(wrap(src()), 1)) #~ report
+def direct():
+    sink(clean(1, src())) #~ clean, gap no-issue: an exact sanitizer does not clean a source that is itself what it matches
+    sink(clean(src(), 1)) #~ report
+
+=== value-index-in-a-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(b, c):
+    a = src()
+    sink(1, b[a]) #~ report
+    sink(b[a], 1)
+    sink(1, b[wrap(a)]) #~ report
+    sink(1, b[constant(a)])
+    sink(1, c[b[a]]) #~ report
+    sink(1, b[a].name) #~ report
+    sink(1, [b[a], 2]) #~ report
+    sink(1, f"{b[a]}") #~ report
+    sink(1, b[a:])
+def value_read_with_it(b):
+    y = b[src()]
+    sink(1, y)
+def constant(x):
+    return 1
+
+=== value-index-in-an-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(b):
+    a = src()
+    sink(b[a]) #~ report, gap #27
+    sink(b[1])
+    sink(b[wrap(a)]) #~ report, gap #27
+    sink(clean(b[a]))
+    sink(b[clean(a)])
+    sink(constant(b[a]))
+    log(b[a])
+def constant(x):
+    return 1
+
+=== value-index-in-the-element-matched
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $T[$I]
+--- a.py
+def f(b):
+    a = src()
+    y = b[a] #~ report
+    y = b[1]
+    g(b[wrap(a)]) #~ report
+    g(b[constant(a)])
+def constant(x):
+    return 1
+
+=== value-index-focused
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: sink($T[$I])
+      - focus-metavariable: $I
+--- a.py
+def f(b):
+    a = src()
+    sink(b[a]) #~ report
+    sink(a[1])
+    sink(b[wrap(a)]) #~ report
+
+=== value-made-of-other-values
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(b):
+    a = src()
+    sink(1, [b[x] for x in a]) #~ report
+    sink(1, [b[x] for x in c])
+    sink(1, {k: b[k] for k in a}) #~ report
+
+=== value-index-deeper-in-the-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(b):
+    a = src()
+    sink(1, second(a, b[a])) #~ report
+    sink(1, {"k": b[a]}["k"]) #~ report
+    sink(1, clean(b[a]))
+    sink(1, second(clean(b[a]), 2))
+    sink(1, b[clean(a)])
+    sink(second(a, b[a]), 1)
+def second(q, r):
+    return r
+
+=== rule-chain-behind-an-open-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: '"$S" + ...'
+--- a.py
+def f(a, b):
+    x = src()
+    q("select " + x) #~ report
+    q("select " + x + a) #~ report
+    q("select " + a + x) #~ report
+    q("select " + a + b + x + ";") #~ report
+    q("select " + a + b)
+    q(a + " select " + x)
+
+=== rule-further-operands-between-two
+--- rule
+pattern: a + ... + c
+--- a.py
+def f(a, b, c, d):
+    g(a + b + c) #~ report
+    g(a + d + b + c) #~ report
+    g(a + c)
+    g(a + b)
+    g(b + a + c)
+
+=== rule-index-of-a-value-without-a-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(u, w):
+    i = src()
+    sink(1, [10, 20][i]) #~ report
+    sink(1, (10, 20)[i]) #~ report
+    sink(1, {1: 2}[i]) #~ report
+    sink(1, "abc"[i]) #~ report
+    sink(1, (u or w)[i]) #~ report
+    sink(1, (u + w)[i]) #~ report
+    sink(1, [10, 20][0])
+    sink(1, [10, 20][i:])
+    a, b = [u, src()][0]
+    sink(1, a) #~ report
+    # a condition gives the value nothing, and its indexes are not checked
+    sink(1, 1 if u[i] else 2)
+    sink(1, w if not u[i] else 2)
+
+=== rule-bound-metavariable-before-an-open-operator
+--- rule
+pattern: pair($X, $X + ...)
+--- a.py
+def f(a, b, c, d):
+    pair(a, a + b + c) #~ report
+    pair(a + b, a + b + c) #~ report
+    pair(a + b, a + b + c + d) #~ report
+    pair(a + b + c, a + b + c + d) #~ report
+    pair(a + c, a + b + c + d)
+    pair(b, a + b + c)
+    pair(a + b + c + d, a + b + c)
+
+=== rule-chain-cleaned-as-a-whole
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: '"..." + ...'
+pattern-sanitizers:
+  - pattern: $P + ";"
+    exact: true
+--- a.py
+def f(a):
+    x = src()
+    q("s" + x + ";")
+    q("s" + x + a + ";")
+    q("s" + x + a) #~ report
+    q("s" + x) #~ report
+
+=== rule-bound-of-a-slice-computed-by-a-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(b):
+    a = src()
+    sink(1, b[str(a):]) #~ report, gap no-issue: a bound of a slice is not kept as an index
+    sink(1, b[len(a):3]) #~ report, gap no-issue: a bound of a slice is not kept as an index
+
+=== rule-chain-sinks-of-which-one-is-not-exact
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $F($X) + $Y
+    exact: false
+  - pattern: $A + $B + ...
+--- a.py
+def one(v):
+    return "1"
+
+def g(y, z):
+    q(one(src()) + y + z) #~ report
+
+def h(y, z):
+    q(one(src()) + y) #~ report
+
+=== rule-chain-in-a-condition-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A and $B
+  - pattern: $A or $B
+--- a.py
+def f(ready):
+    t = src()
+    if t and ready and (flag := 1): #~ report
+        pass
+    while ready and t and (flag := 1): #~ report
+        pass
+    if t or ready or (flag := 1): #~ report
+        pass
+    x = t and ready and (flag := 1) #~ report
+    if t and (flag := 1): #~ report, gap no-issue: a condition that assigns is tested part by part
+        pass
+    if ready and t:  #~ report
+        pass
+
+=== rule-index-in-the-test-of-an-or-that-assigns
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f(t, w):
+    i = src()
+    sink(1, (t[i] or (v := 1)) + 2) #~ report
+    sink(1, ((t[i] or (v := 1)) and w) + 2) #~ report
+    sink(1, t[i] or (v := 1)) #~ report
+    sink(1, 1 if (t[i] or (v := 1)) else 2)
+    sink(1, 1 if t[i] > 0 else 2)
+
+=== rule-metavariable-as-fstring-text
+--- rule
+patterns:
+  - pattern: f"$SQL{...}..."
+  - metavariable-regex:
+      metavariable: $SQL
+      regex: '(?i)\s*(select|delete)\b'
+--- a.py
+a = f"SELECT * FROM t WHERE a = {x}" #~ report
+b = f"  delete from t where a = {x} and b = {y}" #~ report
+c = f"""SELECT * FROM t WHERE a = {x}""" #~ report
+d = rF'select {x}' #~ report
+e = f"UPDATE t SET a = {x}"
+f = f"{x} SELECT"
+g = "SELECT * FROM t"
+h = f"SELECT 1"
+i = "SELECT %s" % x
+
+=== rule-metavariable-as-fstring-text-after-a-placeholder
+--- rule
+patterns:
+  - pattern: f"...{$X}$A"
+  - metavariable-regex:
+      metavariable: $A
+      regex: '/admin$'
+--- a.py
+a = f"{host}/admin" #~ report
+b = f"http://{host}:{port}/admin" #~ report
+c = f"{host}/admin/{x}"
+d = f"/admin{x}"
+
+=== rule-string-metavariable-matches-fstring-texts
+--- rule
+patterns:
+  - pattern: '"$URL"'
+  - metavariable-regex:
+      metavariable: $URL
+      regex: '^http://'
+--- a.py
+a = "http://a.example" #~ report
+b = f"http://{host}/x" #~ report
+c = f"{scheme}http://{host}" #~ report
+d = f"https://{host}"
+e = f"{host}"
+g = b"ftp://{host}"
+
+=== rule-metavariable-as-fstring-text-twice
+--- rule
+pattern: f(f"$K{...}...", "$K")
+--- a.py
+f(f"id-{x}", "id-") #~ report
+f(f"id-{x}", "key-")
+f("id-", "id-")
+
+=== rule-metavariable-as-fstring-text-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - patterns:
+      - pattern: f"$SQL{...}..."
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: '(?i)select\b'
+--- a.py
+def f():
+    q = src()
+    a = f"SELECT * FROM t WHERE a = {q}" #~ report
+    b = f"SELECT * FROM t WHERE a = {1}"
+    c = f"{q}"
+    d = f"DROP TABLE {q}"
+    run(a)
+
+=== rule-metavariable-as-fstring-text-in-pattern-not
+--- rule
+patterns:
+  - pattern: log(f"...")
+  - pattern-not: log(f"$A{...}...")
+--- a.py
+log(f"{x}") #~ report
+log(f"plain") #~ report
+log(f"user {x}")
+log("user")
+
+=== rule-fstring-text-of-strings-written-one-after-another
+--- rule
+patterns:
+  - pattern: f"$SQL{...}..."
+  - metavariable-regex:
+      metavariable: $SQL
+      regex: '(?i)(select\b|.*\bwhere\b)'
+--- a.py
+a = ("SELECT * " #~ report
+     f"FROM t WHERE a = {x}")
+b = ("DELETE FROM t " #~ report
+     "WHERE "
+     f"a = {x}")
+c = ("DELETE FROM t "
+     f"ORDER BY {x}")
+
+=== rule-string-metavariable-as-source-on-fstring-text
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: '"$A"'
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^token='
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(name):
+    sink(f"token={name}") #~ report
+    sink(f"user={name}")
+
+=== rule-metavariable-as-fstring-text-sanitizer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - patterns:
+      - pattern: f"$A{$X}"
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^id-'
+--- a.py
+def f():
+    q = src()
+    sink(f"id-{q}")
+    sink(f"name-{q}") #~ report
+
+=== rule-metavariable-as-fstring-text-focus
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: f"$A{$X}..."
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^token='
+      - focus-metavariable: $A
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(x):
+    a = f"token={x}"
+    b = f"user={x}"
+    sink(a) #~ report
+    sink(b)

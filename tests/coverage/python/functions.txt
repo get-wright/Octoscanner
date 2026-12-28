@@ -1,0 +1,1259 @@
+Calls, arguments, generators, coroutines, decorators and inner functions.
+
+=== recursion
+def f(n, x):
+    if n == 0:
+        sink(x) #~ report
+        return x
+    return f(n - 1, x)
+def main():
+    sink(f(3, src())) #~ report
+
+=== positional-only-parameter
+def f(a, /, b):
+    sink(a) #~ report
+def main():
+    f(src(), "ok")
+
+=== keyword-only-parameter
+def f(a, *, k):
+    sink(k) #~ report
+    sink(a)
+def main():
+    f("ok", k=src())
+
+=== keywords-out-of-order
+def f(a, b):
+    sink(a) #~ report
+    sink(b)
+def main():
+    f(b="ok", a=src())
+
+=== default-value-is-tainted
+D = src()
+def f(x=D):
+    sink(x) #~ report, gap #47
+def main():
+    f()
+
+=== value-and-error-pair
+def v(x):
+    if not x:
+        return None, "err"
+    return x, None
+def main():
+    a, err = v(src())
+    if err:
+        return
+    sink(a) #~ report
+
+=== call-with-star-tuple
+def f(a, b):
+    sink(b) #~ report, gap #30
+    sink(a) #~ clean, gap #30
+def main():
+    t = ("ok", src())
+    f(*t)
+
+=== call-with-star-star-dict
+def f(a=None, b=None):
+    sink(b) #~ report, gap #30
+    sink(a) #~ clean, gap #30
+def main():
+    d = {"b": src()}
+    f(**d)
+
+=== varargs-parameter
+def f(*args):
+    sink(args[0]) #~ report
+def g(*args):
+    for a in args:
+        sink(a) #~ report, gap #30
+def main():
+    f(src())
+    g("ok", src())
+
+=== varargs-joined
+def f(*parts):
+    return "/".join(parts)
+def main():
+    sink(f("a", src())) #~ report, gap #30
+    sink(f(src(), "a")) #~ report
+
+=== varargs-log-wrapper
+def log(fmt, *args):
+    sink(fmt % args) #~ report
+def main():
+    log("%s %s", "a", src())
+    log("%s", src())
+
+=== kwargs-read-by-key
+def f(**kw):
+    sink(kw["x"]) #~ report, gap #30
+    sink(kw.get("x")) #~ report, gap #30
+def main():
+    f(x=src())
+
+=== varargs-and-kwargs-forwarded
+def g(a, b=None):
+    sink(a) #~ report
+    sink(b) #~ report, gap #30
+def f(*args, **kwargs):
+    return g(*args, **kwargs)
+def main():
+    f("ok", b=src())
+    f(src())
+
+=== kwargs-ignored-is-clean
+def f(a, **kw):
+    return a
+def main():
+    sink(f("ok", b=src()))
+
+=== generator-in-for
+def g():
+    yield src()
+def main():
+    for v in g():
+        sink(v) #~ report, gap #31
+
+=== generator-argument-yielded
+def g(xs):
+    for x in xs:
+        yield x + "!"
+def main():
+    for v in g([src()]):
+        sink(v) #~ report, gap #31
+    sink(list(g([src()]))[0]) #~ report, gap #31
+    sink("".join(g([src()]))) #~ report, gap #31
+
+=== generator-next
+def g():
+    yield src()
+def main():
+    sink(next(g())) #~ report, gap #31
+
+=== generator-yield-from
+def g():
+    yield src()
+def h():
+    yield from g()
+def main():
+    for v in h():
+        sink(v) #~ report, gap #31
+
+=== generator-yield-from-result
+def g():
+    yield 1
+    return src()
+def h():
+    r = yield from g()
+    sink(r) #~ report
+def main():
+    list(h())
+
+=== generator-send
+def g():
+    x = yield
+    sink(x) #~ report, gap #31
+    yield
+def main():
+    i = g()
+    next(i)
+    i.send(src())
+
+=== generator-method
+class A:
+    def items(self):
+        yield src()
+    def go(self):
+        for i in self.items():
+            sink(i) #~ report, gap #31
+def main():
+    A().go()
+
+=== generator-body-sinks
+def g(x):
+    sink(x) #~ report
+    yield 1
+def main():
+    for _ in g(src()):
+        pass
+
+=== generator-yields-constant-is-clean
+def g(x):
+    yield "ok"
+def main():
+    for v in g(src()):
+        sink(v)
+
+=== contextmanager-yields-source
+import contextlib
+@contextlib.contextmanager
+def cm():
+    yield src()
+def main():
+    with cm() as v:
+        sink(v) #~ report, gap #31
+
+=== async-contextmanager
+from contextlib import asynccontextmanager
+@asynccontextmanager
+async def cm(x):
+    yield x
+async def main():
+    async with cm(src()) as v:
+        sink(v) #~ report, gap #31
+
+=== await-returns-taint
+async def g():
+    return src()
+async def main():
+    sink(await g()) #~ report
+
+=== await-passes-argument
+async def g(x):
+    sink(x) #~ report
+async def main():
+    await g(src())
+
+=== async-generator
+async def g():
+    yield src()
+async def main():
+    async for v in g():
+        sink(v) #~ report, gap #31
+
+=== gather-results
+import asyncio
+async def g(x):
+    return x
+async def main():
+    a, b = await asyncio.gather(g(src()), g("ok"))
+    sink(a) #~ report
+
+=== create-task
+import asyncio
+async def g(x):
+    sink(x) #~ report
+async def main():
+    t = asyncio.create_task(g(src()))
+    await t
+
+=== run-in-thread
+import asyncio
+def f(x):
+    sink(x) #~ report, gap #18
+    return x
+async def main():
+    r = await asyncio.to_thread(f, src())
+    sink(r) #~ report
+    r = await asyncio.get_running_loop().run_in_executor(None, f, src())
+    sink(r) #~ report
+
+=== executor-submit
+from concurrent.futures import ThreadPoolExecutor
+def f(x):
+    sink(x) #~ report, gap #18
+def g(x):
+    return x
+def main():
+    with ThreadPoolExecutor() as e:
+        e.submit(f, src()).result()
+        sink(e.submit(g, src()).result()) #~ report
+
+=== partial
+import functools
+def f(a, b):
+    sink(a) #~ report, gap #18
+    sink(b) #~ report, gap #18
+def main():
+    p = functools.partial(f, src())
+    p("ok")
+    q = functools.partial(f, "ok")
+    q(src())
+
+=== map-calls-sinking-function
+def f(x):
+    sink(x) #~ report, gap #18
+def main():
+    list(map(f, [src()]))
+
+=== map-filter-sorted
+def f(x):
+    return x
+def main():
+    sink(list(map(f, [src()]))[0]) #~ report
+    for x in map(str, [src()]):
+        sink(x) #~ report
+    for x in filter(None, [src()]):
+        sink(x) #~ report
+    for x in sorted([src()]):
+        sink(x) #~ report
+    for x in reversed([src()]):
+        sink(x) #~ report
+    for x in map(lambda q: q + "a", [src()]):
+        sink(x) #~ report
+    sink(max([src()])) #~ report
+    sink(tuple([src()])[0]) #~ report
+    sink(next(iter([src()]))) #~ report
+
+=== decorator-plain
+import functools
+def deco(f):
+    @functools.wraps(f)
+    def w(*a, **k):
+        return f(*a, **k)
+    return w
+@deco
+def h(x):
+    sink(x) #~ report
+@deco
+def g():
+    return src()
+def main():
+    h(src())
+    sink(g()) #~ report
+
+=== decorator-injects-source
+def deco(f):
+    def w():
+        return f(src())
+    return w
+@deco
+def h(x):
+    sink(x) #~ report, gap no-issue: what a decorator does to the arguments
+def main():
+    h()
+
+=== decorator-sinks-argument
+def deco(f):
+    def w(x):
+        sink(x) #~ report, gap no-issue: what a decorator does to the arguments
+        return f(x)
+    return w
+@deco
+def h(x):
+    return x
+def main():
+    h(src())
+
+=== decorator-argument-call
+def d(x):
+    sink(x) #~ report, gap no-issue: calls in class bodies and decorator arguments
+    return lambda f: f
+@d(src())
+def g():
+    pass
+def main():
+    pass
+
+=== inner-function-called
+def main():
+    def g(x):
+        return x
+    def h(x):
+        sink(x) #~ report
+    sink(g(src())) #~ report
+    h(src())
+
+=== lambda-called
+def main():
+    f = lambda x: x + "a"
+    sink(f(src())) #~ report
+    g = lambda x: sink(x) #~ report
+    g(src())
+
+=== inner-function-with-nonlocal
+def main():
+    n = 0
+    def f(x):
+        nonlocal n
+        n += 1
+        sink(x) #~ report
+    f(src())
+
+=== inner-function-default-argument
+def main():
+    s = src()
+    def g(x=s):
+        sink(x) #~ report
+    g()
+
+=== inner-function-returned
+def mk():
+    def inner(x):
+        sink(x) #~ report, gap no-issue: functions and methods called through a variable
+    return inner
+def main():
+    mk()(src())
+    f = mk()
+    f(src())
+
+=== function-in-variable
+def f(x):
+    sink(x) #~ report
+def main():
+    g = f
+    g(src())
+
+=== bound-method-in-variable
+class A:
+    def cb(self, v):
+        sink(v) #~ report
+    def go(self, v):
+        f = self.cb
+        f(v)
+def main():
+    A().go(src())
+
+=== function-passed-as-argument
+def f(x):
+    sink(x) #~ report, gap not-planned: functions kept in tables, fields or parameters
+def ap(fn, x):
+    fn(x)
+def main():
+    ap(f, src())
+
+=== function-in-dict
+def go(p): sink(p) #~ report, gap not-planned: functions kept in tables, fields or parameters
+def no(p): sink("x")
+T = {"a": go, "b": no}
+def main():
+    T["a"](src())
+    T["b"]("ok")
+
+=== function-in-field
+def go(p): sink(p) #~ report, gap not-planned: functions kept in tables, fields or parameters
+class C:
+    run = None
+    def __init__(self, f): self.f = f
+    def call(self): self.f(src())
+def main():
+    C(go).call()
+
+=== function-defined-per-branch
+import sys
+if sys.version_info[0] == 3:
+    def f(x):
+        sink(x) #~ report, gap no-issue: a name defined or imported in two branches
+else:
+    def f(x):
+        pass
+def main():
+    f(src())
+
+=== function-with-global-statement
+N = 0
+def f(x):
+    global N
+    N += 1
+    sink(x) #~ report
+def g(x):
+    global N
+    N += 1
+    return x
+def main():
+    f(src())
+    sink(g(src())) #~ report
+
+=== function-with-global-statement-keeps-what-it-is-given
+S = []
+def ext(x):
+    import json
+    return json.dumps(x)
+def f(x):
+    global S
+    S = [x]
+    return ext(x)
+def g(x):
+    global S
+    S = "ok"
+    return "ok"
+def main():
+    sink(f(src())) #~ report
+    sink(g(src()))
+
+=== method-with-global-statement
+N = 0
+class A:
+    def __init__(self, v):
+        global N
+        N += 1
+        self.v = v
+        self.w = "ok"
+    def get(self):
+        global N
+        N += 1
+        return self.v
+    @staticmethod
+    def show(x):
+        global N
+        N += 1
+        sink(x) #~ report
+def main():
+    a = A(src())
+    sink(a.get()) #~ report
+    A.show(src())
+
+=== method-on-result-named-like-function
+def ext():
+    import types
+    return types.SimpleNamespace(get=lambda x: x)
+def get(q):
+    return "fixed"
+def main():
+    r = ext().get(src())
+    sink(r) #~ report
+
+=== method-on-result-named-like-sinking-function
+class E:
+    def run(self, x):
+        return x
+def mk():
+    return E()
+def run(q):
+    sink(q) 
+def main():
+    mk().run(src())
+    run("ok")
+
+=== method-on-any-expression-named-like-function
+def upper(q):
+    return "fixed"
+def strip(q):
+    sink(q)
+def main():
+    s = src()
+    sink("a".join([s]).upper()) #~ report
+    sink((s + "a").upper()) #~ report
+    sink([s][0].upper()) #~ report
+    sink(f"{s}".upper()) #~ report
+    sink((s if s else "a").upper()) #~ report
+    (s + "a").strip()
+    f"{s}".strip()
+    strip("ok")
+
+=== method-on-new-object-named-like-function
+class E:
+    def run(self, x):
+        sink(x) #~ report
+        return "ok"
+def run(q):
+    sink(q)
+def main():
+    sink(E().run(src()))
+    run("ok")
+
+=== join-named-like-imported-function
+--- a.py
+import os.path as osp
+from b import join
+def main():
+    r = ",".join([src()])
+    sink(r) #~ report
+    sink("".strip().join([src()])) #~ report
+--- b.py
+def join(x):
+    return "a"
+
+=== local-hides-module-function
+def handler(q):
+    return "x"
+def main():
+    handler = str
+    sink(handler(src())) #~ report
+
+=== every-kind-of-local-hides-module-function
+class CM:
+    def __enter__(self): return str
+    def __exit__(self, *e): pass
+def handler(q):
+    sink(q)
+    return "x"
+def by_parameter(handler, x):
+    return handler(x)
+def by_loop(x):
+    for handler in [str]:
+        return handler(x)
+def by_with(x):
+    with CM() as handler:
+        return handler(x)
+def by_walrus(x):
+    if (handler := str):
+        return handler(x)
+def by_star(x):
+    a, *handler = 1, str
+    handler, = handler
+    return handler(x)
+def by_comprehension(x):
+    return [handler(x) for handler in [str]][0]
+def by_later_assignment(x):
+    try:
+        return handler(x)
+    except UnboundLocalError:
+        return "ok"
+    handler = str
+def by_enclosing(x):
+    handler = str
+    def inner():
+        return handler(x)
+    return inner()
+def main():
+    sink(by_parameter(str, src())) #~ report
+    sink(by_loop(src())) #~ report
+    sink(by_with(src())) #~ report
+    sink(by_walrus(src())) #~ report
+    sink(by_star(src())) #~ report
+    sink(by_comprehension(src())) #~ report
+    sink(by_later_assignment("ok"))
+    sink(by_enclosing(src())) #~ report
+    handler("ok")
+
+=== local-does-not-hide-module-function-elsewhere
+def handler(q):
+    return "x"
+def show(q):
+    sink(q) #~ report
+class A:
+    show = str
+    def run(self, x):
+        show(x)
+def f():
+    global handler
+    return handler(src())
+def main():
+    def other():
+        handler = str
+        return handler("a")
+    other()
+    sink(handler(src()))
+    A().run(src())
+    sink(f())
+
+=== local-hides-class
+class A:
+    def __init__(self, x): self.x = "ok"
+    def get(self): return "ok"
+def other(x):
+    import types
+    return types.SimpleNamespace(x=x, get=lambda: x)
+def main():
+    A = other
+    a = A(src())
+    sink(a.x) #~ report
+    sink(a.get()) #~ report
+    sink(A(src()).get()) #~ report
+def clean():
+    a = A(src())
+    sink(a.x)
+    sink(a.get())
+    sink(A(src()).get())
+clean()
+
+=== parameter-with-a-function-as-default
+def show(x):
+    sink(x) #~ report
+class A:
+    def __init__(self, x): self.x = x
+    def run(self, y):
+        sink(y) #~ report
+def quiet(x): pass
+def same(x, show=show):
+    show(x)
+def other(x, f=quiet, *, make=A):
+    f(x)
+    a = make(x)
+    sink(a.x) #~ report
+    make("ok").run(x)
+def inner(x, show=show):
+    def g(): show(x)
+    g()
+def main():
+    same(src())
+    other(src())
+    inner(src())
+    other("ok", str)
+
+=== default-value-is-a-name-of-the-code-around
+def h(x):
+    return x
+def f(g=h):
+    def h(x):
+        sink(x)
+    sink(g(src())) #~ report
+    h("ok")
+def main():
+    f()
+
+=== parameter-with-a-class-as-default-may-be-another
+import types
+class A:
+    def m(self, x):
+        sink(x) #~ report
+        return "ok"
+def f(cls=A):
+    a = cls()
+    b = a
+    sink(b.m(src())) #~ report
+def main():
+    f()
+    f(lambda: types.SimpleNamespace(m=str))
+
+=== local-class-hides-module-function
+def handler(q):
+    sink(q)
+def main():
+    class handler:
+        def __init__(self, q): self.q = q
+    handler(src())
+def other():
+    handler("ok")
+main()
+other()
+
+=== class-body-sees-module-function
+def show(x):
+    sink(x) #~ report
+    return x
+def main():
+    class A:
+        show = show(src())
+
+=== default-value-that-is-replaced
+def show(q):
+    sink(q)
+def f(x, g=show):
+    g = str
+    return g(x)
+def main():
+    sink(f(src())) #~ report
+    show("ok")
+
+=== annotation-does-not-hide-class
+class A:
+    def run(self, x):
+        sink(x) #~ report
+def main():
+    a: A = A()
+    a.run(src())
+    b: A
+    A().run("ok")
+
+
+=== method-named-like-inner-function
+def main():
+    def strip(x):
+        return "n"
+    sink(src().strip()) #~ report
+    sink(str(src()).strip()) #~ report
+
+=== method-named-like-module-function
+def save(x):
+    sink(x)
+class A:
+    def save(self, x):
+        return x
+    def go(self, x):
+        self.save(x)
+def main():
+    A().go(src())
+    save("ok")
+
+=== lambda-with-any-number-of-arguments
+g = lambda *a: "".join(a)
+h = lambda **k: k["b"]
+sink(g("a", "b", src())) #~ report
+sink(h(b=src())) #~ report
+sink(g("a", "b"))
+sink(h(b="ok"))
+
+=== lambda-of-another-module
+--- m.py
+g = lambda: src()
+h = lambda x: x
+--- a.py
+import m
+from m import g
+sink(g()) #~ report
+sink(m.g()) #~ report
+sink(m.h("ok"))
+sink(m.h(src())) #~ report
+
+=== nonlocal-function-uses-argument-as-key
+class Same(dict):
+    def __missing__(self, key):
+        return key
+def f(t):
+    n = 0
+    def look(s):
+        nonlocal n
+        n += 1
+        return t[s]
+    def keep(s):
+        nonlocal n
+        n += 1
+        m = {}
+        m[s] = 1
+        return m
+    sink(look(src())) #~ report
+    sink(look("ok"))
+    sink(keep(src())) #~ report
+    sink(keep("ok"))
+f(Same())
+
+=== object-of-default-class-in-inner-function
+class Default:
+    def convert(self, x):
+        return "ok"
+class Override:
+    def convert(self, x):
+        return x
+def run(factory=Default):
+    obj = factory()
+    def inner():
+        sink(obj.convert(src())) #~ report
+    inner()
+def main():
+    run()
+    run(Override)
+
+=== default-value-until-it-is-replaced
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def before(x, call=show):
+    call(x)
+    call = quiet
+def main():
+    before(src())
+    quiet("ok")
+
+=== default-value-after-it-is-replaced
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def after(x, call=show):
+    call("ok")
+    call = quiet
+    call(x)
+def both(x, flag, call=show):
+    if flag:
+        call = quiet
+    else:
+        call = quiet
+    call(x)
+def main():
+    after(src())
+    both(src(), True)
+    both(src(), False)
+
+=== default-value-replaced-on-one-path
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, flag, call=show):
+    if flag:
+        call = quiet
+    call(x)
+def main():
+    run(src(), False)
+    run(src(), True)
+
+=== default-value-replaced-at-end-of-loop
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    for _ in range(2):
+        call(x)
+        call = quiet
+def main():
+    run(src())
+
+=== default-value-called-by-inner-function
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    def inner():
+        call(x)
+    inner()
+    call = quiet
+    inner()
+def main():
+    run(src())
+
+=== default-value-that-is-a-parameter-with-a-default
+def show(x):
+    sink(x) #~ report
+def run(call=show):
+    def inner(x, call=call):
+        def innermost(x, other=call):
+            other(x)
+        innermost(x)
+    inner(src())
+def main():
+    run()
+
+=== object-in-parameter-with-a-default-class
+class A:
+    def go(self, x):
+        sink(x) #~ report
+class B:
+    @staticmethod
+    def go(x):
+        return "ok"
+def run(x, flag, h=B):
+    if flag:
+        h = A()
+    h.go(x)
+def main():
+    run(src(), True)
+    run(src(), False)
+
+=== default-value-replaced-before-inner-function
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def by_capture(x, call=show):
+    call("ok")
+    call = quiet
+    def inner():
+        call(x)
+    inner()
+def by_default(x, call=show):
+    call = quiet
+    def inner(x, call=call):
+        call(x)
+    inner(x)
+def by_nonlocal(x, flag, call=show):
+    def inner():
+        nonlocal call
+        call = quiet
+        if flag:
+            call(x)
+    inner()
+def by_condition(x, flag, call=show):
+    if flag and (call := quiet):
+        call(x)
+def main():
+    by_capture(src())
+    by_default(src())
+    by_nonlocal(src(), True)
+    by_condition(src(), True)
+    sink(src()) #~ report
+
+=== default-value-after-loop-that-may-not-run
+def show(x):
+    sink(x) #~ report
+def run(x, others, call=show):
+    for call in others:
+        pass
+    call(x)
+def main():
+    run(src(), [])
+
+=== default-value-replaced-by-inner-function-on-one-path
+def show(x):
+    sink(x) #~ report
+def by_def(x, flag, call=show):
+    if flag:
+        def call(y):
+            sink(y) #~ report
+    call(x)
+def by_lambda(x, flag, other=show):
+    if flag:
+        other = lambda y: "ok"
+    other(x)
+def main():
+    by_def(src(), True)
+    by_def(src(), False)
+    by_lambda(src(), False)
+
+=== default-value-replaced-by-inner-function
+def show(x):
+    sink(x)
+def run(x, call=show):
+    call("ok")
+    def call(y):
+        sink(y) #~ report
+    call(x)
+def main():
+    run(src())
+
+=== default-value-that-may-be-given-back
+def show(x):
+    sink(x) #~ report
+def same(f):
+    return f
+def run(x, call=show):
+    call = same(call)
+    call(x)
+def main():
+    run(src())
+
+=== default-value-that-is-deleted-or-replaced-in-finally
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def by_del(x, call=show):
+    call("ok")
+    del call
+    call = quiet
+    call(x)
+def by_finally(x, call=show):
+    try:
+        call("ok")
+    finally:
+        call = quiet
+    call(x)
+def main():
+    by_del(src())
+    by_finally(src())
+    sink(src()) #~ report
+
+=== default-value-with-nonlocal-two-functions-further-in
+def show(x):
+    sink(x) #~ report
+def run(x, call=show):
+    def outer():
+        def inner():
+            nonlocal call
+            call(x)
+            call = str
+        inner()
+    outer()
+def main():
+    run(src())
+
+=== default-value-replaced-by-loop-over-literal
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    call("ok")
+    for call in [quiet]:
+        pass
+    call(x)
+def main():
+    run(src())
+    sink(src()) #~ report
+
+=== default-value-after-a-comment-or-a-backslash
+def show(x):
+    sink(x) #~ report
+def after_comment(x, call  # note
+                  = show):
+    call(x)
+def after_backslash(x, call \
+                    = show):
+    call(x)
+def main():
+    after_comment(src())
+    after_backslash(src())
+
+=== variable-that-holds-a-function
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def three(x):
+    sink(x) #~ report
+def four(x):
+    sink(x) #~ report
+def five(x):
+    sink(x) #~ report
+def six(x):
+    sink(x) #~ report
+def seven(x):
+    sink(x) #~ report
+def clean(x):
+    sink(x)
+def either(flag):
+    call = one if flag else two
+    call(src())
+def copied():
+    first = three
+    second = first
+    second(src())
+def replaced():
+    call = clean
+    call("ok")
+    call = four
+    call(src())
+    call = str
+    call(src())
+def on_one_path(flag):
+    call = five
+    if flag:
+        call = six
+    call(src())
+def in_a_loop():
+    for call in [seven, str]:
+        call(src())
+def nothing(call=None):
+    call = None
+    if call:
+        call(src())
+def main():
+    clean("ok")
+    either(True)
+    either(False)
+    copied()
+    replaced()
+    on_one_path(True)
+    on_one_path(False)
+    in_a_loop()
+    nothing()
+
+=== variable-of-an-outer-function-that-holds-a-function
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def three(x):
+    sink(x) #~ report
+def outer(call=None):
+    call = call or one
+    def inner():
+        call(src())
+    inner()
+def changes():
+    call = str
+    def change():
+        nonlocal call
+        call = two
+    change()
+    call(src())
+current = str
+def set_current():
+    global current
+    current = three
+def main():
+    outer()
+    changes()
+    set_current()
+    current(src())
+
+=== parameter-that-may-be-replaced-by-a-function
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def wrap(f):
+    return f
+def three(x):
+    sink(x) #~ report
+def with_or(call=None):
+    call = call or one
+    call(src())
+def with_if(call=None):
+    if call is None:
+        call = two
+    call(src())
+def wrapped():
+    call = three
+    call = wrap(call)
+    call(src())
+def main():
+    with_or()
+    with_if()
+    wrapped()
+
+=== parameter-rebound-after-write
+def walk(node):
+    while node:
+        node.v = src()
+        node = node.next
+
+def rebuilt(node):
+    node = Node()
+    node.v = src()
+    node = Node()
+
+class Node:
+    def __init__(self):
+        self.v = "ok"
+        self.w = "ok"
+        self.next = None
+
+def main():
+    a, b = Node(), Node()
+    walk(a)
+    rebuilt(b)
+    sink(a.v) #~ report
+    sink(a.w)
+    sink(b.v)
+
+=== function-in-an-assignment-expression
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def main(call=None):
+    if (first := one):
+        first(src())
+    (call := call or two)(src())
+    call(src())
+main()
+
+=== variable-after-a-with-that-swallows-an-exception
+from contextlib import suppress
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def may():
+    raise ValueError()
+def assigned():
+    call = one
+    with suppress(ValueError):
+        may()
+        call = quiet
+    call(src())
+def in_the_body():
+    call = quiet
+    with suppress(ValueError):
+        call = two
+        may()
+        call = quiet
+    call(src())
+def main():
+    assigned()
+    in_the_body()
+
+=== variable-assigned-before-a-with
+from contextlib import suppress
+def one(x):
+    sink(x)
+def quiet(x):
+    pass
+def may():
+    raise ValueError()
+def main():
+    one("ok")
+    call = one
+    call("ok")
+    call = quiet
+    with suppress(ValueError):
+        may()
+    call(src())
+    with open("/dev/null") as file:
+        text = file.read()
+        call = str
+    call(src())
+    call = one
+    with suppress(ValueError):
+        call = quiet
+    call(src())

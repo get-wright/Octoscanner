@@ -1,0 +1,201 @@
+Variables that a lambda takes from the function around it.
+
+=== captured-by-reference
+int main() {
+    std::string x = src();
+    auto g = [&] { sink(x); }; //~ report
+    g();
+}
+
+=== captured-by-value
+int main() {
+    std::string x = src();
+    auto g = [=] { sink(x); }; //~ report
+    g();
+}
+
+=== captured-by-value-then-cleaned-outside
+int main() {
+    std::string x = src();
+    auto g = [x] { sink(x); }; //~ report
+    x = "ok";
+    g();
+}
+
+=== captured-by-reference-and-set-later
+int main() {
+    std::string x = "ok";
+    auto g = [&x] { sink(x); }; //~ report
+    x = src();
+    g();
+}
+
+=== captured-under-a-new-name
+int main() {
+    std::string x = src();
+    auto g = [y = x] { sink(y); }; //~ report
+    g();
+}
+
+=== captured-variable-written-inside
+int main() {
+    std::string x;
+    auto g = [&] { x = src(); };
+    g();
+    sink(x); //~ report
+}
+
+=== captured-this
+struct A {
+    std::string v;
+    void go() {
+        auto g = [this] { sink(v); }; //~ report
+        g();
+    }
+};
+int main() {
+    A a;
+    a.v = src();
+    a.go();
+}
+
+=== captured-by-lambda-given-to-algorithm
+#include <algorithm>
+#include <vector>
+int main() {
+    std::string x = src();
+    std::vector<int> v = {1};
+    std::for_each(v.begin(), v.end(), [&](int) { sink(x); }); //~ report
+}
+
+=== captured-two-levels-up
+int main() {
+    std::string x = src();
+    auto g = [&] {
+        auto h = [&] { sink(x); }; //~ report
+        h();
+    };
+    g();
+}
+
+=== captured-by-value-before-the-source-is-clean
+int main() {
+    std::string x = "ok";
+    auto g = [x] { sink(x); };
+    x = src();
+    g();
+}
+
+=== captured-name-hidden-by-parameter-is-clean
+int main() {
+    std::string x = src();
+    auto g = [](std::string x) { sink(x); };
+    g("ok");
+}
+
+=== captured-cleaned-before-is-clean
+int main() {
+    std::string x = src();
+    x = "ok";
+    auto g = [&] { sink(x); };
+    g();
+}
+
+=== captured-other-variable-is-clean
+int main() {
+    std::string x = src();
+    std::string y = "ok";
+    auto g = [&] { sink(y); };
+    g();
+}
+
+=== captured-pointer-given-to-function
+#include <memory>
+struct T {
+    std::string v, w;
+};
+void fill(std::shared_ptr<T> t) { t->v = src(); }
+int main() {
+    std::shared_ptr<T> p = std::make_shared<T>();
+    auto g = [p] { fill(p); };
+    g();
+    sink(p->v); //~ report
+    sink(p->w);
+}
+
+=== captured-pointer-of-named-type
+using P = char *;
+void f(P p) {
+    auto g = [p] { strcpy(p, src()); };
+    g();
+    sink(p); //~ report
+}
+int main() {
+    char b[64] = "";
+    f(b);
+}
+
+=== captured-pointer-set-outside
+struct T {
+    std::string v;
+};
+int main() {
+    T t;
+    T *p = &t;
+    auto g = [p] { sink(p->v); }; //~ report
+    p->v = src();
+    g();
+}
+
+=== captured-shared-pointer-set-outside
+#include <memory>
+struct T {
+    std::string v;
+};
+int main() {
+    std::shared_ptr<T> p = std::make_shared<T>();
+    auto g = [p] { sink(p->v); }; //~ report, gap no-issue: a type outside the scan may be a pointer or a copy
+    p->v = src();
+    g();
+}
+
+=== captured-optional-is-a-copy
+#include <optional>
+struct T {
+    std::string v;
+};
+int main() {
+    std::optional<T> o = T{"ok"};
+    auto g = [o] { sink(o->v); };
+    o->v = src();
+    g();
+    sink(o->v); //~ report
+}
+
+=== captured-object-behind-pointer-is-a-copy
+struct T {
+    std::string v;
+};
+int main() {
+    T t;
+    T *p = &t;
+    auto g = [c = *p] { sink(c.v); };
+    p->v = src();
+    g();
+    sink(p->v); //~ report
+}
+
+=== captured-copy-of-this
+struct A {
+    std::string v = "ok";
+    void go() {
+        auto g = [self = *this] { sink(self.v); };
+        v = src();
+        g();
+        sink(v); //~ report
+    }
+};
+int main() {
+    A a;
+    a.go();
+}

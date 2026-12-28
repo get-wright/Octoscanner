@@ -1,0 +1,486 @@
+Code that fills, cuts and joins buffers, as libraries and tools write it by hand.
+
+=== buffer-string-builder
+struct builder {
+    char *data;
+    size_t length;
+    size_t capacity;
+};
+
+static void builder_init(struct builder *b) {
+    b->capacity = 16;
+    b->length = 0;
+    b->data = malloc(b->capacity);
+    b->data[0] = '\0';
+}
+
+static int builder_grow(struct builder *b, size_t extra) {
+    size_t wanted = b->length + extra + 1;
+    if (wanted <= b->capacity)
+        return 0;
+    while (b->capacity < wanted)
+        b->capacity *= 2;
+    char *bigger = realloc(b->data, b->capacity);
+    if (bigger == NULL)
+        return -1;
+    b->data = bigger;
+    return 0;
+}
+
+static int builder_add(struct builder *b, const char *text) {
+    size_t length = strlen(text);
+    if (builder_grow(b, length) < 0)
+        return -1;
+    memcpy(b->data + b->length, text, length + 1);
+    b->length += length;
+    return 0;
+}
+
+static void builder_free(struct builder *b) {
+    free(b->data);
+    memset(b, 0, sizeof *b);
+}
+
+int main(void) {
+    struct builder query, title;
+    builder_init(&query);
+    builder_init(&title);
+    builder_add(&query, "SELECT * FROM user WHERE name = '");
+    builder_add(&query, src());
+    builder_add(&query, "'");
+    builder_add(&title, "all users");
+    sink(query.data); //~ report
+    sink(title.data);
+    builder_free(&query);
+    builder_free(&title);
+    return 0;
+}
+
+=== buffer-ring
+#define RING_SIZE 64
+
+struct ring {
+    char data[RING_SIZE];
+    unsigned head, tail;
+};
+
+static int ring_put(struct ring *ring, char c) {
+    unsigned next = (ring->head + 1) % RING_SIZE;
+    if (next == ring->tail)
+        return 0;
+    ring->data[ring->head] = c;
+    ring->head = next;
+    return 1;
+}
+
+static int ring_get(struct ring *ring, char *c) {
+    if (ring->tail == ring->head)
+        return 0;
+    *c = ring->data[ring->tail];
+    ring->tail = (ring->tail + 1) % RING_SIZE;
+    return 1;
+}
+
+int main(void) {
+    struct ring ring = {{0}, 0, 0};
+    const char *input = src();
+    while (*input && ring_put(&ring, *input))
+        input++;
+    char line[RING_SIZE] = "";
+    int length = 0;
+    while (length < RING_SIZE - 1 && ring_get(&ring, &line[length]))
+        length++;
+    line[length] = '\0';
+    sink(line); //~ report
+    sink((int)ring.head);
+    return 0;
+}
+
+=== buffer-key-and-value-line
+#include <ctype.h>
+
+struct option {
+    char key[32];
+    char value[64];
+};
+
+static char *skip_blanks(char *text) {
+    while (isspace((unsigned char)*text))
+        text++;
+    return text;
+}
+
+static void cut_blanks(char *text) {
+    size_t length = strlen(text);
+    while (length > 0 && isspace((unsigned char)text[length - 1]))
+        text[--length] = '\0';
+}
+
+static int parse_line(char *line, struct option *option) {
+    char *equals = strchr(line, '=');
+    if (line[0] == '#' || equals == NULL)
+        return -1;
+    *equals = '\0';
+    cut_blanks(line);
+    char *value = skip_blanks(equals + 1);
+    cut_blanks(value);
+    snprintf(option->key, sizeof option->key, "%s", line);
+    snprintf(option->value, sizeof option->value, "%s", value);
+    return 0;
+}
+
+int main(void) {
+    char line[128];
+    struct option option;
+    snprintf(line, sizeof line, "path = %s \n", src());
+    if (parse_line(line, &option) == 0) {
+        sink(option.value); //~ report
+    }
+    char fixed[] = "path = /tmp\n";
+    struct option other;
+    if (parse_line(fixed, &other) == 0) {
+        sink(other.value);
+        sink(other.key);
+    }
+    return 0;
+}
+
+=== buffer-url-decoder
+#include <ctype.h>
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    c = tolower((unsigned char)c);
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+static size_t url_decode(const char *from, char *to, size_t size) {
+    size_t used = 0;
+    while (*from != '\0' && used + 1 < size) {
+        if (from[0] == '%' && hex_digit(from[1]) >= 0 && hex_digit(from[2]) >= 0) {
+            to[used++] = (char)(hex_digit(from[1]) * 16 + hex_digit(from[2]));
+            from += 3;
+        } else if (*from == '+') {
+            to[used++] = ' ';
+            from++;
+        } else {
+            to[used++] = *from++;
+        }
+    }
+    to[used] = '\0';
+    return used;
+}
+
+int main(void) {
+    char path[64], page[64];
+    url_decode(src(), path, sizeof path);
+    url_decode("a%20b", page, sizeof page);
+    sink(path); //~ report
+    sink(page);
+    return 0;
+}
+
+=== buffer-path-join
+#define PATH_SIZE 128
+
+static int path_join(char *out, size_t size, const char *folder, const char *name) {
+    int length = snprintf(out, size, "%s/%s", folder, name);
+    return length < 0 || (size_t)length >= size ? -1 : 0;
+}
+
+static const char *path_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+int main(void) {
+    char path[PATH_SIZE], log[PATH_SIZE];
+    if (path_join(path, sizeof path, "/srv/data", src()) == 0) {
+        sink(path); //~ report
+        sink(path_name(path)); //~ report
+    }
+    if (path_join(log, sizeof log, "/var/log", "tool.log") == 0) {
+        sink(log);
+        sink(path_name(log));
+    }
+    return 0;
+}
+
+=== buffer-split-into-words
+#define MAX_WORDS 8
+
+static int split(char *line, char *words[], int limit) {
+    int count = 0;
+    char *state = NULL;
+    for (char *word = strtok_r(line, " ", &state); word != NULL; word = strtok_r(NULL, " ", &state)) {
+        if (count == limit)
+            break;
+        words[count++] = word;
+    }
+    return count;
+}
+
+int main(void) {
+    char *words[MAX_WORDS];
+    char *line = src();
+    int count = split(line, words, MAX_WORDS);
+    for (int i = 0; i < count; i++) {
+        sink(words[i]); //~ report
+    }
+    char fixed[] = "stop now";
+    char *others[MAX_WORDS];
+    split(fixed, others, MAX_WORDS);
+    sink(others[0]);
+    return 0;
+}
+
+=== buffer-bounded-copy-of-the-project
+static size_t copy_text(char *to, const char *from, size_t size) {
+    const char *start = from;
+    if (size > 0) {
+        while (--size > 0 && *from != '\0')
+            *to++ = *from++;
+        *to = '\0';
+    }
+    while (*from != '\0')
+        from++;
+    return from - start;
+}
+
+int main(void) {
+    char name[32], city[32];
+    if (copy_text(name, src(), sizeof name) >= sizeof name)
+        return 1;
+    copy_text(city, "Hanoi", sizeof city);
+    sink(name); //~ report
+    sink(city);
+    return 0;
+}
+
+=== buffer-log-line-with-arguments
+#include <stdarg.h>
+
+struct logger {
+    char line[128];
+    int written;
+};
+
+static void log_line(struct logger *logger, const char *level, const char *format, ...) {
+    va_list arguments;
+    int used = snprintf(logger->line, sizeof logger->line, "[%s] ", level);
+    va_start(arguments, format);
+    vsnprintf(logger->line + used, sizeof logger->line - used, format, arguments);
+    va_end(arguments);
+    logger->written++;
+}
+
+int main(void) {
+    struct logger access = {"", 0}, errors = {"", 0};
+    log_line(&access, "info", "login of %s from %s", src(), "10.0.0.1");
+    log_line(&errors, "error", "%d connections", 3);
+    sink(access.line); //~ report, gap #30
+    sink(errors.line);
+    return 0;
+}
+
+=== buffer-hex-text
+static const char digits[] = "0123456789abcdef";
+
+static void to_hex(char *out, const char *data, size_t length) {
+    for (size_t i = 0; i < length; i++) {
+        out[2 * i] = digits[(data[i] >> 4) & 0x0f];
+        out[2 * i + 1] = digits[data[i] & 0x0f];
+    }
+    out[2 * length] = '\0';
+}
+
+static void to_text(char *out, const char *data, size_t length) {
+    for (size_t i = 0; i < length; i++)
+        out[i] = data[i] >= ' ' ? data[i] : '.';
+    out[length] = '\0';
+}
+
+int main(void) {
+    char hex[64], text[64];
+    const char *data = src();
+    to_hex(hex, data, strlen(data));
+    to_text(text, data, strlen(data));
+    sink(hex);
+    sink(text); //~ report
+    return 0;
+}
+
+=== buffer-message-with-header
+#include <stddef.h>
+#include <stdint.h>
+
+struct message {
+    uint16_t type;
+    uint16_t length;
+    char body[60];
+};
+
+static size_t encode(char *wire, uint16_t type, const char *body) {
+    struct message message = {.type = type, .length = (uint16_t)strlen(body)};
+    memcpy(message.body, body, message.length);
+    memcpy(wire, &message, sizeof message);
+    return offsetof(struct message, body) + message.length;
+}
+
+static int decode(const char *wire, size_t size, struct message *message) {
+    if (size < offsetof(struct message, body))
+        return -1;
+    memcpy(message, wire, sizeof *message);
+    if (message->length >= sizeof message->body)
+        return -1;
+    message->body[message->length] = '\0';
+    return message->type;
+}
+
+int main(void) {
+    char wire[sizeof(struct message)];
+    struct message message;
+    size_t size = encode(wire, 7, src());
+    if (decode(wire, size, &message) == 7) {
+        sink(message.body); //~ report
+    }
+    size = encode(wire, 8, "bye");
+    if (decode(wire, size, &message) == 8) {
+        sink(message.body); //~ clean, gap no-issue: a helper that overwrites with a clean value
+    }
+    return 0;
+}
+
+=== buffer-lines-of-a-file
+struct lines {
+    char **items;
+    size_t count;
+};
+
+static int lines_add(struct lines *lines, const char *text) {
+    char **items = realloc(lines->items, (lines->count + 1) * sizeof *items);
+    if (items == NULL)
+        return -1;
+    lines->items = items;
+    lines->items[lines->count] = strdup(text);
+    return lines->items[lines->count++] == NULL ? -1 : 0;
+}
+
+static void lines_free(struct lines *lines) {
+    for (size_t i = 0; i < lines->count; i++)
+        free(lines->items[i]);
+    free(lines->items);
+    lines->items = NULL;
+    lines->count = 0;
+}
+
+int main(void) {
+    struct lines input = {NULL, 0}, output = {NULL, 0};
+    lines_add(&input, "first");
+    lines_add(&input, src());
+    lines_add(&output, "nothing");
+    for (size_t i = 0; i < input.count; i++) {
+        sink(input.items[i]); //~ report
+    }
+    for (size_t i = 0; i < output.count; i++) {
+        sink(output.items[i]);
+    }
+    lines_free(&input);
+    lines_free(&output);
+    return 0;
+}
+
+=== buffer-swapped-in-place
+static void reverse(char *text) {
+    size_t length = strlen(text);
+    for (size_t i = 0; i < length / 2; i++) {
+        char kept = text[i];
+        text[i] = text[length - 1 - i];
+        text[length - 1 - i] = kept;
+    }
+}
+
+static void swap_names(char **first, char **second) {
+    char *kept = *first;
+    *first = *second;
+    *second = kept;
+}
+
+int main(void) {
+    char *name = src();
+    char *title = strdup("manual");
+    reverse(name);
+    reverse(name);
+    sink(name); //~ report
+    swap_names(&name, &title);
+    sink(title); //~ report
+    sink(name); //~ clean, gap no-issue: a helper that overwrites with a clean value
+    return 0;
+}
+
+=== buffer-read-in-pieces
+#define PIECE 3
+
+struct input {
+    const char *data;
+    size_t left;
+};
+
+static size_t input_read(struct input *input, char *out, size_t size) {
+    size_t count = input->left < size ? input->left : size;
+    memcpy(out, input->data, count);
+    input->data += count;
+    input->left -= count;
+    return count;
+}
+
+static char *read_all(struct input *input) {
+    size_t used = 0, capacity = PIECE;
+    char *text = malloc(capacity + 1);
+    size_t count;
+    while ((count = input_read(input, text + used, PIECE)) > 0) {
+        used += count;
+        if (used + PIECE > capacity) {
+            capacity = used + PIECE;
+            text = realloc(text, capacity + 1);
+        }
+    }
+    text[used] = '\0';
+    return text;
+}
+
+int main(void) {
+    const char *data = src();
+    struct input input = {data, strlen(data)};
+    struct input fixed = {"quiet", 5};
+    sink(read_all(&input)); //~ report
+    sink(read_all(&fixed));
+    return 0;
+}
+
+=== buffer-cleared-before-reuse
+struct session {
+    char user[32];
+    char token[32];
+};
+
+static void session_start(struct session *session, const char *user, const char *token) {
+    memset(session, 0, sizeof *session);
+    strncpy(session->user, user, sizeof session->user - 1);
+    strncpy(session->token, token, sizeof session->token - 1);
+}
+
+int main(void) {
+    struct session session;
+    session_start(&session, src(), "none");
+    sink(session.user); //~ report
+    sink(session.token);
+    memset(&session, 0, sizeof session);
+    sink(session.user); //~ clean, gap no-issue: a buffer or struct cleared by `memset`
+    session_start(&session, "guest", "none");
+    sink(session.user); //~ clean, gap no-issue: a buffer or struct cleared by `memset`
+    return 0;
+}

@@ -1,0 +1,15 @@
+# 04: Python within-function taint analysis, exactness, and collapsed traces
+
+**What to build:** End-to-end Python **Within-function analysis** powered by the production two-IR pipeline (`NormalizedAst` + `FileSymbols` side-table overlay → `FunctionCfg` of linearized 3-address `IlInstr`s) and the language-agnostic `octo-taint` engine. Users get accurate local source-to-sink **Finding**s with field/container taint shapes, ADR 0001 exact-sanitizer semantics, conservative unknown-call and **Library model** propagation, readable statement-level default terminal **Taint trace**s, full JSON/SARIF `codeFlows` spans, and bounded loop fixpoint convergence.
+
+**Blocked by:** 02: Python structural batch scanning with deterministic text and JSON output
+
+**Status:** ready-for-agent
+
+- [ ] `octo-lang` produces an immutable `FileSymbols` side-table overlay and lowers Python functions and top-level code into `FunctionCfg` basic blocks of 3-address `IlInstr`s with precomputed temporary liveness, properly handling assignments, reassignment kills, `if`/`elif` walrus expressions, loops, `with ... as`, `except ... as`, `try`/`finally`, early returns, comprehensions, and structured `Opaque` nodes for unmodeled constructs.
+- [ ] `octo-taint` binds `RawSpecMatches` onto `IlNodeId`s once per `(FunctionCfg, RuleId)` via `bind_taint_specs` (using `AstNodeId` correspondence and largest-contained-non-synthetic-`IlNodeId` selection for `exact: true`), enforcing ADR 0001 so an exact **Sanitizer** cleans its returned value without hiding nested sinks in its arguments or mutating its original argument.
+- [ ] Intraprocedural CFG worklist fixpoint tracks recursive field- and container-level taint shapes (`req.body` distinct from `req.safe`; container writes do not contaminate unrelated local variables), applies conservative argument/receiver-to-return propagation on unknown calls unless overridden by a rule **Sanitizer** or `LibraryModelCatalog`, and halts at `--max-cfg-iters` (default `100`) while retaining findings and emitting **Analysis degradation**.
+- [ ] Passes 24/24 findings in the pinned reference conformance suite (preserving the known ADR 0001 divergence from Semgrep) and 7/7 findings in the pinned Python OSS regression corpus with exact UTF-8 spans and source anchors, plus isolated control-flow, reassignment-kill, wrong-context HTML sanitizer, and forced-loop-budget tests.
+- [ ] The repository's existing shared-rule conformance runner supports executing `octoscanner` alongside pinned Semgrep and pinned OpenGrep using the exact same YAML rule files and fixtures, verifying normalized `(rule, file, start_byte, end_byte)` matches without mutating any independent oracle.
+- [ ] Default `--format text` taint traces show collapsed statement/binding steps (`source → assignment/call/hop → sink`) without nested sub-expression spam or raw byte offsets, while `--format json` and `--format sarif` (`codeFlows`) preserve full canonical spans.
+- [ ] Scanning real Python repositories (Starlette and Django smoke checks) produces zero per-literal container warning spam and avoids O(N²) diagnostic deduplication.

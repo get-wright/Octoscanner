@@ -1,0 +1,665 @@
+Class designs as projects write them: interfaces and implementations, smart pointers, templates that
+hold values, builders, observers, visitors, and resources that a class owns.
+
+=== service-with-storage-interface
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+
+struct User {
+    std::string name;
+    std::string city;
+};
+
+class Storage {
+public:
+    virtual ~Storage() = default;
+    virtual void save(const User &user) = 0;
+    virtual const User *find(const std::string &name) const = 0;
+};
+
+class MemoryStorage : public Storage {
+public:
+    void save(const User &user) override {
+        sink("INSERT " + user.name); //~ report, gap #38
+        sink("INSERT " + user.city);
+        users_[user.name] = user;
+    }
+
+    const User *find(const std::string &name) const override {
+        auto found = users_.find(name);
+        return found == users_.end() ? nullptr : &found->second;
+    }
+
+private:
+    std::map<std::string, User> users_;
+};
+
+class UserService {
+public:
+    explicit UserService(std::unique_ptr<Storage> storage) : storage_(std::move(storage)) {}
+
+    void add(const std::string &name) {
+        User user;
+        user.name = name;
+        user.city = "Hanoi";
+        storage_->save(user);
+    }
+
+    bool known(const std::string &name) const { return storage_->find(name) != nullptr; }
+
+private:
+    std::unique_ptr<Storage> storage_;
+};
+
+int main() {
+    UserService service(std::make_unique<MemoryStorage>());
+    service.add(src());
+    return service.known("ok") ? 1 : 0;
+}
+
+=== service-shapes-in-a-list
+#include <memory>
+#include <string>
+#include <vector>
+
+class Element {
+public:
+    virtual ~Element() = default;
+    virtual std::string html() const = 0;
+};
+
+class Text : public Element {
+public:
+    explicit Text(std::string text) : text_(std::move(text)) {}
+    std::string html() const override { return "<p>" + text_ + "</p>"; }
+
+private:
+    std::string text_;
+};
+
+class Rule : public Element {
+public:
+    std::string html() const override { return "<hr>"; }
+};
+
+class Page {
+public:
+    void add(std::unique_ptr<Element> element) { elements_.push_back(std::move(element)); }
+
+    std::string html() const {
+        std::string out;
+        for (const auto &element : elements_)
+            out += element->html();
+        return out;
+    }
+
+private:
+    std::vector<std::unique_ptr<Element>> elements_;
+};
+
+int main() {
+    Page page, empty;
+    page.add(std::make_unique<Rule>());
+    page.add(std::make_unique<Text>(src()));
+    empty.add(std::make_unique<Rule>());
+    sink(page.html()); //~ report, gap #18 #38
+    sink(empty.html());
+}
+
+=== service-query-builder
+#include <sstream>
+#include <string>
+#include <vector>
+
+class Query {
+public:
+    explicit Query(std::string table) : table_(std::move(table)) {}
+
+    Query &where(const std::string &condition) {
+        conditions_.push_back(condition);
+        return *this;
+    }
+
+    Query &limit(int count) {
+        limit_ = count;
+        return *this;
+    }
+
+    std::string text() const {
+        std::ostringstream out;
+        out << "SELECT * FROM " << table_;
+        for (std::size_t i = 0; i < conditions_.size(); ++i)
+            out << (i == 0 ? " WHERE " : " AND ") << conditions_[i];
+        if (limit_ > 0)
+            out << " LIMIT " << limit_;
+        return out.str();
+    }
+
+private:
+    std::string table_;
+    std::vector<std::string> conditions_;
+    int limit_ = 0;
+};
+
+int main() {
+    Query users("user");
+    users.where("name = '" + std::string(src()) + "'").limit(10);
+    sink(users.text()); //~ report, gap #18
+    Query films("film");
+    films.where("year = 2020").limit(3);
+    sink(films.text());
+}
+
+=== service-owns-a-buffer
+#include <cstring>
+#include <utility>
+
+class Buffer {
+public:
+    explicit Buffer(std::size_t size) : data_(new char[size]()), size_(size) {}
+    ~Buffer() { delete[] data_; }
+
+    Buffer(const Buffer &other) : Buffer(other.size_) { std::memcpy(data_, other.data_, size_); }
+
+    Buffer(Buffer &&other) noexcept : data_(other.data_), size_(other.size_) {
+        other.data_ = nullptr;
+        other.size_ = 0;
+    }
+
+    Buffer &operator=(Buffer other) {
+        std::swap(data_, other.data_);
+        std::swap(size_, other.size_);
+        return *this;
+    }
+
+    void write(const char *text) { std::strncpy(data_, text, size_ - 1); }
+    const char *text() const { return data_; }
+
+private:
+    char *data_;
+    std::size_t size_;
+};
+
+int main() {
+    Buffer first(32);
+    first.write(src());
+    sink(first.text()); //~ report
+    Buffer copy(first);
+    sink(copy.text()); //~ report
+    Buffer moved(std::move(first));
+    sink(moved.text()); //~ report
+    Buffer other(8);
+    sink(other.text());
+    other = copy;
+    sink(other.text()); //~ report
+}
+
+=== service-observers
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+struct Event {
+    std::string name;
+    std::string data;
+};
+
+class Bus {
+public:
+    using Handler = std::function<void(const Event &)>;
+
+    void on(const std::string &name, Handler handler) { handlers_[name].push_back(std::move(handler)); }
+
+    void emit(const Event &event) const {
+        auto found = handlers_.find(event.name);
+        if (found == handlers_.end())
+            return;
+        for (const auto &handler : found->second)
+            handler(event);
+    }
+
+private:
+    std::map<std::string, std::vector<Handler>> handlers_;
+};
+
+int main() {
+    Bus bus;
+    bus.on("created", [](const Event &event) {
+        sink(event.data); //~ report, gap not-planned: functions kept in tables, fields or parameters
+        sink(event.name);
+    });
+    bus.emit({"created", src()});
+    bus.emit({"removed", src()});
+}
+
+=== service-typed-cache
+#include <optional>
+#include <string>
+#include <unordered_map>
+
+template <typename Key, typename Value>
+class Cache {
+public:
+    explicit Cache(std::size_t limit) : limit_(limit) {}
+
+    void put(const Key &key, const Value &value) {
+        if (values_.size() >= limit_)
+            values_.clear();
+        values_[key] = value;
+    }
+
+    std::optional<Value> get(const Key &key) const {
+        auto found = values_.find(key);
+        if (found == values_.end())
+            return std::nullopt;
+        return found->second;
+    }
+
+private:
+    std::unordered_map<Key, Value> values_;
+    std::size_t limit_;
+};
+
+int main() {
+    Cache<std::string, std::string> pages(8), titles(8);
+    pages.put("home", src());
+    titles.put("home", "ok");
+    if (auto page = pages.get("home")) {
+        sink(*page); //~ report, gap #18
+    }
+    if (auto title = titles.get("home")) {
+        sink(*title);
+    }
+}
+
+=== service-visitor-over-variant
+#include <string>
+#include <variant>
+#include <vector>
+
+struct Number {
+    int value;
+};
+
+struct Text {
+    std::string value;
+};
+
+using Token = std::variant<Number, Text>;
+
+struct Printer {
+    std::string operator()(const Number &number) const { return std::to_string(number.value); }
+    std::string operator()(const Text &text) const { return "'" + text.value + "'"; }
+};
+
+static std::string print(const std::vector<Token> &tokens) {
+    std::string out;
+    for (const Token &token : tokens)
+        out += std::visit(Printer{}, token) + " ";
+    return out;
+}
+
+int main() {
+    std::vector<Token> tokens{Number{3}, Text{src()}};
+    std::vector<Token> numbers{Number{1}, Number{2}};
+    sink(print(tokens)); //~ report
+    sink(print(numbers));
+    if (const Text *text = std::get_if<Text>(&tokens[1])) {
+        sink(text->value); //~ report
+    }
+}
+
+=== service-parser-with-position
+#include <cctype>
+#include <string>
+#include <string_view>
+
+class Scanner {
+public:
+    explicit Scanner(std::string_view input) : input_(input) {}
+
+    bool done() const { return position_ >= input_.size(); }
+
+    std::string next() {
+        skip_blanks();
+        std::size_t start = position_;
+        while (!done() && !std::isspace(static_cast<unsigned char>(input_[position_])))
+            ++position_;
+        return std::string(input_.substr(start, position_ - start));
+    }
+
+private:
+    void skip_blanks() {
+        while (!done() && std::isspace(static_cast<unsigned char>(input_[position_])))
+            ++position_;
+    }
+
+    std::string_view input_;
+    std::size_t position_ = 0;
+};
+
+int main() {
+    std::string line = "rm ";
+    line += src();
+    Scanner scanner(line);
+    std::string command = scanner.next();
+    std::string argument = scanner.next();
+    sink(argument); //~ report
+    Scanner fixed("ls -l");
+    sink(fixed.next());
+}
+
+=== service-over-header-and-source
+--- a.cc
+#include "report/report.h"
+
+int main() {
+    report::Report daily("daily");
+    daily.add_line(src());
+    sink(daily.body()); //~ report, gap #18
+    sink(daily.title());
+    report::Report empty("empty");
+    sink(empty.body());
+}
+--- report/report.h
+#ifndef REPORT_REPORT_H
+#define REPORT_REPORT_H
+
+#include <string>
+#include <vector>
+
+namespace report {
+
+class Report {
+public:
+    explicit Report(std::string title);
+
+    void add_line(const std::string &line);
+    std::string body() const;
+    const std::string &title() const { return title_; }
+
+private:
+    std::string title_;
+    std::vector<std::string> lines_;
+};
+
+}  // namespace report
+
+#endif
+--- report/report.cc
+#include "report.h"
+
+#include <utility>
+
+namespace report {
+
+namespace {
+
+constexpr char kSeparator[] = "\n";
+
+std::string indented(const std::string &line) {
+    return "  " + line;
+}
+
+}  // namespace
+
+Report::Report(std::string title) : title_(std::move(title)) {}
+
+void Report::add_line(const std::string &line) {
+    lines_.emplace_back(indented(line));
+}
+
+std::string Report::body() const {
+    std::string out;
+    for (const auto &line : lines_) {
+        out += line;
+        out += kSeparator;
+    }
+    return out;
+}
+
+}  // namespace report
+
+=== service-factory-by-name
+#include <map>
+#include <memory>
+#include <string>
+
+class Exporter {
+public:
+    virtual ~Exporter() = default;
+    void run(const std::string &text) { write(prefix() + text); }
+
+protected:
+    virtual void write(const std::string &text) = 0;
+    virtual std::string prefix() const { return "> "; }
+};
+
+class ConsoleExporter final : public Exporter {
+protected:
+    void write(const std::string &text) override { sink(text); } //~ report, gap #38
+};
+
+class CountingExporter final : public Exporter {
+public:
+    int count = 0;
+
+protected:
+    void write(const std::string &text) override {
+        count += text.empty() ? 0 : 1;
+        sink(count);
+    }
+};
+
+std::unique_ptr<Exporter> make_exporter(const std::string &name) {
+    if (name == "console")
+        return std::make_unique<ConsoleExporter>();
+    return std::make_unique<CountingExporter>();
+}
+
+int main() {
+    make_exporter("console")->run(src());
+    make_exporter("count")->run(src());
+}
+
+=== service-worker-with-queue
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+
+class Worker {
+public:
+    void push(std::string job) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        jobs_.push(std::move(job));
+    }
+
+    void run() {
+        std::string job;
+        while (pop(job)) {
+            last_ = "ran " + job;
+            ++count_;
+        }
+    }
+
+    const std::string &last() const { return last_; }
+    int count() const { return count_; }
+
+private:
+    bool pop(std::string &job) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (jobs_.empty())
+            return false;
+        job = jobs_.front();
+        jobs_.pop();
+        return true;
+    }
+
+    std::mutex mutex_;
+    std::queue<std::string> jobs_;
+    std::string last_;
+    int count_ = 0;
+};
+
+int main() {
+    Worker worker;
+    worker.push(src());
+    std::thread thread(&Worker::run, &worker);
+    thread.join();
+    sink(worker.last()); //~ report, gap #18
+    sink(worker.count());
+}
+
+=== service-shared-tree
+#include <memory>
+#include <string>
+#include <vector>
+
+class Folder : public std::enable_shared_from_this<Folder> {
+public:
+    explicit Folder(std::string name) : name_(std::move(name)) {}
+
+    std::shared_ptr<Folder> add(const std::string &name) {
+        auto child = std::make_shared<Folder>(name);
+        child->parent_ = shared_from_this();
+        children_.push_back(child);
+        return child;
+    }
+
+    std::string path() const {
+        if (auto parent = parent_.lock())
+            return parent->path() + "/" + name_;
+        return name_;
+    }
+
+private:
+    std::string name_;
+    std::weak_ptr<Folder> parent_;
+    std::vector<std::shared_ptr<Folder>> children_;
+};
+
+int main() {
+    auto root = std::make_shared<Folder>("srv");
+    auto child = root->add(src());
+    sink(child->path()); //~ report
+    sink(child->add("log")->path()); //~ report
+    sink(root->path());
+}
+
+=== service-hidden-implementation
+--- a.cc
+#include "client.h"
+
+int main() {
+    Client client("localhost");
+    client.set_path(src());
+    sink(client.address()); //~ report
+    Client other("localhost");
+    other.set_path("ok");
+    sink(other.address());
+}
+--- client.h
+#pragma once
+#include <memory>
+#include <string>
+
+class Client {
+public:
+    explicit Client(const std::string &host);
+    ~Client();
+    void set_path(const std::string &path);
+    std::string address() const;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+--- client.cc
+#include "client.h"
+
+struct Client::State {
+    std::string host;
+    std::string path = "/";
+};
+
+Client::Client(const std::string &host) : state_(new State) {
+    state_->host = host;
+}
+
+Client::~Client() = default;
+
+void Client::set_path(const std::string &path) {
+    state_->path = path;
+}
+
+std::string Client::address() const {
+    return "http://" + state_->host + "/" + state_->path;
+}
+
+=== service-errors-with-details
+#include <stdexcept>
+#include <string>
+
+class ParseError : public std::runtime_error {
+public:
+    ParseError(const std::string &what, int line) : std::runtime_error(what), line_(line) {}
+    int line() const { return line_; }
+
+private:
+    int line_;
+};
+
+static int parse(const std::string &text) {
+    if (text.empty() || text[0] != '{')
+        throw ParseError("unexpected text: " + text, 3);
+    return static_cast<int>(text.size());
+}
+
+int main() {
+    try {
+        parse(src());
+    } catch (const ParseError &error) {
+        sink(error.what()); //~ report, gap no-issue: values carried by an exception
+        sink(error.line());
+    }
+    try {
+        parse("");
+    } catch (const std::exception &error) {
+        sink(error.what());
+    }
+    return parse("{}");
+}
+
+=== service-policy-as-template-parameter
+#include <string>
+
+struct Quoted {
+    static std::string apply(const std::string &text) { return "'" + text + "'"; }
+};
+
+struct Hidden {
+    static std::string apply(const std::string &) { return "***"; }
+};
+
+template <class Policy>
+class Logger {
+public:
+    void write(const std::string &text) { line_ = "log: " + Policy::apply(text); }
+    const std::string &line() const { return line_; }
+
+private:
+    std::string line_;
+};
+
+int main() {
+    Logger<Quoted> open;
+    open.write(src());
+    sink(open.line()); //~ report
+    Logger<Hidden> safe;
+    safe.write(src());
+    sink(safe.line()); //~ clean, gap not-planned: templates are not analysed for each type
+}

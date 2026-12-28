@@ -1,0 +1,387 @@
+Command line tools and servers, with rules for commands, paths, format strings, SQL and unsafe
+memory that use the real names of the standard library.
+
+=== cli-command-in-a-string
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $ARGUMENTS[$I]
+      - pattern-inside: |
+          int main(int $COUNT, char **$ARGUMENTS) {
+              ...
+          }
+  - pattern: std::getenv(...)
+pattern-sinks:
+  - pattern: std::system(...)
+  - pattern: system(...)
+  - patterns:
+      - pattern: popen($COMMAND, ...)
+      - focus-metavariable: $COMMAND
+--- a.cc
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+class Archiver {
+public:
+    explicit Archiver(std::string target) : target_(std::move(target)) {}
+
+    int pack(const std::string &folder) const {
+        const std::string command = "tar czf " + target_ + " " + folder;
+        std::cerr << "running " << command << '\n';
+        return std::system(command.c_str()); //~ report
+    }
+
+    int clean() const { return std::system(("rm -f " + target_).c_str()); }
+
+private:
+    std::string target_;
+};
+
+static std::string read_output(const std::string &command) {
+    std::string out;
+    char block[128];
+    FILE *pipe = popen(command.c_str(), "r"); //~ report
+    if (pipe == nullptr)
+        return out;
+    while (std::fgets(block, sizeof block, pipe) != nullptr)
+        out += block;
+    pclose(pipe);
+    return out;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        std::cerr << "usage: pack folder\n";
+        return 2;
+    }
+    Archiver archiver("backup.tgz");
+    const int status = archiver.pack(argv[1]);
+    const char *host = std::getenv("BACKUP_HOST");
+    if (host != nullptr)
+        std::cout << read_output(std::string("ping -c1 ") + host);
+    return status != 0 ? archiver.clean() : 0;
+}
+
+=== cli-path-in-a-folder
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: std::ifstream $FILE($PATH, ...);
+          - pattern: fopen($PATH, ...)
+          - pattern: std::filesystem::remove($PATH)
+          - pattern: std::filesystem::remove_all($PATH)
+      - focus-metavariable: $PATH
+--- a.cc
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+
+static const std::filesystem::path root = "/srv/notes";
+
+static std::string read(const std::string &name) {
+    const std::string path = root.string() + "/" + name;
+    std::ifstream file(path); //~ report
+    return std::string(std::istreambuf_iterator<char>(file), {});
+}
+
+static std::string read_index() {
+    const std::string path = root.string() + "/index";
+    std::ifstream file(path);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+}
+
+static bool drop(const char *name) {
+    return std::filesystem::remove(root / name); //~ report
+}
+
+static bool drop_by_number(const char *name) {
+    int number = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(root)) {
+        if (entry.path().filename() == name)
+            break;
+        ++number;
+    }
+    return std::filesystem::remove(root / std::to_string(number));
+}
+
+int main() {
+    const char *name = getenv("NOTE");
+    if (name == nullptr) {
+        std::cout << read_index();
+        return 0;
+    }
+    std::cout << read(name);
+    return drop(name) || drop_by_number(name) ? 0 : 1;
+}
+
+=== cli-message-as-format
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: std::printf($FORMAT, ...)
+          - pattern: std::snprintf($TO, $SIZE, $FORMAT, ...)
+          - pattern: syslog($LEVEL, $FORMAT, ...)
+      - focus-metavariable: $FORMAT
+--- a.cc
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <syslog.h>
+
+class Log {
+public:
+    enum class Level { info, error };
+
+    static void write(Level level, const std::string &message) {
+        if (level == Level::info) {
+            syslog(LOG_INFO, "%s", message.c_str());
+            return;
+        }
+        syslog(LOG_ERR, message.c_str()); //~ report
+    }
+};
+
+template <typename... Values>
+static std::string format(const char *pattern, const Values &...values) {
+    char line[128];
+    std::snprintf(line, sizeof line, pattern, values...);
+    return line;
+}
+
+int main() {
+    const char *user = getenv("USER");
+    if (user == nullptr)
+        return 1;
+    Log::write(Log::Level::error, user);
+    Log::write(Log::Level::info, user);
+    std::printf(user); //~ report
+    std::printf("%s", format("hello %s", user).c_str());
+    return 0;
+}
+
+=== cli-query-in-a-class
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: sqlite3_exec($DB, $SQL, ...)
+          - pattern: sqlite3_prepare_v2($DB, $SQL, ...)
+      - focus-metavariable: $SQL
+--- a.cc
+#include <cstdlib>
+#include <sqlite3.h>
+#include <stdexcept>
+#include <string>
+
+class Database {
+public:
+    explicit Database(const std::string &path) {
+        if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK)
+            throw std::runtime_error("cannot open " + path);
+    }
+    ~Database() { sqlite3_close(db_); }
+    Database(const Database &) = delete;
+    Database &operator=(const Database &) = delete;
+
+    void run(const std::string &sql) {
+        if (sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) //~ report
+            throw std::runtime_error("query failed");
+    }
+
+    void remove_user(const std::string &name) {
+        sqlite3_stmt *statement = nullptr;
+        const std::string sql = "DELETE FROM user WHERE name = ?";
+        sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, nullptr);
+        sqlite3_bind_text(statement, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(statement);
+        sqlite3_finalize(statement);
+    }
+
+private:
+    sqlite3 *db_ = nullptr;
+};
+
+int main() {
+    Database db("user.db");
+    const std::string name = getenv("NAME");
+    db.remove_user(name);
+    db.run("DELETE FROM team WHERE name = '" + name + "'");
+}
+
+=== cli-raw-memory
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: std::stoi(...)
+  - pattern: atoi(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: new char[$SIZE]
+          - pattern: std::memcpy($TO, $FROM, $SIZE)
+      - focus-metavariable: $SIZE
+--- a.cc
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+class Block {
+public:
+    explicit Block(std::size_t size) : data_(new char[size]), size_(size) {} //~ report
+    ~Block() { delete[] data_; }
+
+    void fill(const char *from, std::size_t size) {
+        std::memcpy(data_, from, size); //~ report
+        data_[size_ - 1] = '\0';
+    }
+
+private:
+    char *data_;
+    std::size_t size_;
+};
+
+int main(int argc, char **argv) {
+    if (argc < 3)
+        return 2;
+    const int size = std::stoi(argv[1]);
+    Block block(size);
+    block.fill(argv[2], size);
+    std::vector<char> safe(size);
+    std::copy_n(argv[2], std::min<std::size_t>(safe.size(), std::strlen(argv[2])), safe.begin());
+    char head[16];
+    std::memcpy(head, argv[2], sizeof head);
+    return head[0] == safe[0] ? 0 : 1;
+}
+
+=== cli-lines-from-input
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: std::getline(std::cin, $LINE)
+      - focus-metavariable: $LINE
+    by-side-effect: true
+  - patterns:
+      - pattern: std::cin >> $WORD
+      - focus-metavariable: $WORD
+    by-side-effect: true
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: std::system($COMMAND)
+          - pattern: dlopen($COMMAND, ...)
+      - focus-metavariable: $COMMAND
+--- a.cc
+#include <cstdlib>
+#include <dlfcn.h>
+#include <iostream>
+#include <string>
+
+static bool handle(const std::string &line) {
+    if (line == "quit")
+        return false;
+    if (line.rfind("run ", 0) == 0)
+        std::system(line.substr(4).c_str()); //~ report, gap #44
+    else if (line == "date")
+        std::system("date");
+    return true;
+}
+
+int main() {
+    std::string plugin, line;
+    std::cin >> plugin;
+    dlopen(plugin.c_str(), RTLD_NOW); //~ report, gap #44
+    while (std::getline(std::cin, line) && handle(line))
+        std::cout << "> ";
+}
+
+=== cli-request-in-a-server
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $REQUEST.get_param_value(...)
+  - pattern: $REQUEST.body
+pattern-sanitizers:
+  - pattern: escape_html(...)
+pattern-sinks:
+  - patterns:
+      - pattern: $RESPONSE.set_content($CONTENT, "text/html")
+      - focus-metavariable: $CONTENT
+--- a.cc
+#include <httplib.h>
+#include <string>
+
+std::string escape_html(const std::string &text);
+
+static std::string page(const std::string &title, const std::string &body) {
+    return "<html><title>" + title + "</title><body>" + body + "</body></html>";
+}
+
+static void show_search(const httplib::Request &request, httplib::Response &response) {
+    const std::string term = request.get_param_value("q");
+    response.set_content(page("Search", "<p>" + term + "</p>"), "text/html"); //~ report
+}
+
+static void show_search_escaped(const httplib::Request &request, httplib::Response &response) {
+    const std::string term = escape_html(request.get_param_value("q"));
+    response.set_content(page("Search", "<p>" + term + "</p>"), "text/html");
+}
+
+static void echo(const httplib::Request &request, httplib::Response &response) {
+    response.set_content(request.body, "text/plain");
+}
+
+int main() {
+    httplib::Server server;
+    server.Get("/search", show_search);
+    server.Get("/safe", show_search_escaped);
+    server.Post("/echo", echo);
+    server.listen("localhost", 8080);
+}
+
+=== cli-file-opened-from-pieces
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: std::getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern: std::ofstream $FILE($PATH, ...);
+      - focus-metavariable: $PATH
+--- a.cc
+#include <cstdlib>
+#include <fstream>
+#include <string>
+
+int main() {
+    const char *given = std::getenv("REPORT");
+    const std::string name = given ? given : "report";
+    const std::string folder = "/srv/reports/";
+    std::ofstream first(folder + name, std::ios::app); //~ report, gap no-issue: a pattern for a variable that is made from an expression
+    first << "started\n";
+    const std::string path = folder + name;
+    std::ofstream second(path); //~ report
+    second << "started\n";
+    std::ofstream third(folder + "all", std::ios::app);
+    third << name << '\n';
+}

@@ -21,6 +21,11 @@ An approved, buildable spec for a Rust scanner using tree-sitter, with Semgrep/O
 - [Select the Python prototype's analysis policy](issues/03-prototype-analysis-policy.md): user approved flow-sensitive local control flow, conservative unknown-call results, and visible incomplete analysis for unmodeled code.
 - [Complete the pinned Python OSS regression corpus](issues/04-oss-corpus.md): nine offline cases, retained licenses/provenance, and seven source-reviewed findings matched by both references; the pure reassignment-kill case is explicitly derived.
 - [Select exactness semantics at the reference divergence](issues/10-exactness-semantics.md): user approved exact sanitizer results without hiding nested sinks, explicit `exact` booleans, and fixed omitted defaults.
+- [Investigate Go and C/C++ analysis prerequisites](issues/07-language-adapters.md): no language resolves cross-file callees from the tree alone; C/C++ trees can be error-free and wrong under macros; 18 decisions carried to the project-wide taint ticket.
+- [Define project-wide taint precision and boundaries](issues/06-project-wide-taint.md): standalone metadata-driven scanning (no external toolchains), context-sensitive summaries with named-field/container granularity, explicit per-language precision tiers (bounded C/C++ macro resolver, Go structural interfaces, C++ CHA/known-type constructors), stitched cross-file traces, and mandatory site-deduplicated incomplete-analysis reporting.
+- [Validate Python matching and within-function taint with a prototype](issues/05-python-prototype.md): passed throwaway evidence gate (24/24 reference, 7/7 OSS, 19/19 control); user approved collapsed statement-level default traces, category/count-summarized default incomplete-analysis CLI output, and replacing throwaway CST-walk internals with a staged CST → AST → IL → CFG → summary pipeline.
+- [Set release acceptance and CLI contracts](issues/08-release-acceptance.md): `octoscanner` CLI (`scan`/`watch`/`validate-rules`), exit `3` on hard Analysis degradation vs `0` on routine Precision-tier gaps (`--strict-complete` override, ADR 0003), deterministic `text`/`json`/SARIF 2.1.0 outputs, four v1 vulnerability classes, ≤ 1.0× Semgrep batch / ≤ 250 ms local watch p95 / ≤ 1 GiB RSS budgets, in-memory watch only, strictly offline with permissive-only runtime dependencies.
+- [Choose module seams and the buildable architecture](issues/09-module-boundaries.md): 5-crate virtual workspace (`octo-core`/`octo-lang`/`octo-match`/`octo-taint`/`octo-cli`), `tree-sitter` quarantined in `octo-lang`, two public IRs (`NormalizedAst`+`FileSymbols` overlay and `FunctionCfg(IlInstr)`), C/C++ `OriginSpan`+`SpanMap` dual view, immutable pre-SCC `ProgramModel` (ADR 0004), handwritten 5-stage `WorkspaceEngine` over `salsa` (ADR 0005), strict OSI-only `FileWatchAdapter` excluding `notify` (`CC0-1.0`), and 7-slice tracer-bullet build order.
 
 ## Not yet specified
 
@@ -36,6 +41,8 @@ An approved, buildable spec for a Rust scanner using tree-sitter, with Semgrep/O
 - Executing vulnerable OSS applications to establish static-analysis fixtures.
 - Claiming that a within-function prototype satisfies project-wide analysis.
 - Treating every potential issue in an OSS project as manually verified ground truth.
+- Invoking external compilers, build scripts, `go`, or Python interpreters at scan time; whole-program pointer alias analysis, SMT path sensitivity, cgo Go-to-C call graphs, C++20 modules, and scanning third-party dependencies by default ([Define project-wide taint precision and boundaries](issues/06-project-wide-taint.md)).
+- Persistent on-disk derived caches across separate one-shot CLI runs and copyleft runtime dependencies in v1 ([Set release acceptance and CLI contracts](issues/08-release-acceptance.md)).
 
 ## Finding the frontier
 
