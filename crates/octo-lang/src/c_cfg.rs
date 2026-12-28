@@ -12,7 +12,7 @@ use crate::c_family::{
 };
 use crate::c_lower::type_property_inputs;
 use crate::c_pointers::{FollowedWrites, keep_if_uncertain};
-use crate::chain::{not_followed, written_through};
+use crate::chain::{indexes_on_the_way, not_followed, written_through};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
@@ -505,6 +505,8 @@ struct CCfgBuilder<'a, 'r> {
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
     written_through: std::collections::BTreeSet<SymbolId>,
     unreached: Vec<ByteSpan>,
+    /// What becomes [`FunctionCfg::indexes`].
+    indexes: FxHashMap<AstNodeId, Vec<Rval>>,
 }
 
 impl<'a, 'r> CCfgBuilder<'a, 'r> {
@@ -561,6 +563,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             indirect_call_targets: BTreeMap::new(),
             written_through: Default::default(),
             unreached: Vec::new(),
+            indexes: Default::default(),
         }
     }
 
@@ -672,8 +675,12 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if !self.terminated {
             self.terminate(Terminator::Return(None));
         }
-        let (live_out_words, live_out) =
-            crate::python_cfg::compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
+        let (live_out_words, live_out) = crate::python_cfg::compute_temp_liveness(
+            &self.blocks,
+            &self.edges,
+            self.next_temp_id,
+            &self.indexes,
+        );
         let mut cfg = FunctionCfg {
             param_spans: Vec::new(),
             callable: self.callable,
@@ -690,6 +697,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: self.indirect_call_targets,
             chain_bases: Default::default(),
+            indexes: self.indexes,
+            staged: Default::default(),
             changed_since_base: Default::default(),
             second_names: Default::default(),
             pointees: Default::default(),
@@ -1489,6 +1498,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 let kids = self.ast.child_ids(id).to_vec();
                 if kids.len() == 2 {
                     if let Some(lval) = self.lower_lval(id) {
+                        self.lower_indexes(id);
                         return Rval::new(Some(id), origin, RvalKind::Var(lval));
                     }
                     let obj = self.lower_expr(kids[0]);
@@ -1499,9 +1509,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             AstNodeKind::Subscript => {
                 let kids = self.ast.child_ids(id).to_vec();
                 if let Some(lval) = self.lower_lval(id) {
-                    if let Some(&idx_node) = kids.get(1) {
-                        let _ = self.lower_expr(idx_node);
-                    }
+                    self.lower_indexes(id);
                     return Rval::new(Some(id), origin, RvalKind::Var(lval));
                 }
                 let items: Vec<Rval> = kids.iter().map(|&k| self.lower_expr(k)).collect();
@@ -1527,7 +1535,15 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 if op == "*"
                     && let Some(&inner) = kids.first()
                 {
+                    // `*&x` is `x`.
+                    if self.ast.node(inner).kind == AstNodeKind::UnaryOp
+                        && self.ast.op_text(inner) == "&"
+                        && let Some(&place) = self.ast.child_ids(inner).first()
+                    {
+                        return self.lower_expr(place);
+                    }
                     if let Some(lval) = self.lower_lval(id) {
+                        self.lower_indexes(id);
                         return Rval::new(Some(id), origin, RvalKind::Var(lval));
                     }
                     let rv = self.lower_expr(inner);
@@ -1620,6 +1636,14 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 );
                 Rval::new(Some(id), origin, RvalKind::Var(dst))
             }
+        }
+    }
+
+    /// Evaluates the indexes of the elements on the way to a place that is read.
+    fn lower_indexes(&mut self, place: AstNodeId) {
+        for (element, index) in indexes_on_the_way(self.ast, place) {
+            let index = self.lower_expr(index);
+            self.indexes.entry(element).or_default().push(index);
         }
     }
 

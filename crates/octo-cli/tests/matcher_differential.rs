@@ -5,7 +5,9 @@
 //! every list of lines or positions is what Semgrep 1.178.0 reports for the same rule and source,
 //! including the lines it must not report. Where a list departs from Semgrep, a comment says so.
 
-use octo_core::{FileId, IncompleteCode, IncompleteSiteKey, LanguageId, RawSpecMatch};
+use octo_core::{
+    FileId, IncompleteCode, IncompleteSiteKey, LanguageId, RawSpecMatch, TaintClauseKind,
+};
 use octo_lang::{LanguageRegistry, parse_and_lower_file};
 use octo_match::{
     CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules, match_file,
@@ -198,6 +200,52 @@ rules:
     assert_eq!(out_sink.raw_taint_specs.len(), 2);
     assert_eq!(out_sink.findings.len(), 5); // 2×2 single-kw + 1×1 two-kw
     assert_full_parity("sink_only", &rules, sink_only, FileId(2));
+}
+
+#[test]
+fn a_sink_that_is_all_a_metavariable_stands_for_is_focused_on_it() {
+    let source = "a = src()\nsink(a, a.name)\nsink(1, k=a)\no.sink(wrap(a), a)\nrun(sink(a, 1))\nwith lock():\n    sink(a, a)\n";
+    let second = "{pattern-inside: 'sink($X, $Y)'}, {pattern: $Y}";
+    for (formula, is_focused) in [
+        (second, true),
+        ("{pattern-inside: '$O.sink($X, $Y)'}, {pattern: $Y}", true),
+        ("{pattern-inside: 'sink(..., k=$K)'}, {pattern: $K}", true),
+        ("{pattern: 'sink($X, $Y)'}, {pattern: $Y}", true),
+        (
+            "{pattern-either: [{pattern: $X}, {pattern: $Y}]}, {pattern-inside: 'sink($X, $Y)'}",
+            true,
+        ),
+        (
+            "{pattern: $C}, {pattern-inside: \"with lock():\\n    ...\"}",
+            true,
+        ),
+        ("{pattern: 'sink(...)'}", false),
+        (
+            "{pattern-inside: 'run(...)'}, {pattern: 'sink(...)'}",
+            false,
+        ),
+        ("{pattern-inside: 'sink(...)'}, {pattern: $X.name}", false),
+    ] {
+        let yaml = format!(
+            "rules:\n- id: r\n  languages: [python]\n  message: m\n  severity: ERROR\n  mode: taint\n  pattern-sources: [{{patterns: [{second}]}}]\n  pattern-sinks: [{{patterns: [{formula}]}}]\n"
+        );
+        let rules = compile_yaml("value.yaml", &yaml);
+        assert_full_parity(formula, &rules, source, FileId(1));
+        let lowered = parse_and_lower_file(FileId(1), LanguageId::Python, Arc::from(source));
+        let out = match_file(&rules, &lowered.ast, FileId(1), &MatchLimits::default());
+        let sinks: Vec<_> = out
+            .raw_taint_specs
+            .iter()
+            .filter(|spec| spec.role == TaintClauseKind::Sink)
+            .collect();
+        assert!(!sinks.is_empty(), "{formula}: no sink matches");
+        for spec in &out.raw_taint_specs {
+            let focus = spec.focus.map(|focus| focus.span);
+            let wanted =
+                (is_focused && spec.role == TaintClauseKind::Sink).then_some(spec.match_span);
+            assert_eq!(focus, wanted, "{formula}: {spec:?}");
+        }
+    }
 }
 
 #[test]

@@ -156,6 +156,7 @@ All languages:
 - `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, `pattern-not-inside`, `metavariable-regex`, and one `focus-metavariable`. `pattern-inside` may also stand under `pattern-either`, and alone in a `patterns`.
 - `fix` and `fix-regex` are checked and otherwise ignored: no code is changed, and the report says for how many rules.
 - Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
+- `...` after an operator, as in `"..." + ...`, stands for all further operands: in `a + b + c`, `a + ...` matches the whole. A taint sink that matches a chain at several links is one sink, the longest match. In C and C++, a pattern that starts with `... +` matches nothing.
 - Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator, for imports of Python, Go and C++ that rename a name, take it from a module, or take everything. A sanitizer, `pattern-not` or `pattern-not-inside` applies only where the name cannot be the project's own instead. A metavariable for the module, as in `$X.run(...)`, binds the module's name. What is still missed is listed in [Matching library names through imports](import-name-matching.md).
 - A bare expression in a statement sequence also matches inside simple statements, as far as Semgrep searches them; returned and declared values are searched throughout.
 
@@ -190,6 +191,8 @@ Every match has one range of code. How the entries of a `patterns` combine, as S
 7. `pattern-not` removes a match only when it has the same range, so it does not see the larger patterns. `pattern-not-inside` removes it when it has the same range or lies around it. Both compare the metavariables that the match has, and look at the range before the focus of their own `patterns` is applied.
 8. `focus-metavariable` leaves the smaller of the range and the code of the metavariable, and nothing where they lie apart. It is applied last. Of a `patterns` inside another one, the outer one sees only the range that is left.
 9. The range of a source, sink or sanitizer is found in the same way.
+10. A sink whose range is a value stands for that value, not for the call that reads it: `$Y` in `sink($X, $Y)` given by `pattern-inside` and `pattern: $Y` is the second argument, also where it is itself a call. Every use of that expression inside the sink is a sink of its own. A call pattern such as `sink(...)` stands for the call, and its arguments are checked.
+11. An element is not tainted by its index: in `y = t[i]`, `y` is clean where only `i` is tainted, and so is a later `sink(1, y)`. A sink that is a value, or that a rule focuses on, also checks every index written inside it, also in the arguments of a call inside it, unless a sanitizer of the same rule cleans the index. An index in a condition inside the sink, as in `1 if t[i] else 2`, is not checked. So `sink(1, t[i])` and `sink(1, f(2, t[i]))` are reported for the `$Y` of item 10. A call pattern such as `sink(...)` does not look at indexes, and neither do the bounds of a slice count as one.
 
 The first match of point 6 only matters where ranges overlap. It is the first one that is left: exclusions, the combination itself and a focus inside the entry can remove others before it. The matches are in this order:
 
@@ -199,7 +202,7 @@ The first match of point 6 only matters where ranges overlap. It is the first on
 
 The first item was measured in both versions. The others are written like this in the [source of OpenGrep](https://github.com/opengrep/opengrep/blob/main/src/engine/Match_search_mode.ml), and were measured in both versions too.
 
-Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with known gaps: a decorator is not part of the range of its function or class, `...` in a class body reaches into methods, a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments, a metavariable alone is combined where it is written, while both tools combine it after all other entries, and a sink that is a single value inside a call (`$X` in `sink($A, $X)`) checks all arguments of the call, but misses a source that is written there itself.
+Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with known gaps: a decorator is not part of the range of its function or class, `...` in a class body reaches into methods, a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments, and a metavariable alone is combined where it is written, while both tools combine it after all other entries.
 
 ### Conditions on the text of a metavariable
 

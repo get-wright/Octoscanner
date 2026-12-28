@@ -4228,21 +4228,10 @@ impl<'a> InterprocTransferCtx<'a> {
             let val = self.eval_rval(rv, env);
             return Some(val.flatten_all(self.depth_exceeded));
         }
-        match &rv.kind {
-            RvalKind::Unary(inner) => self.eval_focused_in_rval(inner, focus, env),
-            RvalKind::Binary(l, r) => self
-                .eval_focused_in_rval(l, focus, env)
-                .or_else(|| self.eval_focused_in_rval(r, focus, env)),
-            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
-                for item in items {
-                    if let Some(hit) = self.eval_focused_in_rval(item, focus, env) {
-                        return Some(hit);
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
+        let cfg = self.cfg;
+        rv.parts()
+            .chain(cfg.indexes_of(rv))
+            .find_map(|part| self.eval_focused_in_rval(part, focus, env))
     }
 
     /// Records that taint of `origin`, which came here on `trace`, reaches `sinks` through the
@@ -4527,6 +4516,12 @@ impl<'a> InterprocTransferCtx<'a> {
                     for inp in inputs {
                         let val = self.eval_rval(inp, env);
                         all.union_from(&val.flatten_all(self.depth_exceeded), self.depth_exceeded);
+                        // What the focus is on can be an index, which is no part of the value.
+                        let focused = sink.focus;
+                        let hit = focused.and_then(|f| self.eval_focused_in_rval(inp, f, env));
+                        if let Some(hit) = hit {
+                            all.union_from(&hit, self.depth_exceeded);
+                        }
                     }
                     all
                 }
