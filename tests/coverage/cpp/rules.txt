@@ -1352,7 +1352,7 @@ void g5() { for (argv x : y) {} }
 argv::x y1;
 x::argv y2;
 int y3 = argv::x;
-int y4 = x::argv;
+int y4 = x::argv; //~ report
 struct G { int argv; G() : argv(1) {} };
 struct H { H() : argv{1} {} };
 struct K { ~argv(); argv(); operator argv(); };
@@ -1366,7 +1366,7 @@ void f() {
     [](int argv) {};
     x.argv();
     x->argv();
-    x::argv();
+    x::argv(); //~ report
     new argv;
     new argv();
     new argv{1};

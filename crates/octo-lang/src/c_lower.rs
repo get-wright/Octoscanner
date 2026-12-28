@@ -15,12 +15,13 @@ use crate::LoweredFile;
 use crate::ParseLimits;
 use crate::c_context::hide_class_macros;
 use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
+use crate::name_kinds::Names;
 use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
     HoleKind, ImportedNames, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind,
-    LoopKind, NormalizedAst, PatternHole, SpanMap,
+    LoopKind, NameKind, NormalizedAst, PatternHole, SpanMap,
 };
 use rustc_hash::FxHashMap;
 use std::ops::ControlFlow;
@@ -443,6 +444,7 @@ struct Lowerer<'t, 'h, 's, 'l> {
     limits: &'l ParseLimits<'l>,
     module_spans: &'t [ByteSpan],
     incomplete: Vec<IncompleteSiteKey>,
+    names: Names,
     saw_syntax_error: bool,
     node_budget_exceeded: bool,
     cancelled: bool,
@@ -469,6 +471,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             limits,
             module_spans: &[],
             incomplete: Vec::new(),
+            names: Names::default(),
             saw_syntax_error: false,
             node_budget_exceeded: false,
             cancelled: false,
@@ -549,6 +552,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
+        node.name = self.names.of(span);
         self.nodes.push(node);
         id
     }
@@ -628,7 +632,11 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                 return self.lower_value(parts[0], parent, depth, out);
             }
             Some(value) => value,
-            None => return self.lower_current(&mut node.walk(), parent, depth, out),
+            None => {
+                // The grammar takes it for a type.
+                self.names.note(node, NameKind::Plain);
+                return self.lower_current(&mut node.walk(), parent, depth, out);
+            }
         };
         let span = node_span(node);
         if self.check_abort(span) || !self.has_node_budget(span) {
@@ -712,6 +720,9 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         }
 
         let kind_str = node.kind();
+        let mut names = std::mem::take(&mut self.names);
+        names.note_c(node, |param| self.may_be_value(param, depth));
+        self.names = names;
 
         // Skip comments and unnamed punctuation tokens (preserving key C++ specifier tokens via parent).
         // A rule's `...` can stand where the grammar reads an unnamed variadic token.
@@ -949,6 +960,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                     Some(id),
                     AstNodeDetail::Container(ContainerKind::DeclPointer),
                 );
+                self.nodes[declarator.0 as usize].name = NameKind::Declared;
                 let mut inner = Vec::new();
                 self.lower_current(&mut child_cursor, declarator, depth + 2, &mut inner);
                 self.set_children(declarator, &inner);
@@ -1115,6 +1127,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             AstNodeKind::Identifier | AstNodeKind::Literal | AstNodeKind::Operator
         ) {
             let id = self.push_node(ast_kind, span, Some(parent), detail);
+            self.nodes[id.0 as usize].name = self.names.of_leaf(span, kind_str);
             out.push(id);
             return;
         }

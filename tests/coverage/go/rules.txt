@@ -2727,7 +2727,7 @@ func f(x T1, u U, argv string) {
 }
 
 func g(argv string) {
-	_ = map[string]int{argv: 1}
+	_ = map[string]int{argv: 1} //~ report
 }
 
 === rule-name-that-is-declared-without-a-value

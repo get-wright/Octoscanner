@@ -3,6 +3,7 @@
 //!
 //! All `tree-sitter` types and grammar node kinds stay strictly private here (ADR 0004).
 
+use crate::name_kinds::Names;
 use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use crate::{IncludeFacts, LoweredFile, ParseLimits};
@@ -117,6 +118,7 @@ struct Lowerer<'h, 'l> {
     hole_map: Option<&'h FxHashMap<ByteSpan, (u32, HoleKind)>>,
     limits: &'l ParseLimits<'l>,
     incomplete: Vec<IncompleteSiteKey>,
+    names: Names,
     saw_syntax_error: bool,
     node_budget_exceeded: bool,
     cancelled: bool,
@@ -140,6 +142,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             hole_map,
             limits,
             incomplete: Vec::new(),
+            names: Names::default(),
             saw_syntax_error: false,
             node_budget_exceeded: false,
             cancelled: false,
@@ -211,6 +214,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
+        node.name = self.names.of(span);
         self.nodes.push(node);
         id
     }
@@ -309,6 +313,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         }
 
         let kind_str = node.kind();
+        self.names.note_go(node);
 
         // Skip comments, empty statements, and unnamed punctuation tokens.
         if kind_str == "comment" || kind_str == "empty_statement" || !node.is_named() {
@@ -693,6 +698,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             }
             if matches!(ast_kind, AstNodeKind::Identifier | AstNodeKind::Literal) {
                 let id = self.push_node(ast_kind, span, Some(parent), detail);
+                self.nodes[id.0 as usize].name = self.names.of_leaf(span, kind_str);
                 out.push(id);
                 return;
             }

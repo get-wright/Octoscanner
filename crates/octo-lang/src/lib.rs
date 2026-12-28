@@ -24,6 +24,7 @@ mod go_pattern;
 mod go_pointers;
 mod header_lookup;
 mod index;
+mod name_kinds;
 mod names;
 mod nesting;
 mod parser_pool;

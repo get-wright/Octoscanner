@@ -213,6 +213,24 @@ pub struct AstNode {
     pub op_span: ByteSpan,
     /// Typed language-agnostic role/subtype discriminator.
     pub detail: AstNodeDetail,
+    /// What the grammar knows about the name here, where it is no value.
+    pub name: NameKind,
+}
+
+/// What a name is, as far as the grammar says by the place it stands in. A name that is not
+/// `Plain` stands for no value.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum NameKind {
+    /// A value, or nothing that the lowerer knows better.
+    #[default]
+    Plain,
+    Type,
+    /// A field, a designator or the key of a struct literal.
+    Member,
+    /// A label, a package, a namespace or a name in an import.
+    Place,
+    /// The name of what is only declared: without a value, or with no part to have one.
+    Declared,
 }
 
 impl AstNode {
@@ -231,6 +249,7 @@ impl AstNode {
             child_len,
             op_span: ByteSpan::new(0, 0),
             detail: AstNodeDetail::None,
+            name: NameKind::Plain,
         }
     }
 
