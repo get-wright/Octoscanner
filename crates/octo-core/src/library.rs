@@ -10,10 +10,7 @@ const MORE: usize = usize::MAX;
 
 /// Those of C and POSIX, as their headers declare them. `open` takes a mode or none.
 const C_FUNCTIONS: &[(&str, usize, usize)] = &[
-    ("system", 1, 1),
-    ("popen", 2, 2),
     ("pclose", 1, 1),
-    ("puts", 1, 1),
     ("fputs", 2, 2),
     ("printf", 1, MORE),
     ("fprintf", 2, MORE),
@@ -32,6 +29,25 @@ const C_FUNCTIONS: &[(&str, usize, usize)] = &[
     ("memcpy", 3, 3),
     ("memmove", 3, 3),
     ("memset", 3, 3),
+    ("freopen", 3, 3),
+    ("fclose", 1, 1),
+    ("fread", 4, 4),
+    ("fwrite", 4, 4),
+    ("fgets", 3, 3),
+    ("read", 3, 3),
+    ("realloc", 2, 2),
+    ("strtol", 3, 3),
+    ("strtoul", 3, 3),
+];
+
+/// More of C and POSIX: those that change no variable of the program that calls them. The C
+/// standard and POSIX declare every pointer that they take `const`, and `free` only takes memory
+/// back. `printf` is not one of them, as `%n` writes through an argument, and neither is one that
+/// writes to a stream it gets.
+const READING_FUNCTIONS: &[(&str, usize, usize)] = &[
+    ("system", 1, 1),
+    ("popen", 2, 2),
+    ("puts", 1, 1),
     ("memcmp", 3, 3),
     ("strlen", 1, 1),
     ("strcmp", 2, 2),
@@ -42,27 +58,18 @@ const C_FUNCTIONS: &[(&str, usize, usize)] = &[
     ("strdup", 1, 1),
     ("strndup", 2, 2),
     ("fopen", 2, 2),
-    ("freopen", 3, 3),
-    ("fclose", 1, 1),
-    ("fread", 4, 4),
-    ("fwrite", 4, 4),
-    ("fgets", 3, 3),
     ("open", 2, 3),
     ("close", 1, 1),
-    ("read", 3, 3),
     ("write", 3, 3),
     ("getenv", 1, 1),
     ("malloc", 1, 1),
     ("calloc", 2, 2),
-    ("realloc", 2, 2),
     ("free", 1, 1),
     ("exit", 1, 1),
     ("_exit", 1, 1),
     ("abort", 0, 0),
     ("atoi", 1, 1),
     ("atol", 1, 1),
-    ("strtol", 3, 3),
-    ("strtoul", 3, 3),
     ("execl", 2, MORE),
     ("execle", 2, MORE),
     ("execlp", 2, MORE),
@@ -98,12 +105,18 @@ fn look_up<'a>(
 /// How many arguments a call of the C or POSIX function `name` can have. Nothing if no function of
 /// that name is known. `name` may be written with `std::` or `::`.
 pub fn c_function_arguments(name: &str) -> impl Iterator<Item = RangeInclusive<usize>> + '_ {
-    look_up(C_FUNCTIONS, name)
+    look_up(C_FUNCTIONS, name).chain(look_up(READING_FUNCTIONS, name))
 }
 
 /// Like [`c_function_arguments`], and also for the functions that only C++ has.
 pub fn cpp_function_arguments(name: &str) -> impl Iterator<Item = RangeInclusive<usize>> + '_ {
-    look_up(C_FUNCTIONS, name).chain(look_up(STD_FUNCTIONS, name))
+    c_function_arguments(name).chain(look_up(STD_FUNCTIONS, name))
+}
+
+/// Whether a call of `name` with `written` arguments can mean one of the C functions that change no
+/// variable of the program.
+pub fn only_reads(name: &str, written: usize) -> bool {
+    look_up(READING_FUNCTIONS, name).any(|takes| may_take(&takes, written, 0))
 }
 
 /// Whether a call passes more arguments than a function that takes `takes` can have. `written`
