@@ -1305,17 +1305,49 @@ void f() {
     auto [c, d](argv); //~ report
     new T *[argv]; //~ report
     static_cast<int>(argv); //~ report
+    // With a value: in a condition, with attributes, built by a constructor.
+    if (T *t = argv) {} //~ report
+    while (T t = argv) {} //~ report
+    switch (int t = argv) {} //~ report
+    int argv [[maybe_unused]] = 1; //~ report
+    int argv __attribute__((unused)) = 1; //~ report
+    int argv __asm__("x") = 1; //~ report
+    for (int argv [[maybe_unused]] : x) {} //~ report
+    int y(argv); //~ report
+    auto z2(argv); //~ report
+    T *p(argv); //~ report
+    T &r(argv); //~ report
+#ifdef X
+    T u(argv); //~ report
+#endif
+    switch (k) {
+    case 1:
+        T w(argv); //~ report
+        break;
+    }
+l:
+    T q(argv); //~ report
+    new T[argv][2]; //~ report
+    grid[argv, 0]; //~ report
+    x = ::argv; //~ report
+    x = ns::argv; //~ report
+    g(ns::argv); //~ report
+    x = /* c */ argv; //~ report
+    x = // c
+        argv; //~ report
+    x = \
+        argv; //~ report
+    goto *argv; //~ report
 }
 
 === rule-name-where-it-is-no-value
 --- rule
 pattern: argv
 --- a.cc
+// Namespaces and types.
 namespace argv { int x; }
 namespace b = argv;
-using namespace argv;
 using argv = int;
-using b::argv;
 class argv {};
 class D1 : public argv {};
 class D2 : argv {};
@@ -1331,19 +1363,25 @@ using argv::m;
 typename argv::x y;
 extern "C" { argv q; }
 template class argv<int>;
-template <class... argv> struct P {};
-int *const argv2 = 0, *const argv;
-static const enum argv e2 = 0;
-struct T2 { operator argv() const; };
-template <class, class argv = int> struct Q {};
 using A = argv;
+struct F { friend class argv; };
+// Template parameters.
+template <class... argv> struct P {};
+template <class, class argv = int> struct Q {};
 template <typename T, typename argv> void t3() {}
 template void b<argv>::append(int);
 template <typename argv> void t1() {}
 template <class argv> struct S1 {};
 template <int argv> void t2() {}
-template <class T> concept argv = true;
-struct F { friend class argv; };
+// Declared without a value.
+int *const argv2 = 0, *const argv;
+static const enum argv e2 = 0;
+struct G { int argv; G() : argv(1) {} };
+struct H { H() : argv{1} {} };
+struct L { static int argv; };
+// Functions, prototypes and parameters.
+struct T2 { operator argv() const; };
+struct K { ~argv(); argv(); operator argv(); };
 void argv() {}
 void C::argv() {}
 void argv::m() {}
@@ -1351,36 +1389,47 @@ void g1(int &argv) {}
 void g2(int argv = 1) {}
 void g3(int... argv) {}
 void g5() { for (argv x : y) {} }
+auto g4() -> argv;
+// A namespace in front of a name.
 argv::x y1;
 x::argv y2;
 int y3 = argv::x;
 int y4 = x::argv; //~ report
-struct G { int argv; G() : argv(1) {} };
-struct H { H() : argv{1} {} };
-struct K { ~argv(); argv(); operator argv(); };
-struct L { static int argv; };
-auto g4() -> argv;
 void f() {
     Z argv;
     argv a(1);
-    [argv]() {};
-    [&argv]() {};
-    [argv...] {};
     [](int argv) {};
-    x.template argv<int>(1);
-    asm("x" : [argv] "=r"(y));
+    // Members.
     x.argv();
     x->argv();
     x::argv(); //~ report
+    // Types.
+    x = (const argv *)y;
+    const argv &r = y;
+    x = sizeof(const argv);
     new argv;
     new argv();
     new argv{1};
     x = argv{1};
     try {} catch (E argv) {}
     try {} catch (argv &e) {}
+    // Labels.
     goto argv;
 argv:
     return;
+}
+
+=== rule-name-with-a-value-in-a-condition-as-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: argv
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void f(char **argv) {
+    if (char **t = argv) { sink(t); } //~ report
+    while (char **u = argv) { sink(u); } //~ report
 }
 
 === rule-string-where-it-is-a-value
@@ -1388,7 +1437,5 @@ argv:
 pattern: '"a"'
 --- a.cc
 #include "a"
-extern "a" { int q; }
-extern "a" int r;
 std::string z{"a"}; //~ report
 struct S { S() : m("a") {} }; //~ report

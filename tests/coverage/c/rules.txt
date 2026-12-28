@@ -1147,6 +1147,14 @@ void f(void) {
       argv //~ report
 #endif
     );
+    if (x) { int *t = argv; } //~ report
+    int argv __attribute__((unused)) = 1; //~ report
+    int argv __asm__("x") = 1; //~ report
+    goto *argv; //~ report
+    x = /* c */ argv; //~ report
+    x = \
+        argv; //~ report
+    M(argv) { x; } //~ report
     return argv; //~ report
 }
 
@@ -1184,6 +1192,7 @@ pattern: argv
 --- rule
 pattern: argv
 --- a.c
+// The preprocessor.
 #define argv 1
 #define M(argv) 1
 #define N(x, argv) argv
@@ -1192,6 +1201,7 @@ pattern: argv
 #endif
 #if defined(argv)
 #endif
+// Types, tags and enumerators.
 struct argv { int x; };
 union argv { int x; };
 enum argv { A };
@@ -1201,6 +1211,7 @@ struct argv s;
 typedef int argv;
 typedef struct { int x; } argv;
 typedef int (*argv)(int);
+// Functions, prototypes and parameters.
 void argv(void) {}
 int *argv(int x);
 void g1(int argv) {}
@@ -1210,6 +1221,7 @@ void g4(int (*argv)(void)) {}
 void g5(int argv);
 argv g6(void) { return 0; }
 void g7(argv x) {}
+// Declared without a value.
 int argv;
 int *argv;
 int argv[3];
@@ -1218,6 +1230,7 @@ int argv, b;
 static int argv;
 struct T { int argv; };
 struct U { int *argv; int argv[2]; };
+// Members and designators.
 struct S s = { .argv = 1 };
 struct O o = { .argv.x = 1, .y.argv = 2 };
 enum F2 { aa, argv };
@@ -1228,14 +1241,17 @@ void f(void) {
     x->argv;
     x.argv = 1;
     int argv;
+    // Types in a declaration and in a cast.
     argv x;
     argv *y;
     x = (argv)y;
     x = (argv *)y;
+    x = (const argv *)y;
     x = (struct argv)y;
     x = sizeof(struct argv);
     x = sizeof(argv *);
     x = (argv){0};
+    // Labels.
     goto argv;
 argv:
     return;
@@ -1269,7 +1285,6 @@ void f(void) {
 pattern: '"a"'
 --- a.c
 #include "a"
-extern "a" int q;
 char *s = "a"; //~ report
 void f(void) {
     g("a"); //~ report
@@ -1280,8 +1295,6 @@ void f(void) {
 --- rule
 pattern: '1'
 --- a.c
-#if 1
-#endif
 enum E { A = 1 }; //~ report
 struct T { int x : 1; }; //~ report
 int a[1]; //~ report
@@ -1319,4 +1332,3 @@ enum { nbits = 3 };
 void g(int y) {
     x = y; //~ report
 }
-

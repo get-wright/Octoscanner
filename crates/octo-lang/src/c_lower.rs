@@ -674,7 +674,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             return;
         }
 
-        // Before the errors below: an outer node is noted first and knows more.
+        // Before the errors below, so that an outer node is noted first.
         let mut names = std::mem::take(&mut self.names);
         names.note_c(node, |param| self.may_be_value(param, depth));
         self.names = names;
@@ -962,7 +962,6 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                     Some(id),
                     AstNodeDetail::Container(ContainerKind::DeclPointer),
                 );
-                self.nodes[declarator.0 as usize].name = NameKind::Declared;
                 let mut inner = Vec::new();
                 self.lower_current(&mut child_cursor, declarator, depth + 2, &mut inner);
                 self.set_children(declarator, &inner);
@@ -1226,7 +1225,9 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                     );
                     out.push(id);
                 } else {
+                    let outer = self.names.enter(node);
                     self.lower_current(cursor, parent, depth, out);
+                    self.names.lost = outer;
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -1280,7 +1281,7 @@ fn lower_tree(
     let root_id = lowerer.push_node(AstNodeKind::Module, root_span, None, AstNodeDetail::None);
 
     // The root is an error itself where the file as a whole could not be read.
-    lowerer.names.note_c(root, |_| false);
+    lowerer.names.lost = root.is_error();
     let mut cursor = root.walk();
     let mut kids = Vec::new();
     lowerer.lower_children(&mut cursor, root_id, 1, &mut kids);

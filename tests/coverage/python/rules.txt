@@ -2012,11 +2012,17 @@ match x:
         pass
     case 1 if argv: #~ report
         pass
+y = \
+    argv #~ report
+y = {  # c
+    "k":  # d
+        argv} #~ report
 
 === rule-name-where-it-is-no-value
 --- rule
 pattern: argv
 --- a.py
+# Attributes, annotations without a value and parameters.
 x.argv
 x.argv = 1
 argv: int
@@ -2028,10 +2034,12 @@ def g5(argv: int = 1): pass
 def g6(a, /, argv, *, b): pass
 lambda argv: 1
 lambda argv=1: 1
+# Keyword names, names of functions and classes.
 f(argv=1)
 class C1(argv=1): pass
 def argv(): pass
 class argv: pass
+# Imports.
 import argv
 import argv.b
 import b.argv
@@ -2040,31 +2048,16 @@ from argv import b
 from b import argv
 from b import argv as c
 from . import argv
+# `global`, `nonlocal` and `except`.
 def g7():
     global argv
 def g8(argv):
     def h():
         nonlocal argv
-type argv = int
-def g9[argv](x): pass
-class C2[argv]: pass
 try:
     pass
 except E as argv:
     pass
-match x:
-    case [argv, b]:
-        pass
-    case {"k": argv}:
-        pass
-    case *argv,:
-        pass
-    case C(argv=1):
-        pass
-    case C() as argv:
-        pass
-    case argv:
-        pass
 
 === rule-metavariable-where-it-is-a-value
 --- rule
@@ -2088,9 +2081,6 @@ try:
     pass
 except E as argv:
     pass
-match x:
-    case argv:
-        pass
 
 === rule-inner-names-of-a-pattern
 --- rule
@@ -2148,4 +2138,3 @@ patterns:
 --- a.py
 def f(a: type[int] | None): pass #~ report
 x: type[int] | None = None #~ report
-

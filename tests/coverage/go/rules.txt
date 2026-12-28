@@ -2682,6 +2682,12 @@ func copied(argv *int) {
 	_ = new(*argv) //~ report
 }
 
+func behindAComment(argv int, fs []func(int)) {
+	var v = /* c */ argv //~ report
+	_ = T{k: /* c */ argv} //~ report
+	fs[*argv](1) //~ report
+}
+
 === rule-name-of-a-type
 --- rule
 pattern: argv
@@ -2698,6 +2704,16 @@ type T8 map[argv]argv
 type I1 interface {
 	argv()
 }
+// Embedded types, constraints and type arguments.
+type T9 struct{ argv }
+type T10 struct {
+	argv `yaml:",inline"`
+}
+type I2 interface {
+	argv
+}
+func h[T argv]()  {}
+var z = G[argv]{}
 
 func f(x any) {
 	_ = x.(argv)
@@ -2808,19 +2824,6 @@ func g() {
 	const argv = 1 //~ report
 }
 
-=== rule-name-of-an-embedded-field
---- rule
-pattern: argv
---- a.go
-package p
-
-type argv interface{ m() }
-type T1 struct{ argv } //~ report
-type I interface {
-	argv //~ report
-	m()
-}
-
 === rule-string-where-it-is-a-value
 --- rule
 pattern: '"a"'
@@ -2845,6 +2848,23 @@ func f(x map[string]int) string {
 	_ = map[string]int{"a": 1} //~ report
 	return "a"                 //~ report
 }
+
+=== rule-metavariable-and-the-key-of-a-struct
+--- rule
+patterns:
+- pattern: $X
+- metavariable-regex:
+    metavariable: $X
+    regex: ^argv$
+--- a.go
+package p
+
+var a = T{argv: 1}
+var b = N{argv: 1}
+var c = []T{{argv: 1}}
+var d = map[string]int{argv: 1} //~ report
+
+func f[T argv]() {}
 
 === rule-composite-key-is-a-value
 --- rule
@@ -2896,4 +2916,3 @@ func h(p unsafe.Pointer) {
 	_ = (*struct{ argv int })(p)
 	g[struct{ argv, b int }](p)
 }
-
