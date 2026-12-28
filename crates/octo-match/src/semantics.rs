@@ -954,11 +954,16 @@ fn is_value_in_container(ast: &NormalizedAst, parent: AstNodeId, id: AstNodeId) 
         }
         ContainerKind::Other => match ast.language {
             LanguageId::Python => stands_for_value(ast, parent),
-            // Fields, methods and types, but for a name alone, which is embedded.
+            // Fields, methods and types, but for a name alone, which is embedded. The header
+            // of a `for` is kept as a container too.
             LanguageId::Go => {
                 !name
                     || children.len() == 1
                     || starts_with_keyword(ast.node_text(parent), "interface")
+                    || ast
+                        .node(parent)
+                        .parent
+                        .is_some_and(|p| ast.node(p).kind == AstNodeKind::Loop)
             }
             LanguageId::C | LanguageId::Cpp => is_value_in_c_container(ast, parent, id),
         },
