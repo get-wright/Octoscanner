@@ -1986,6 +1986,7 @@ del argv #~ report
 a, *argv = x #~ report
 (argv := 1) #~ report
 x: argv = 1 #~ report
+argv: int = 1 #~ report
 def g1(x: argv): pass #~ report
 def g2() -> argv: pass #~ report
 def g6(k: Dict[argv, int]): pass #~ report

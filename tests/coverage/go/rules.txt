@@ -2714,6 +2714,7 @@ type I2 interface {
 }
 func h[T argv]()  {}
 var z = G[argv]{}
+var y = []argv(nil)
 
 func f(x any) {
 	_ = x.(argv)

@@ -1274,6 +1274,7 @@ struct I { I() : x(argv) {} }; //~ report
 struct L { int argv = 1; }; //~ report
 struct M { int argv{1}; }; //~ report
 class N { int x = argv; }; //~ report
+struct P2 { void (*argv)(int) = nullptr; }; //~ report
 void f() {
     auto argv = 1; //~ report
     int argv{1}; //~ report
@@ -1388,6 +1389,9 @@ struct G { int argv; G() : argv(1) {} };
 struct H { H() : argv{1} {} };
 struct L { static int argv; };
 // Functions, prototypes and parameters.
+struct V { virtual void argv() = 0; };
+void g8(argv) {}
+Z t(argv);
 struct T2 { operator argv() const; };
 struct K { ~argv(); argv(); operator argv(); };
 void argv() {}
@@ -1406,6 +1410,8 @@ int y4 = x::argv; //~ report
 void f() {
     Z argv;
     argv a(1);
+    T argv();
+    int argv(int);
     [](int argv) {};
     // Members.
     x.argv();
@@ -1426,6 +1432,42 @@ void f() {
 argv:
     return;
 }
+
+=== rule-name-in-and-around-code-that-the-parser-cannot-place
+--- rule
+pattern: argv
+--- a.cc
+void f(void) {
+    g(1 2);
+    x.argv = 1;
+    int argv;
+}
+#ifdef X
+h(1 2);
+struct S { int argv; };
+typedef int argv;
+void k(int argv) {}
+#endif
+
+=== rule-name-in-an-error-between-declarations
+--- rule
+pattern: argv
+--- a.cc
+int q;
+) f(argv y); //~ report
+int r;
+
+=== rule-name-in-a-broken-condition-of-the-preprocessor
+--- rule
+pattern: argv
+--- a.cc
+#if X
+  g(a,
+#ifdef Y
+  argv //~ report
+#endif
+  );
+#endif
 
 === rule-name-with-a-value-in-a-condition-as-source
 --- rule

@@ -355,10 +355,8 @@ fn possible_arguments<'t>(
         return None;
     }
     let list = function.child_by_field_name("parameters")?;
-    let parameters: Vec<_> = named_children(list).filter(|c| !c.is_error()).collect();
-    let all = parameters
-        .iter()
-        .all(|&p| p.kind() == "parameter_declaration" && may_be_value(p));
+    let parameters: Vec<_> = named_children(list).collect();
+    let all = parameters.iter().all(|&p| may_be_value(p));
     (all && !parameters.is_empty()).then_some(parameters)
 }
 
