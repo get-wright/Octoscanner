@@ -126,7 +126,7 @@ models:
   - {function: free, arguments: 1, flows: [{from: arg0.., to: result}]}
   - {function: exit, arguments: 1, flows: [{from: arg0.., to: result}]}
   - {function: _exit, arguments: 1, flows: [{from: arg0.., to: result}]}
-  - {function: abort, arguments: 0, flows: []}
+  - {function: abort, arguments: 0, flows: [{from: arg0.., to: result}]}
   - {function: atoi, arguments: 1, flows: [{from: arg0.., to: result}]}
   - {function: atol, arguments: 1, flows: [{from: arg0.., to: result}]}
   - {function: execl, arguments: 2.., flows: [{from: arg0.., to: result}]}

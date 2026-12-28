@@ -247,6 +247,12 @@ fn the_shipped_files_load() {
     let only_reads = |name| c.get(name).is_some_and(LibraryModel::only_reads);
     assert!(only_reads("strlen") && only_reads("abort"));
     assert!(!only_reads("strcpy") && !only_reads("fgets") && !only_reads("read"));
+    // Neither says anything of the taint that is not guessed without an entry.
+    let says_more = |name| {
+        c.get(name)
+            .is_some_and(LibraryModel::says_more_than_the_guess)
+    };
+    assert!(!says_more("strlen") && !says_more("abort") && says_more("strcpy"));
     for (name, model) in cpp.iter() {
         assert!(!model.arguments.is_empty(), "{name}: no `arguments`");
     }
