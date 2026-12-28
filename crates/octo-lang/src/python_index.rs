@@ -15,6 +15,7 @@ use crate::python_names::{PythonExports, Wrapper, class_of_body, string_list, wr
 use crate::python_resolve::{
     DottedName, Lead, ModuleNames, Origin, Other, PyResolver, ResolvedEntity,
 };
+use crate::vocab;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallInstr, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FileSymbols, FuncId,
@@ -2472,69 +2473,6 @@ fn is_builtin_exception(name: &str) -> bool {
         && (name.ends_with("Error") || name.ends_with("Exception") || name.ends_with("Warning"))
 }
 
-fn is_python_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "len"
-            | "str"
-            | "int"
-            | "float"
-            | "bool"
-            | "bytes"
-            | "bytearray"
-            | "complex"
-            | "list"
-            | "dict"
-            | "set"
-            | "frozenset"
-            | "tuple"
-            | "range"
-            | "enumerate"
-            | "zip"
-            | "map"
-            | "filter"
-            | "sorted"
-            | "reversed"
-            | "sum"
-            | "min"
-            | "max"
-            | "abs"
-            | "round"
-            | "divmod"
-            | "pow"
-            | "isinstance"
-            | "issubclass"
-            | "type"
-            | "id"
-            | "hash"
-            | "repr"
-            | "format"
-            | "print"
-            | "open"
-            | "super"
-            | "object"
-            | "any"
-            | "all"
-            | "iter"
-            | "next"
-            | "hasattr"
-            | "callable"
-            | "chr"
-            | "ord"
-            | "hex"
-            | "oct"
-            | "bin"
-            | "slice"
-            | "memoryview"
-            | "input"
-            | "staticmethod"
-            | "classmethod"
-            | "property"
-            | "vars"
-            | "dir"
-    )
-}
-
 /// Finds what a call may run. It may run something else as well if the object may have another class,
 /// or the variable that is called another value.
 /// `inner` are the inner functions that the name may be bound to.
@@ -2772,7 +2710,7 @@ fn resolve_call_site(
         if let Some(entity) = &lead.target {
             return entity_to_call_resolution(ctx, call, entity, through_class, resolver);
         }
-        let is_builtin = is_python_builtin(name);
+        let is_builtin = vocab::python().function(name).is_some();
         return match lead.origin {
             // ADR 0002: explicitly imported symbol that failed to resolve emits PrecisionTierGap
             // (skip known Python builtins and unimported external helpers).

@@ -1,0 +1,37 @@
+# The predeclared functions of Go and those of `unsafe`. The format is explained at the top of
+# `vocab/c/libc.yaml`. A function of a package is named by the quoted path of the package, as in
+# `"net/http".Get`, whatever the file calls the package. No method is spelled like that, so one of
+# the same name is not mistaken for it. After a dot import (`import . "unsafe"`) the bare name is
+# left, which finds no entry. A function of the project with the name of a predeclared one is what
+# is called instead.
+version: 1
+models:
+  # `copy(dst, src)` writes elements of `dst` and keeps the others.
+  - function: copy
+    flows: [{from: arg1.., to: arg0}, {from: arg0.., to: result}]
+  # `append` returns a list like its first argument, with the later ones as further elements.
+  - function: append
+    flows: [{from: arg0, to: result}, {from: arg1.., to: result, write: append}]
+
+  # These look only at the type of their argument.
+  - {function: '"unsafe".Sizeof', flows: []}
+  - {function: '"unsafe".Alignof', flows: []}
+  - {function: '"unsafe".Offsetof', flows: []}
+
+  # Known, but nothing says yet what they do.
+  - {function: cap, flows: unknown}
+  - {function: clear, flows: unknown}
+  - {function: close, flows: unknown}
+  - {function: complex, flows: unknown}
+  - {function: delete, flows: unknown}
+  - {function: imag, flows: unknown}
+  - {function: len, flows: unknown}
+  - {function: make, flows: unknown}
+  - {function: max, flows: unknown}
+  - {function: min, flows: unknown}
+  - {function: new, flows: unknown}
+  - {function: panic, flows: unknown}
+  - {function: print, flows: unknown}
+  - {function: println, flows: unknown}
+  - {function: real, flows: unknown}
+  - {function: recover, flows: unknown}

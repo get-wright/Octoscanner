@@ -15,6 +15,14 @@ const VERSION: i64 = 1;
 const METHOD_OF_A_KNOWN_TYPE: &str =
     "a method without `unknown_receiver: true` is not supported yet";
 
+static PYTHON: LazyLock<Vocab> = LazyLock::new(|| {
+    let source = include_str!("../vocab/python/builtins.yaml");
+    shipped(Vocab::default(), "vocab/python/builtins.yaml", source)
+});
+static GO: LazyLock<Vocab> = LazyLock::new(|| {
+    let source = include_str!("../vocab/go/builtins.yaml");
+    shipped(Vocab::default(), "vocab/go/builtins.yaml", source)
+});
 static C: LazyLock<Vocab> = LazyLock::new(|| {
     let source = include_str!("../vocab/c/libc.yaml");
     shipped(Vocab::default(), "vocab/c/libc.yaml", source)
@@ -23,6 +31,16 @@ static CPP: LazyLock<Vocab> = LazyLock::new(|| {
     let source = include_str!("../vocab/cpp/std.yaml");
     shipped(C.clone(), "vocab/cpp/std.yaml", source)
 });
+
+/// The shipped entries for Python.
+pub fn python() -> &'static Vocab {
+    &PYTHON
+}
+
+/// The shipped entries for Go.
+pub fn go() -> &'static Vocab {
+    &GO
+}
 
 /// The shipped entries for C.
 pub fn c() -> &'static Vocab {

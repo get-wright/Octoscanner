@@ -314,3 +314,29 @@ fn the_shipped_files_load() {
         assert!(!model.arguments.is_empty(), "{name}: no `arguments`");
     }
 }
+
+#[test]
+fn the_shipped_files_of_python_and_go_load() {
+    let (python, go) = (vocab::python(), vocab::go());
+    assert!(
+        python
+            .function("len")
+            .is_some_and(|len| len.flows.is_none())
+    );
+    assert!(python.method("append").unwrap().stores_in_receiver());
+    assert!(python.function("append").is_none() && python.method("len").is_none());
+    assert!(go.function("len").is_some_and(|len| len.flows.is_none()));
+    assert!(
+        go.function("\"unsafe\".Sizeof")
+            .is_some_and(LibraryModel::only_reads)
+    );
+    let flow = |from, to, write| Flow { from, to, write };
+    let append = [
+        flow(Place::Arg(0), Place::Result, Write::Part),
+        flow(Place::ArgsFrom(1), Place::Result, Write::Append),
+    ];
+    assert_eq!(
+        go.function("append").unwrap().flows.as_deref(),
+        Some(&append[..])
+    );
+}
