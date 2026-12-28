@@ -2518,3 +2518,19 @@ func f() {
 	use(a)
 	use(b) //~ report
 }
+
+=== rule-package-line-of-two-names-reaches-no-further
+--- rule
+patterns:
+  - pattern: sink($X)
+  - pattern-not-inside: |
+      $Y = safe()
+      ...
+--- a.go
+package m
+
+var a, b = safe()
+
+func f() {
+	sink(a) //~ report
+}

@@ -383,7 +383,8 @@ pub(crate) fn align<'a>(
             if pattern.language == LanguageId::Go
                 && source.node(src_id).detail == AstNodeDetail::VarDecl =>
         {
-            align_go_definitions(pattern, pk, source, sk)
+            let declares = pattern.node(pat_id).detail == AstNodeDetail::VarDecl;
+            align_go_definitions(pattern, pk, source, sk, declares)
         }
         AstNodeKind::Declaration if pattern.language == LanguageId::Go => {
             align_go_names(pk, source, sk)
@@ -1358,6 +1359,7 @@ fn align_go_definitions<'a>(
     pk: &[AstNodeId],
     source: &NormalizedAst,
     sk: &[AstNodeId],
+    declares: bool,
 ) -> Shape<'a> {
     let (&[name, .., value], &[names, .., values]) = (pk, sk) else {
         return Shape::Exact;
@@ -1369,11 +1371,20 @@ fn align_go_definitions<'a>(
     };
     let (name, value, definitions) = match (only_entry(pattern, name), only_entry(pattern, value)) {
         (Some(name), Some(value)) => {
-            let (names, values) = (entries(source, names), entries(source, values));
-            // `var a, b = f(), g()` is left out: a match is the whole line, so a source or a
-            // sanitizer of one pair would act on the other.
-            let first = (names.len() == 1 || values.len() == 1).then(|| (names[0], values[0]));
-            (name, value, first.into_iter().collect())
+            let each_name = entries(source, names);
+            let each_value = entries(source, values);
+            let definitions = if each_name.len() == 1 || each_value.len() == 1 {
+                vec![(each_name[0], each_value[0])]
+            } else if declares {
+                // `var a, b = f(), g()`: a rule with `var` takes the names and the values as
+                // lists.
+                vec![(names, values)]
+            } else {
+                // Without `var` it is left out: a match is the whole line, so a source or a
+                // sanitizer of one pair would act on the other.
+                Vec::new()
+            };
+            (name, value, definitions)
         }
         _ => (name, value, vec![(names, values)]),
     };
@@ -1484,6 +1495,27 @@ fn align_go_struct<'a>(
         }
         _ => Shape::Mismatch,
     })
+}
+
+/// As in Semgrep, a sequence does not start in a package-level declaration of several names and run
+/// on past it.
+fn starts_in_package_group(
+    pattern: &NormalizedAst,
+    pat_stmt: AstNodeId,
+    source: &NormalizedAst,
+    src_stmt: AstNodeId,
+) -> bool {
+    let several_names = |&line: &AstNodeId| match (source.node(line).kind, source.child_ids(line)) {
+        (AstNodeKind::Assign, [names, ..]) => entries(source, *names).len() > 1,
+        (AstNodeKind::Declaration, kids) => kids.len() > 2,
+        _ => false,
+    };
+    let lines = source.child_ids(src_stmt);
+    let is_top = (source.node(src_stmt).parent)
+        .is_some_and(|parent| source.node(parent).kind == AstNodeKind::Module);
+    let starts = (pattern.node(pat_stmt).parent)
+        .is_some_and(|parent| pattern.child_ids(parent).first() == Some(&pat_stmt));
+    is_top && starts && (lines.len() > 1 || lines.iter().any(several_names))
 }
 
 /// A Go `struct { ... }`, which only its text tells from other containers.
@@ -3170,14 +3202,10 @@ pub(crate) fn statement_alternatives(
         out.extend(statement_alternatives(pattern, pat_stmt, source, inner));
     }
     // Each line of a Go `var`, `const` or `type` is a statement of its own.
-    // As in Semgrep, a sequence does not start in a package-level group of several lines and run
-    // on past it.
-    let parent_of = |ast: &NormalizedAst, id: AstNodeId| ast.node(id).parent;
-    let starts_in_group = source.child_ids(src_stmt).len() > 1
-        && parent_of(source, src_stmt).is_some_and(|p| source.node(p).kind == AstNodeKind::Module)
-        && parent_of(pattern, pat_stmt)
-            .is_some_and(|p| pattern.child_ids(p).first() == Some(&pat_stmt));
-    if go_keyword(source, src_stmt).is_some() && !starts_in_group {
+    // Each line of a Go `var`, `const` or `type` is a statement of its own.
+    if go_keyword(source, src_stmt).is_some()
+        && !starts_in_package_group(pattern, pat_stmt, source, src_stmt)
+    {
         let lines = source.child_ids(src_stmt).iter();
         out.extend(lines.map(|&line| (pat_stmt, line)));
     }

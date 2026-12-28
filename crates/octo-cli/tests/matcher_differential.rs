@@ -946,6 +946,8 @@ func f() {
         ("var $X int = src()", &[8]),
         ("const $X = src()", &[4]),
         ("var $X error", &[10, 13]),
+        // With `var`, a metavariable for the value takes the whole list of a line.
+        ("var $X = $V", &[3, 4, 7, 8, 12]),
     ] {
         assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
     }

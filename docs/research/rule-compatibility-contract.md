@@ -257,7 +257,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - Go: `f($X)` misses a call with type arguments, `f[int](1)`; both tools report it.
 - C and C++: a sink with `metavariable-regex` or `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
 - Go: `return $X` does not match a return of several values.
-- Go: a line with several names and several values, `var a, b = f(), g()`, is matched only by a rule that names two variables. A match is the whole line, so a source or a sanitizer of one pair would act on the other; both tools report each pair. A `var` rule also matches a `const`, as in the tools.
+- Go: the pairs of a line with several names and several values, `var a, b = f(), g()`, are not matched one by one, as both tools do: a match is the whole line, so a source or a sanitizer of one pair would act on the other. A rule that names two variables matches the line, and so does a `var` rule whose value is a metavariable or `...`, as `var $X = $V`. A `var` rule also matches a `const`, as in the tools.
 - Go: two statements of one `var ( )` group are not matched as a sequence, and a match that starts in a group is reported on the line of the group.
 - Go: names are compared as text. After a package-level `var a = f()`, a `pattern-not-inside` also excludes a function that declares its own `a`.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
