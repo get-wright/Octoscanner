@@ -7,8 +7,8 @@ use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 
 /// What a note says of the name it is on.
-const NO_VALUE: bool = true;
-pub(crate) const VALUE: bool = false;
+const NO_VALUE: bool = false;
+pub(crate) const VALUE: bool = true;
 
 /// What holds where the lowerer is.
 #[derive(Clone, Copy, Default)]
@@ -31,7 +31,7 @@ pub(crate) struct Names {
 }
 
 impl Names {
-    /// Whether the name at `span` stands for no value.
+    /// Whether the name at `span` can stand for a value.
     pub(crate) fn of(&self, span: ByteSpan) -> bool {
         self.notes.get(&span).copied().unwrap_or(VALUE)
     }
@@ -40,7 +40,7 @@ impl Names {
     pub(crate) fn of_leaf(&self, span: ByteSpan, kind: &str) -> bool {
         let by_grammar = match kind {
             _ if self.scope.lost => VALUE,
-            "type_identifier" | "package_identifier" => !self.scope.types_are_values,
+            "type_identifier" | "package_identifier" => self.scope.types_are_values,
             "template_type"
             | "primitive_type"
             | "sized_type_specifier"
@@ -79,16 +79,16 @@ impl Names {
     }
 
     /// The first note on a span stays: an outer node is seen first and knows more.
-    pub(crate) fn note(&mut self, node: Node<'_>, no_value: bool) {
+    pub(crate) fn note(&mut self, node: Node<'_>, is_value: bool) {
         if !self.scope.lost {
             let span = ByteSpan::new(node.start_byte() as u32, node.end_byte() as u32);
-            self.notes.entry(span).or_insert(no_value);
+            self.notes.entry(span).or_insert(is_value);
         }
     }
 
-    fn note_field(&mut self, node: Node<'_>, field: &str, no_value: bool) {
+    fn note_field(&mut self, node: Node<'_>, field: &str, is_value: bool) {
         if let Some(part) = node.child_by_field_name(field) {
-            self.note(part, no_value);
+            self.note(part, is_value);
         }
     }
 
@@ -100,22 +100,16 @@ impl Names {
         }
     }
 
-    /// Notes what a C or C++ `node` says about the names in it. `may_be_value` tells whether a
-    /// parameter can also be read as an expression.
-    pub(crate) fn note_c<'t>(
-        &mut self,
-        node: Node<'t>,
-        kind: &str,
-        may_be_value: impl Fn(Node<'t>) -> bool,
-    ) {
+    /// Notes what a C or C++ `node` says about the names in it.
+    pub(crate) fn note_c(&mut self, node: Node<'_>, kind: &str) {
         match kind {
             // `int a;` only declares `a`, but `T a(x);` in a function can construct it from `x`.
             // With a value, as in `if (T a = x)`, nothing is only declared.
             "declaration" if node.child_by_field_name("value").is_none() => {
                 let mut cursor = node.walk();
                 for declarator in node.children_by_field_name("declarator", &mut cursor) {
-                    match possible_arguments(declarator, &may_be_value) {
-                        Some((arguments, _)) if is_in_function_body(node) => {
+                    match possible_arguments(declarator) {
+                        Some((arguments, true)) if is_in_function_body(node) => {
                             self.note_arguments(arguments, true);
                         }
                         _ if declarator.kind() != "init_declarator" => {
@@ -133,7 +127,7 @@ impl Names {
                 let mut cursor = node.walk();
                 for declarator in node.children_by_field_name("declarator", &mut cursor) {
                     // `virtual void a() = 0;` gives `a` none.
-                    self.note_declarator(declarator, !valued || is_function(declarator));
+                    self.note_declarator(declarator, valued && !is_function(declarator));
                 }
             }
             // A default value has a field of its own.
@@ -153,8 +147,7 @@ impl Names {
                     // Without a result type it can be a macro with a block: `FOREACH(x, l) {}`.
                     // Outside a function body that takes parameters that can all be arguments.
                     if node.child_by_field_name("type").is_none()
-                        && let Some((arguments, all)) =
-                            possible_arguments(declarator, &may_be_value)
+                        && let Some((arguments, all)) = possible_arguments(declarator)
                     {
                         let in_body = is_in_function_body(node);
                         if all || in_body {
@@ -252,7 +245,7 @@ impl Names {
                 // The name has the span of the key, which is noted with it.
                 self.note(
                     name,
-                    self.scope.keyed == 0 && (exported || !self.scope.foreign),
+                    self.scope.keyed > 0 || (!exported && self.scope.foreign),
                 );
             }
         }
@@ -294,19 +287,25 @@ impl Names {
     }
 
     /// Notes `declarator` and what it is made of, down to the name.
-    fn note_declarator(&mut self, declarator: Node<'_>, no_value: bool) {
+    fn note_declarator(&mut self, declarator: Node<'_>, is_value: bool) {
         for part in declarator_parts(declarator) {
-            self.note(part, no_value);
+            self.note(part, is_value);
         }
     }
 
     /// Notes that the parameters are arguments: the names in them are read. `whole` also takes
     /// `b` in `a * b`, which the grammar reads as what is declared.
-    fn note_arguments(&mut self, parameters: Vec<Node<'_>>, whole: bool) {
-        for parameter in parameters {
+    fn note_arguments(&mut self, mut parameters: Vec<Node<'_>>, whole: bool) {
+        while let Some(parameter) = parameters.pop() {
             self.note(parameter, VALUE);
             if whole && let Some(declarator) = parameter.child_by_field_name("declarator") {
-                self.note_declarator(declarator, VALUE);
+                for part in declarator_parts(declarator) {
+                    self.note(part, VALUE);
+                    // `f(b)` in `a * f(b)` reads as a function with a parameter `b`.
+                    if let Some(list) = part.child_by_field_name("parameters") {
+                        parameters.extend(named_children(list));
+                    }
+                }
             }
             // `ns::a` is nested: the name is the innermost part.
             let mut part = parameter.child_by_field_name("type");
@@ -351,11 +350,8 @@ fn is_function(declarator: Node<'_>) -> bool {
         .is_some_and(|name| name.kind() != "parenthesized_declarator")
 }
 
-/// The parameters of `x` in `T x(a, b);` that can be read as expressions, and whether all can.
-fn possible_arguments<'t>(
-    declarator: Node<'t>,
-    may_be_value: &impl Fn(Node<'t>) -> bool,
-) -> Option<(Vec<Node<'t>>, bool)> {
+/// The parameters of `x` in `T x(a, b);` that can be expressions, and whether all of them can.
+fn possible_arguments(declarator: Node<'_>) -> Option<(Vec<Node<'_>>, bool)> {
     let function = function_declarator(declarator)?;
     let mut name = function.child_by_field_name("declarator")?;
     // `T x [[maybe_unused]](a);`
@@ -372,13 +368,29 @@ fn possible_arguments<'t>(
         return None;
     }
     let list = function.child_by_field_name("parameters")?;
-    let (arguments, others): (Vec<_>, Vec<_>) =
-        named_children(list).partition(|&p| may_be_value(p));
-    (!arguments.is_empty()).then_some((arguments, others.is_empty()))
+    let (declarations, arguments): (Vec<_>, Vec<_>) =
+        named_children(list).partition(|&p| only_declares(p));
+    (!arguments.is_empty()).then_some((arguments, declarations.is_empty()))
+}
+
+/// Whether `parameter` in `T x(parameter);` can only declare: its type is no plain name, it has a
+/// qualifier such as `const`, or a name follows the type. Anything else can be an expression, as
+/// `a * b[0]` can.
+fn only_declares(parameter: Node<'_>) -> bool {
+    let names = ["type_identifier", "qualified_identifier", "template_type"];
+    let products = ["pointer_declarator", "reference_declarator"];
+    let ty = parameter.child_by_field_name("type");
+    !ty.is_some_and(|ty| names.contains(&ty.kind()))
+        || named_children(parameter).any(|part| part.kind() == "type_qualifier")
+        || parameter
+            .child_by_field_name("declarator")
+            .filter(|declarator| !products.contains(&declarator.kind()))
+            .is_some_and(|d| declarator_parts(d).any(|part| part.kind() == "identifier"))
 }
 
 /// How many levels of braces under the written type `ty` have values for keys, as maps, slices and
-/// arrays do, and whether the type below them is of another package.
+/// arrays do, and whether the type below them is of another package. Of a map only the value type is
+/// followed.
 fn braces(mut ty: Option<Node<'_>>) -> (u32, bool) {
     let mut levels = 0;
     while let Some(node) = ty {

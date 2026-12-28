@@ -214,7 +214,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
-        node.no_value = self.names.of(span);
+        node.is_value = self.names.of(span);
         self.nodes.push(node);
         id
     }
@@ -715,7 +715,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             }
             if matches!(ast_kind, AstNodeKind::Identifier | AstNodeKind::Literal) {
                 let id = self.push_node(ast_kind, span, Some(parent), detail);
-                self.nodes[id.0 as usize].no_value = self.names.of_leaf(span, kind_str);
+                self.nodes[id.0 as usize].is_value = self.names.of_leaf(span, kind_str);
                 out.push(id);
                 return;
             }

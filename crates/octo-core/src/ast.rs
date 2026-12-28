@@ -213,9 +213,9 @@ pub struct AstNode {
     pub op_span: ByteSpan,
     /// Typed language-agnostic role/subtype discriminator.
     pub detail: AstNodeDetail,
-    /// The grammar knows the name here as a type, a member, a label, a package or a namespace, or
-    /// as only declared: it stands for no value.
-    pub no_value: bool,
+    /// Whether a name here can stand for a value: not where the grammar knows it as a type, a
+    /// member, a label, a package or a namespace, or as only declared.
+    pub is_value: bool,
 }
 
 impl AstNode {
@@ -234,7 +234,7 @@ impl AstNode {
             child_len,
             op_span: ByteSpan::new(0, 0),
             detail: AstNodeDetail::None,
-            no_value: false,
+            is_value: true,
         }
     }
 

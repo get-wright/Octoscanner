@@ -821,7 +821,7 @@ pub(crate) fn may_start_at(
 /// is a value.
 fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let node = ast.node(id);
-    if node.no_value {
+    if !node.is_value {
         return false;
     }
     let Some(parent) = node.parent else {

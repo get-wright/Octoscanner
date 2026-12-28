@@ -1311,6 +1311,16 @@ void f() {
     Widget w2(a & argv); //~ report
     T x [[maybe_unused]](argv); //~ report
     foreach (const T &x2, argv) {} //~ report
+    // A name and `*`, `&` or `&&` can begin a product.
+    std::vector<int> x3(argv * dims[1]); //~ report
+    T x4(a * *argv); //~ report
+    T x5(a & argv[0]); //~ report
+    T x6(a && argv()); //~ report
+    T x7(a * argv[0], b); //~ report
+    T x8(a * f(argv)); //~ report
+    T x9(argv * sizeof(b)); //~ report
+    T x10(argv...); //~ report
+    T x11(ns::v * argv); //~ report
     // With a value: in a condition, with attributes, built by a constructor.
     if (T *t = argv) {} //~ report
     while (T t = argv) {} //~ report
@@ -1420,6 +1430,9 @@ void f() {
     argv a(1);
     T argv();
     int argv(int);
+    void consume(T *argv, int);
+    T g9(argv, const T &b);
+    T g10(T argv);
     [](int argv) {};
     // Members.
     x.argv();

@@ -552,7 +552,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
-        node.no_value = self.names.of(span);
+        node.is_value = self.names.of(span);
         self.nodes.push(node);
         id
     }
@@ -729,9 +729,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             return;
         }
         // Before the children, so that an outer node is noted first.
-        let mut names = std::mem::take(&mut self.names);
-        names.note_c(node, kind_str, |param| self.may_be_value(param, depth));
-        self.names = names;
+        self.names.note_c(node, kind_str);
 
         // Check pattern hole substitution before ordinary identifier lowering.
         if let Some(hm) = self.hole_map
@@ -1127,7 +1125,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             AstNodeKind::Identifier | AstNodeKind::Literal | AstNodeKind::Operator
         ) {
             let id = self.push_node(ast_kind, span, Some(parent), detail);
-            self.nodes[id.0 as usize].no_value = self.names.of_leaf(span, kind_str);
+            self.nodes[id.0 as usize].is_value = self.names.of_leaf(span, kind_str);
             out.push(id);
             return;
         }
