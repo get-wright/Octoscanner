@@ -2353,6 +2353,22 @@ def add(a, b=""):
 def append(a, b=""):
     return f"{a}{b}"
 
+=== project-function-named-like-a-container-method
+--- a.py
+from mine import add
+import mine
+import quiet
+def main():
+    sink(add(src())) #~ report
+    sink(mine.add(src())) #~ report
+    sink(quiet.add(src()))
+--- mine.py
+def add(x):
+    return x
+--- quiet.py
+def add(x):
+    return "k"
+
 === container-method-beside-an-imported-name
 --- a.py
 from vendor import lib
