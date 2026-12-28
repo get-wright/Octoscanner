@@ -1,0 +1,135 @@
+# The functions of C and POSIX that are known, as their headers declare them. See ADR 0006.
+#
+# `arguments` is how many a call can have: a function of another number of arguments that has one
+# of these names is another function.
+#
+# `flows` is all that the function does with the data it is given. `flows: []` passes nothing on,
+# and `flows: unknown` does not say: the effect is guessed, as for a function without an entry.
+#
+# A write with `replace` always leaves a complete value: the function ends the string it writes, so
+# nothing that was there can still be read as part of it. Without it the taint the buffer had
+# stays, as for these:
+# - `memcpy`, `memmove` and `recv` write as many bytes as they are told or receive, and what
+#   follows those bytes is still there.
+# - `strncpy` and `stpncpy` leave the terminator out when the source does not fit, and the string
+#   then runs on into the old bytes.
+# - `strcat` and `strncat` write after the old string.
+# - `scanf` and `fscanf` write what the format says, which an entry does not see: `%c` writes one
+#   character and no terminator.
+#
+# `fgets` leaves the buffer alone when it fails, and `snprintf` when it is given a size of 0; code
+# that reads the buffer anyway is not modeled.
+version: 1
+models:
+  # Writes to the first argument, which the result points to as well.
+  - function: strcpy
+    arguments: 2
+    flows: [{from: arg1.., to: arg0, write: replace}, {from: arg0.., to: result}]
+  - function: stpcpy
+    arguments: 2
+    flows: [{from: arg1.., to: arg0, write: replace}, {from: arg0.., to: result}]
+  - function: sprintf
+    arguments: 2..
+    flows: [{from: arg1.., to: arg0, write: replace}, {from: arg0.., to: result}]
+  - function: snprintf
+    arguments: 3..
+    flows: [{from: arg1.., to: arg0, write: replace}, {from: arg0.., to: result}]
+  - function: vsprintf
+    arguments: 3
+    flows: [{from: arg1.., to: arg0, write: replace}, {from: arg0.., to: result}]
+  - function: vsnprintf
+    arguments: 4
+    flows: [{from: arg1.., to: arg0, write: replace}, {from: arg0.., to: result}]
+  - function: strncpy
+    arguments: 3
+    flows: [{from: arg1.., to: arg0}, {from: arg0.., to: result}]
+  - function: stpncpy
+    arguments: 3
+    flows: [{from: arg1.., to: arg0}, {from: arg0.., to: result}]
+  - function: memcpy
+    arguments: 3
+    flows: [{from: arg1.., to: arg0}, {from: arg0.., to: result}]
+  - function: memmove
+    arguments: 3
+    flows: [{from: arg1.., to: arg0}, {from: arg0.., to: result}]
+  - function: strcat
+    arguments: 2
+    flows: [{from: arg1.., to: arg0, write: append}, {from: arg0.., to: result}]
+  - function: strncat
+    arguments: 3
+    flows: [{from: arg1.., to: arg0, write: append}, {from: arg0.., to: result}]
+
+  # Input from outside.
+  - function: fgets
+    arguments: 3
+    flows: [{from: arg0.., to: result}]
+    fills: [{to: arg0, write: replace}]
+  - function: recv
+    arguments: 4
+    flows: [{from: arg0.., to: result}]
+    fills: [{to: arg1}]
+  - function: scanf
+    arguments: 1..
+    flows: [{from: arg0.., to: result}]
+    fills: [{to: arg1..}]
+  - function: fscanf
+    arguments: 2..
+    flows: [{from: arg0.., to: result}]
+    fills: [{to: arg2..}]
+
+  # These change no variable of the program that calls them. The C standard and POSIX declare
+  # every pointer that they take `const`, and `free` only takes memory back. `printf` is not one
+  # of them, as `%n` writes through an argument, and neither is one that writes to a stream it
+  # gets. Their result is said to have what they are given, as for a function without an entry.
+  - {function: system, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: popen, arguments: 2, flows: [{from: arg0.., to: result}]}
+  - {function: puts, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: memcmp, arguments: 3, flows: [{from: arg0.., to: result}]}
+  - {function: strlen, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: strcmp, arguments: 2, flows: [{from: arg0.., to: result}]}
+  - {function: strncmp, arguments: 3, flows: [{from: arg0.., to: result}]}
+  - {function: strchr, arguments: 2, flows: [{from: arg0.., to: result}]}
+  - {function: strrchr, arguments: 2, flows: [{from: arg0.., to: result}]}
+  - {function: strstr, arguments: 2, flows: [{from: arg0.., to: result}]}
+  - {function: strdup, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: strndup, arguments: 2, flows: [{from: arg0.., to: result}]}
+  - {function: fopen, arguments: 2, flows: [{from: arg0.., to: result}]}
+  # `open` takes a mode or none.
+  - {function: open, arguments: 2..3, flows: [{from: arg0.., to: result}]}
+  - {function: close, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: write, arguments: 3, flows: [{from: arg0.., to: result}]}
+  - {function: getenv, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: malloc, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: calloc, arguments: 2, flows: [{from: arg0.., to: result}]}
+  - {function: free, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: exit, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: _exit, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: abort, arguments: 0, flows: []}
+  - {function: atoi, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: atol, arguments: 1, flows: [{from: arg0.., to: result}]}
+  - {function: execl, arguments: 2.., flows: [{from: arg0.., to: result}]}
+  - {function: execle, arguments: 2.., flows: [{from: arg0.., to: result}]}
+  - {function: execlp, arguments: 2.., flows: [{from: arg0.., to: result}]}
+  - {function: execv, arguments: 2, flows: [{from: arg0.., to: result}]}
+  - {function: execve, arguments: 3, flows: [{from: arg0.., to: result}]}
+  - {function: execvp, arguments: 2, flows: [{from: arg0.., to: result}]}
+
+  # An operator on types that the grammar reads as a call.
+  - {function: __builtin_types_compatible_p, arguments: 2, flows: []}
+
+  # Known, but nothing says yet what they write.
+  - {function: pclose, arguments: 1, flows: unknown}
+  - {function: fputs, arguments: 2, flows: unknown}
+  - {function: printf, arguments: 1.., flows: unknown}
+  - {function: fprintf, arguments: 2.., flows: unknown}
+  - {function: vprintf, arguments: 2, flows: unknown}
+  - {function: vfprintf, arguments: 3, flows: unknown}
+  - {function: memset, arguments: 3, flows: unknown}
+  - {function: freopen, arguments: 3, flows: unknown}
+  - {function: fclose, arguments: 1, flows: unknown}
+  - {function: fread, arguments: 4, flows: unknown}
+  - {function: fwrite, arguments: 4, flows: unknown}
+  - {function: read, arguments: 3, flows: unknown}
+  - {function: realloc, arguments: 2, flows: unknown}
+  - {function: strtol, arguments: 3, flows: unknown}
+  - {function: strtoul, arguments: 3, flows: unknown}

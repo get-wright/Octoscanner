@@ -1,9 +1,119 @@
-//! The library functions whose effect is known, each with the least and the most number of
-//! arguments that a call of it can have, and whether a call can mean one of them. A function of
-//! another number of arguments that has the name of one of them is not that function.
+//! What is known about library functions: how data moves through a call of one, and how many
+//! arguments such a call can have. A function of another number of arguments that has the name of
+//! one of them is not that function. The entries come from vocab files (ADR 0006).
 
 use crate::without_std_prefix;
+use rustc_hash::FxHashMap;
 use std::ops::RangeInclusive;
+
+/// Where data is taken from or written to in a call.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Place {
+    Receiver,
+    /// The argument at this position, counted from 0.
+    Arg(usize),
+    /// The argument at this position and all that are passed after it.
+    ArgsFrom(usize),
+    Result,
+}
+
+impl Place {
+    /// Whether the argument at `position` belongs to this place.
+    pub fn has_arg(self, position: usize) -> bool {
+        match self {
+            Self::Arg(only) => position == only,
+            Self::ArgsFrom(first) => position >= first,
+            Self::Receiver | Self::Result => false,
+        }
+    }
+}
+
+/// What a write leaves of what its destination held.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum Write {
+    /// It changes part of it: the taint it had stays.
+    #[default]
+    Part,
+    /// Nothing of it is left.
+    Replace,
+    /// It adds after it. To a result that is a list, it adds elements.
+    Append,
+}
+
+/// Data that a function passes on.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Flow {
+    pub from: Place,
+    pub to: Place,
+    pub write: Write,
+}
+
+/// Data from outside that a function writes to an argument, as `fgets` does. It counts only if a
+/// rule names the call as a taint source: the fill does not make the function a source.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Fill {
+    pub to: Place,
+    pub write: Write,
+}
+
+/// What a vocab says about one function.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LibraryModel {
+    /// How many arguments a call of it can have, as one or several ranges. Empty: any number.
+    pub arguments: Vec<RangeInclusive<usize>>,
+    /// All that it does with the data it is given. `None` if the function is known and what it
+    /// does is not said: that is guessed as for any other call.
+    pub flows: Option<Vec<Flow>>,
+    pub fills: Vec<Fill>,
+}
+
+impl LibraryModel {
+    /// Whether a call passes more arguments than the function can have. See [`passes_more`].
+    pub fn passes_more(&self, written: usize, packs: usize) -> bool {
+        let mut ranges = self.arguments.iter().peekable();
+        ranges.peek().is_some() && ranges.all(|takes| passes_more(takes, written, packs))
+    }
+
+    /// Whether a call can mean the function. See [`may_take`].
+    pub fn may_take(&self, written: usize, packs: usize) -> bool {
+        let mut ranges = self.arguments.iter();
+        self.arguments.is_empty() || ranges.any(|takes| may_take(takes, written, packs))
+    }
+
+    /// Whether the function changes nothing that the caller has: all that it passes on is in its
+    /// result, and nothing comes in from outside.
+    pub fn only_reads(&self) -> bool {
+        let to_result = |flows: &Vec<Flow>| flows.iter().all(|flow| flow.to == Place::Result);
+        self.fills.is_empty() && self.flows.as_ref().is_some_and(to_result)
+    }
+}
+
+/// The functions of a language that have an entry, by name.
+#[derive(Clone, Debug, Default)]
+pub struct FunctionModels {
+    by_name: FxHashMap<String, LibraryModel>,
+}
+
+impl FunctionModels {
+    /// The entry of the function `name`, which may be written with `std::` or `::`.
+    pub fn get(&self, name: &str) -> Option<&LibraryModel> {
+        self.by_name.get(without_std_prefix(name))
+    }
+
+    /// Adds the entry of `name`, or returns false if it has one.
+    pub fn add(&mut self, name: &str, model: LibraryModel) -> bool {
+        let is_new = !self.by_name.contains_key(name);
+        if is_new {
+            self.by_name.insert(name.to_string(), model);
+        }
+        is_new
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &LibraryModel)> {
+        let entries = self.by_name.iter();
+        entries.map(|(name, model)| (name.as_str(), model))
+    }
+}
 
 /// Any number of further arguments.
 const MORE: usize = usize::MAX;

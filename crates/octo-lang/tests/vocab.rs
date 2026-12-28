@@ -1,0 +1,220 @@
+//! The reader of vocab files, and the shipped ones.
+
+use octo_core::{Fill, Flow, FunctionModels, LibraryModel, Place, Write};
+use octo_lang::vocab::{self, VocabError};
+
+fn read(source: &str) -> Result<FunctionModels, VocabError> {
+    let mut functions = FunctionModels::default();
+    vocab::read(&mut functions, "v.yaml", source)?;
+    Ok(functions)
+}
+
+#[test]
+fn an_entry_says_what_a_function_does() {
+    let functions = read(
+        "version: 1
+models:
+  - function: sprintf
+    arguments: 2..
+    flows:
+      - {from: arg1.., to: arg0, write: replace}
+      - {from: arg0.., to: result}
+  - function: fgets
+    arguments: 3
+    flows: []
+    fills: [{to: arg0}]
+  - function: move
+    arguments: [1, 3..4]
+    flows: unknown
+",
+    )
+    .unwrap();
+    let flow = |from, to, write| Flow { from, to, write };
+    let sprintf = LibraryModel {
+        arguments: vec![2..=usize::MAX],
+        flows: Some(vec![
+            flow(Place::ArgsFrom(1), Place::Arg(0), Write::Replace),
+            flow(Place::ArgsFrom(0), Place::Result, Write::Part),
+        ]),
+        fills: Vec::new(),
+    };
+    assert_eq!(functions.get("std::sprintf"), Some(&sprintf));
+    let fgets = functions.get("::fgets").unwrap();
+    let filled = Fill {
+        to: Place::Arg(0),
+        write: Write::Part,
+    };
+    assert_eq!(fgets.fills, [filled]);
+    let moves = functions.get("move").unwrap();
+    assert_eq!(moves.arguments, [1..=1, 3..=4]);
+    assert_eq!(moves.flows, None);
+}
+
+/// Each mistake is an error that names the file, the line and the column.
+#[test]
+fn a_mistake_is_reported_with_its_place() {
+    let model = |lines: &str| format!("version: 1\nmodels:\n  - function: f\n{lines}");
+    let flow = |flow: &str| model(&format!("    flows:\n      - {flow}\n"));
+    let cases = [
+        (
+            "version: 1\nmodels: [\n".to_string(),
+            "3:1",
+            "not valid YAML",
+        ),
+        (String::new(), "1:1", "is empty"),
+        (
+            "version: 1\n---\nversion: 1\n".to_string(),
+            "3:1",
+            "one YAML document",
+        ),
+        ("- 1\n".to_string(), "1:1", "expected a mapping"),
+        (
+            "version: 1\nmodels: []\nmodel: []\n".to_string(),
+            "3:1",
+            "unknown key `model`",
+        ),
+        ("models: []\n".to_string(), "1:1", "missing `version`"),
+        (
+            "version: 2\nmodels: []\n".to_string(),
+            "1:10",
+            "`version` must be 1",
+        ),
+        (
+            "version: \"1\"\nmodels: []\n".to_string(),
+            "1:10",
+            "`version` must be 1",
+        ),
+        ("version: 1\n".to_string(), "1:1", "missing `models`"),
+        (
+            "version: 1\nmodels: {}\n".to_string(),
+            "2:9",
+            "expected a list",
+        ),
+        (
+            "version: 1\nmodels: [f]\n".to_string(),
+            "2:10",
+            "expected a mapping",
+        ),
+        (
+            "version: 1\nmodels:\n  - flows: []\n".to_string(),
+            "3:5",
+            "missing `function`",
+        ),
+        (
+            "version: 1\nmodels:\n  - function: 3\n    flows: []\n".to_string(),
+            "3:15",
+            "name of a function",
+        ),
+        (
+            model("    flows: []\n    calls: []\n"),
+            "5:5",
+            "unknown key `calls`",
+        ),
+        (model("    arguments: 1\n"), "3:5", "missing `flows`"),
+        (model("    flows: none\n"), "4:12", "a list or `unknown`"),
+        (
+            model("    flows: []\n  - function: f\n    flows: []\n"),
+            "5:15",
+            "`f` has an entry already",
+        ),
+        (
+            model("    flows: []\n    flows: []\n"),
+            "5:5",
+            "not valid YAML",
+        ),
+        (
+            model("    arguments: 3..2\n    flows: []\n"),
+            "4:16",
+            "a number of arguments",
+        ),
+        (
+            model("    arguments: -1\n    flows: []\n"),
+            "4:16",
+            "a number of arguments",
+        ),
+        (
+            model("    arguments: [1, two]\n    flows: []\n"),
+            "4:20",
+            "a number of arguments",
+        ),
+        (
+            model("    arguments: []\n    flows: []\n"),
+            "4:16",
+            "a number of arguments",
+        ),
+        (flow("{to: result}"), "5:9", "missing `from`"),
+        (flow("{from: arg0}"), "5:9", "missing `to`"),
+        (
+            flow("{from: arg0, to: result, when: 1}"),
+            "5:34",
+            "unknown key `when`",
+        ),
+        (
+            flow("{from: arg, to: result}"),
+            "5:16",
+            "unknown place `arg`",
+        ),
+        (
+            flow("{from: arg+1, to: result}"),
+            "5:16",
+            "unknown place `arg+1`",
+        ),
+        (
+            flow("{from: result, to: arg0}"),
+            "5:16",
+            "no data comes from `result`",
+        ),
+        (flow("{from: arg0, to: ret}"), "5:26", "unknown place `ret`"),
+        (
+            flow("{from: arg0, to: arg1, write: all}"),
+            "5:39",
+            "`part`, `replace` or `append`",
+        ),
+        (
+            model("    flows: []\n    fills: [{to: result}]\n"),
+            "5:18",
+            "a fill goes to an argument",
+        ),
+        (
+            model("    flows: []\n    fills: [{from: arg0, to: arg1}]\n"),
+            "5:14",
+            "unknown key `from`",
+        ),
+        (
+            model("    flows: []\n    fills: [{write: part}]\n"),
+            "5:13",
+            "missing `to`",
+        ),
+    ];
+    for (source, place, message) in cases {
+        let error = read(&source).expect_err(&source).to_string();
+        assert!(
+            error.starts_with(&format!("v.yaml:{place}: ")) && error.contains(message),
+            "{source:?} gives {error:?}"
+        );
+    }
+}
+
+/// Several files make up one vocab, and no function has two entries in it.
+#[test]
+fn a_function_of_an_earlier_file_cannot_have_a_second_entry() {
+    let entry = "version: 1\nmodels:\n  - {function: f, flows: []}\n";
+    let mut functions = read(entry).unwrap();
+    let error = vocab::read(&mut functions, "w.yaml", entry).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "w.yaml:3:16: the function `f` has an entry already"
+    );
+}
+
+/// A mistake in a shipped file fails here: they are read when first asked for.
+#[test]
+fn the_shipped_files_load() {
+    let (c, cpp) = (vocab::c_functions(), vocab::cpp_functions());
+    assert!(c.get("strcpy").is_some());
+    assert!(c.get("move").is_none());
+    assert!(cpp.get("strcpy").is_some() && cpp.get("move").is_some());
+    for (name, model) in cpp.iter() {
+        assert!(!model.arguments.is_empty(), "{name}: no `arguments`");
+    }
+}
