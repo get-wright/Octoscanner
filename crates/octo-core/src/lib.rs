@@ -14,6 +14,7 @@ pub mod program;
 pub mod report;
 pub mod rule;
 pub mod span;
+pub mod yaml;
 
 pub use ast::{
     AstNode, AstNodeDetail, AstNodeKind, ClauseKind, ContainerKind, HoleKind, JumpKind,

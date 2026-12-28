@@ -4,7 +4,8 @@ use crate::semantics::{
     lift_string_metavariables, tokens,
 };
 use crate::text_regex::TextRegex;
-use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
+use crate::yaml_util::{as_bool, location_in_scalar, yaml_to_json};
+use octo_core::yaml::{SourceIndex, as_str};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, DirectCallPatternSpec,
     ExactnessDefaults, HoleKind, IndirectArgConstraint, LanguageId, ParsedPattern, PatternHoleKind,
@@ -1764,7 +1765,7 @@ fn compile_pattern_scalar(
                     let span = ByteSpan::new(start as u32, (start + name.len()) as u32);
                     ctx.push_error(
                         RuleConfigErrorCode::PatternParse,
-                        ctx.index.location_in_scalar(value_node.span, raw, span),
+                        location_in_scalar(ctx.index, value_node.span, raw, span),
                         Some(name.clone()),
                         format!("failed to parse {lang} pattern: {kind} metavariable `{name}` is not supported in this profile"),
                     );
@@ -1775,7 +1776,7 @@ fn compile_pattern_scalar(
                     let span = ByteSpan::new(start as u32, (start + literal.len()) as u32);
                     ctx.push_error(
                         RuleConfigErrorCode::UnsupportedOperator,
-                        ctx.index.location_in_scalar(value_node.span, raw, span),
+                        location_in_scalar(ctx.index, value_node.span, raw, span),
                         Some(literal.to_string()),
                         "regex string patterns (`\"=~/.../\"`) are not supported in this profile",
                     );
@@ -1785,8 +1786,7 @@ fn compile_pattern_scalar(
                     let end = raw.trim_end().len() as u32;
                     ctx.push_error(
                         code,
-                        ctx.index
-                            .location_in_scalar(value_node.span, raw, ByteSpan::new(0, end)),
+                        location_in_scalar(ctx.index, value_node.span, raw, ByteSpan::new(0, end)),
                         Some(raw.trim_end().to_string()),
                         message,
                     );
@@ -1796,8 +1796,7 @@ fn compile_pattern_scalar(
                     let end = raw.trim_end().len() as u32;
                     ctx.push_error(
                         RuleConfigErrorCode::UnsupportedOperator,
-                        ctx.index
-                            .location_in_scalar(value_node.span, raw, ByteSpan::new(0, end)),
+                        location_in_scalar(ctx.index, value_node.span, raw, ByteSpan::new(0, end)),
                         Some(raw.trim_end().to_string()),
                         message,
                     );
@@ -1811,7 +1810,7 @@ fn compile_pattern_scalar(
                 parsed_list.push(parsed);
             }
             Err(err) => {
-                let loc = ctx.index.location_in_scalar(value_node.span, raw, err.span);
+                let loc = location_in_scalar(ctx.index, value_node.span, raw, err.span);
                 let s = (err.span.start as usize).min(raw.len());
                 let e = (err.span.end as usize).min(raw.len()).max(s);
                 let span_text = if s < e {

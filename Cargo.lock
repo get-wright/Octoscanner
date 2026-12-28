@@ -427,6 +427,8 @@ name = "octo-core"
 version = "0.1.0"
 dependencies = [
  "rustc-hash",
+ "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "thiserror",
