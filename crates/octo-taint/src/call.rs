@@ -213,16 +213,14 @@ impl<'a> LibraryCalls<'a> {
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
-    /// The entry for what `call` names: that of a function, if it is called without a receiver,
-    /// or else that of a method.
+    /// The entry for what `call` names: that of a method if it has a receiver, or else that of a
+    /// function. A function may have the name of a method and do something else.
     fn entry(&self, call: &CallInstr) -> Option<&'a LibraryModel> {
         let name = callee_name(call)?;
-        let function = match call.receiver {
-            Some(_) => None,
+        match call.receiver {
+            Some(_) => self.vocab.method(name.rsplit('.').next()?),
             None => self.vocab.function(name),
-        };
-        let method = name.rsplit('.').next()?;
-        function.or_else(|| self.vocab.method(method))
+        }
     }
 
     /// The places that `call`, the instruction `instr`, may fill because it passes their address to
@@ -361,8 +359,7 @@ impl<'a, T> CallValues<'a, T> {
     }
 }
 
-/// Whether `model` says what `call` does. A method that is called without a receiver is another
-/// function.
+/// Whether `model` says what `call` does, and the variable that it stores in is known.
 pub(crate) fn is_modeled(model: Option<&LibraryModel>, call: &CallInstr) -> bool {
     model.is_some_and(|model| !model.stores_in_receiver() || filled_receiver(model, call).is_some())
 }

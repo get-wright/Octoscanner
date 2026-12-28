@@ -2305,3 +2305,25 @@ def go():
     Holder().use()
 go()
 Factory = Quiet
+
+=== function-named-like-a-container-method
+--- a.py
+from operator import add
+from vendor.lib import add as plus, append
+def main():
+    sink(add("a", "b"))
+    sink(add(src(), "x")) #~ report
+    sink(append("", b=src())) #~ report
+    x = add(src(), "x")
+    sink(x) #~ report
+    sink(plus(src(), "x")) #~ report
+    inside()
+def inside():
+    from vendor.lib import add
+    sink(add(src(), "x")) #~ report
+--- vendor/lib.py
+# A folder `vendor` is not scanned: these are functions of a library.
+def add(a, b=""):
+    return f"{a}{b}"
+def append(a, b=""):
+    return f"{a}{b}"
