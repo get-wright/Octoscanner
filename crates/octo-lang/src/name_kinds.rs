@@ -374,6 +374,15 @@ impl Names {
                     continue;
                 }
                 "splat_pattern" => self.note_all(node, NameKind::Declared),
+                // The class in `case a()` is read.
+                "class_pattern" => {
+                    if parts
+                        .next()
+                        .is_some_and(|class| class.named_child_count() > 1)
+                    {
+                        parts = named_children(node);
+                    }
+                }
                 "keyword_pattern" => {
                     if let Some(name) = parts.next() {
                         self.note(name, NameKind::Member);

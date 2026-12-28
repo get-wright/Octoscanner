@@ -2007,6 +2007,8 @@ lambda: argv #~ report
 match x:
     case argv.y: #~ report
         pass
+    case argv(): #~ report
+        pass
     case 1 if argv: #~ report
         pass
 
@@ -2059,8 +2061,6 @@ match x:
     case C(argv=1):
         pass
     case C() as argv:
-        pass
-    case argv():
         pass
     case argv:
         pass
