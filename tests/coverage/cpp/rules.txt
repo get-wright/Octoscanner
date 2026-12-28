@@ -1275,6 +1275,7 @@ struct L { int argv = 1; }; //~ report
 struct M { int argv{1}; }; //~ report
 class N { int x = argv; }; //~ report
 struct P2 { void (*argv)(int) = nullptr; }; //~ report
+TEST_F(Suite, argv) {} //~ report
 void f() {
     auto argv = 1; //~ report
     int argv{1}; //~ report
