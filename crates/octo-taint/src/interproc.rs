@@ -5262,6 +5262,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         }
                     }
                     let values = CallValues {
+                        call,
                         receiver: recv_shape.as_ref(),
                         args: &given,
                         kwargs: &kwarg_shapes,
@@ -5279,6 +5280,7 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
 
                 let values = CallValues {
+                    call,
                     receiver: recv_shape.as_ref(),
                     args: &arg_shapes,
                     kwargs: &kwarg_shapes,

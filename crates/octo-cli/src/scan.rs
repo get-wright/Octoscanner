@@ -1438,6 +1438,7 @@ pub fn run_scan_with_cfg_threshold(
                                 &target.rel_path,
                                 &lowered,
                                 &file_cfgs,
+                                &vocabs.python,
                             );
                             file_cfgs.drop_symbols();
                             let (cfgs, rule_endpoints) = if py_two_pass {
@@ -1462,6 +1463,7 @@ pub fn run_scan_with_cfg_threshold(
                                 &lowered.ast,
                                 &file_cfgs,
                                 &go_target,
+                                &vocabs.go,
                             );
                             file_cfgs.drop_symbols();
                             let (cfgs, rule_endpoints) = if go_two_pass {

@@ -20,8 +20,7 @@ use crate::solver::{Stop, TaintLimits};
 use octo_core::{
     ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
-    ParamRef, Place, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator,
-    UNPACKED_ARGS_MARKER, VarBase, Vocab,
+    ParamRef, Place, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator, VarBase, Vocab,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -832,10 +831,7 @@ impl Function<'_> {
                     if let Some(site) = site
                         && !targets.is_empty()
                     {
-                        let unpacked = call
-                            .kwargs
-                            .iter()
-                            .any(|(name, _)| name == UNPACKED_ARGS_MARKER);
+                        let unpacked = call.unpacks_arguments();
                         let passed = |input: &Input| match *input {
                             Input::Receiver => receiver.unwrap_or(0),
                             Input::Arg(i) => args.get(i).copied().unwrap_or(0),
@@ -982,6 +978,7 @@ impl Function<'_> {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);
                         }
                         let values = CallValues {
+                            call,
                             receiver: receiver.as_ref(),
                             args: &args,
                             kwargs: &kwargs,

@@ -37,7 +37,14 @@ fn summarize(
 ) -> octo_lang::GoFileIndexSummary {
     let lowered = parse_and_lower_file(file_id, LanguageId::Go, Arc::from(src));
     let cfgs = lower_file_to_cfgs(&lowered.ast, file_id);
-    extract_go_file_summary(file_id, rel_path, &lowered.ast, &cfgs, target)
+    extract_go_file_summary(
+        file_id,
+        rel_path,
+        &lowered.ast,
+        &cfgs,
+        target,
+        octo_lang::vocab::go(),
+    )
 }
 
 #[test]

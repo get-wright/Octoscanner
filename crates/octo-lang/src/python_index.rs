@@ -21,7 +21,7 @@ use octo_core::{
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FileSymbols, FuncId,
     FuncMeta, FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
     LanguageId, LoopKind, NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval,
-    RvalKind, ScopeId, SelfArg, SelfArgs, SymbolId, VarBase,
+    RvalKind, ScopeId, SelfArg, SelfArgs, SymbolId, VarBase, Vocab,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -328,6 +328,8 @@ pub struct PyCallHint {
     pub receiver_is_self_attr: Option<String>,
     pub receiver_dotted: Option<Arc<DottedName>>,
     pub method_name: Option<String>,
+    /// An entry of the vocab says what it does, so it is no call that could not be resolved.
+    pub is_described: bool,
 }
 
 /// Normalizes a path string to forward slashes without leading `./` or trailing `/`.
@@ -349,6 +351,7 @@ pub fn extract_file_index_summary(
     rel_path: &str,
     lowered: &LoweredFile,
     cfgs: &FileCfgs,
+    vocab: &Vocab,
 ) -> FileIndexSummary {
     let ast = &lowered.ast;
     let exports = match &lowered.imports {
@@ -378,7 +381,7 @@ pub fn extract_file_index_summary(
         incomplete: cfgs.incomplete.clone(),
     };
 
-    let names = CalleeNames::new(lowered, cfgs, &cfg_by_span);
+    let names = CalleeNames::new(lowered, cfgs, &cfg_by_span, vocab);
     summary.module_aliases = names.of_module();
     let mut seen_funcs: FxHashSet<CallableId> = FxHashSet::default();
     let root_children = ast.child_ids(ast.root).to_vec();
@@ -948,6 +951,8 @@ struct CalleeNames<'a> {
     symbols: &'a FileSymbols,
     /// The functions and lambdas of the file, by where they are written.
     cfg_by_span: &'a FxHashMap<ByteSpan, CallableId>,
+    /// What is known of library functions.
+    vocab: &'a Vocab,
 }
 
 impl<'a> CalleeNames<'a> {
@@ -955,8 +960,10 @@ impl<'a> CalleeNames<'a> {
         lowered: &'a LoweredFile,
         cfgs: &'a FileCfgs,
         cfg_by_span: &'a FxHashMap<ByteSpan, CallableId>,
+        vocab: &'a Vocab,
     ) -> Self {
         Self {
+            vocab,
             cfg_by_span,
             ast: &lowered.ast,
             meanings: &lowered.meanings,
@@ -1275,6 +1282,7 @@ fn extract_cfg_facts(
                         receiver_is_self_attr: recv_self_attr,
                         receiver_dotted,
                         method_name,
+                        is_described: names.vocab.of_full_name(cfg, call).is_some(),
                     });
                 }
                 IlInstrKind::Assign { dst, src } => {
@@ -2714,7 +2722,7 @@ fn resolve_call_site(
         return match lead.origin {
             // ADR 0002: explicitly imported symbol that failed to resolve emits PrecisionTierGap
             // (skip known Python builtins and unimported external helpers).
-            Origin::Import if !is_builtin && !name.contains('.') => {
+            Origin::Import if !is_builtin && !name.contains('.') && !call.is_described => {
                 lost_call(call, unsupported, resolver)
             }
             // A builtin's behaviour is known: it resolves to no project code, not to a lost call.

@@ -205,23 +205,17 @@ impl<'a> LibraryCalls<'a> {
         if self.cfg.nesting.called.contains_key(&instr) {
             return None;
         }
-        // An entry that is found by the full name is surely meant, and believed whatever it says.
-        let model = match self.in_package(call).filter(|model| model.flows.is_some()) {
-            Some(model) => model,
-            None => self
-                .entry(call)
-                .filter(|model| model.says_more_than_the_guess())?,
-        };
+        // Source in the scan wins over an entry, also where the call only may go to it.
+        let described = self.vocab.of_full_name(self.cfg, call);
+        if let Some(model) = described.filter(|_| !self.may_go_to_project(instr)) {
+            return Some(model);
+        }
         // With more arguments than the library function takes, it is another one. Fewer may be
         // all that is written: a macro of a header that was not found may stand for several.
+        let model = self
+            .entry(call)
+            .filter(|model| model.says_more_than_the_guess())?;
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
-    }
-
-    /// The entry of the function of a package that `call` goes to.
-    fn in_package(&self, call: &CallInstr) -> Option<&'a LibraryModel> {
-        // The Go lowering writes the path of a package in quotes. No other name has any.
-        let name = callee_name(call).filter(|name| name.starts_with('"'))?;
-        self.vocab.in_package(name)
     }
 
     /// The entry for what `call` names: that of a function, if it is called without a receiver,
@@ -353,22 +347,41 @@ pub(crate) fn extract_buffer_lval(rv: &Rval) -> Option<Lval> {
 
 /// What each value that a call passes holds.
 pub(crate) struct CallValues<'a, T> {
+    pub(crate) call: &'a CallInstr,
     pub(crate) receiver: Option<&'a T>,
     pub(crate) args: &'a [T],
     pub(crate) kwargs: &'a [T],
 }
 
 impl<'a, T> CallValues<'a, T> {
-    /// The values passed at `place`. Keyword arguments have no position: they are passed after all
-    /// others, so a place that goes on to the last argument has them too.
+    /// The values that may be passed at `place`.
     pub(crate) fn at(&self, place: Place) -> impl Iterator<Item = &'a T> + use<'a, T> {
         let receiver = self.receiver.filter(|_| place == Place::Receiver);
-        let keywords: &[T] = match place {
-            Place::ArgsFrom(_) => self.kwargs,
-            Place::Receiver | Place::Arg(_) | Place::Result => &[],
-        };
-        let args = place.args(self.args);
+        let (args, keywords) = self.arguments_at(place);
         receiver.into_iter().chain(args).chain(keywords)
+    }
+
+    /// The arguments and keyword arguments that may be passed at `place`.
+    fn arguments_at(&self, place: Place) -> (&'a [T], &'a [T]) {
+        let first = match place {
+            Place::Arg(position) | Place::ArgsFrom(position) => position,
+            Place::Receiver | Place::Result => return (&[], &[]),
+        };
+        // With `*xs` or `**kw`, any argument may be at any position.
+        if self.call.unpacks_arguments() {
+            return (self.args, self.kwargs);
+        }
+        let is_written = first < self.args.len();
+        let args = if !is_written && self.call.packs() > 0 {
+            // `xs...` at the end also holds the positions after it.
+            &self.args[self.args.len().saturating_sub(1)..]
+        } else {
+            place.args(self.args)
+        };
+        // A keyword argument has no position: it may be at any that is not written.
+        let may_be_keyword = !is_written || matches!(place, Place::ArgsFrom(_));
+        let keywords = if may_be_keyword { self.kwargs } else { &[] };
+        (args, keywords)
     }
 }
 

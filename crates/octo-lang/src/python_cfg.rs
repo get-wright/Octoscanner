@@ -11,6 +11,7 @@ use octo_core::{
     ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 
 struct LoweringCtx<'a> {
     ast: &'a NormalizedAst,
@@ -675,6 +676,8 @@ struct CfgBuilder<'a, 'r> {
     unreached: Vec<ByteSpan>,
     /// What becomes [`FunctionCfg::indexes`].
     indexes: FxHashMap<AstNodeId, Vec<Rval>>,
+    /// What becomes [`FunctionCfg::full_names`].
+    full_names: BTreeMap<AstNodeId, Box<str>>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -720,6 +723,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             finally_depth: 0,
             unreached: Vec::new(),
             indexes: Default::default(),
+            full_names: Default::default(),
         }
     }
 
@@ -905,6 +909,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
+            full_names: self.full_names,
             chain_bases: Default::default(),
             indexes: self.indexes,
             staged: Default::default(),
@@ -2343,6 +2348,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             kwargs.push((UNPACKED_ARGS_MARKER.to_string(), marker));
         }
 
+        if let Some(name) = surely_imported(self.ast, callee_node) {
+            self.full_names.insert(callee_node, name.into());
+        }
+
         let t = self.fresh_temp();
         self.push_instr(
             Some(call_id),
@@ -2408,6 +2417,22 @@ fn can_raise(value: &Rval) -> bool {
         RvalKind::Container(parts) | RvalKind::Results(parts) => parts.iter().any(can_raise),
         RvalKind::Unary(_) | RvalKind::Binary(..) | RvalKind::Format(_) => true,
     }
+}
+
+/// The full name that `callee` stands for, if by the imports it can be nothing else: `a.b.f` for
+/// `b.f` after `from a import b`. The names of identifiers are recorded, and what is read from one
+/// has its name and the attribute.
+fn surely_imported(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
+    if let (AstNodeKind::Attribute, &[object, attribute]) =
+        (ast.node(callee).kind, ast.child_ids(callee))
+    {
+        let object = surely_imported(ast, object)?;
+        return Some(format!("{object}.{}", ast.node_text(attribute)));
+    }
+    let mut names = ast.names.of(callee);
+    let name = names.next().filter(|name| name.certain && !name.or_own)?;
+    let is_the_only_one = names.next().is_none();
+    is_the_only_one.then(|| ast.names.text(name.name))
 }
 
 fn dotted_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {

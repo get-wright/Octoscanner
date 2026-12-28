@@ -201,7 +201,7 @@ pub enum RvalKind {
 /// unpacked expressions stay in [`CallInstr::args`].
 pub const UNPACKED_ARGS_MARKER: &str = "*";
 
-/// Like [`UNPACKED_ARGS_MARKER`], for a C++ pack, `xs...`: one for each in the call. It only says
+/// Like [`UNPACKED_ARGS_MARKER`], for `xs...` of C++ and Go: one for each in the call. It only says
 /// that the number of arguments is not the number written.
 pub const PACK_MARKER: &str = "...";
 
@@ -282,6 +282,12 @@ impl CallInstr {
         let marks = self.kwargs.iter().filter(|(name, _)| name == PACK_MARKER);
         marks.count()
     }
+
+    /// Whether the call unpacks arguments, as `*xs` and `**kw` of Python do.
+    pub fn unpacks_arguments(&self) -> bool {
+        let mut names = self.kwargs.iter().map(|(name, _)| name);
+        names.any(|name| name == UNPACKED_ARGS_MARKER)
+    }
 }
 
 /// Linearized 3-address instruction payload.
@@ -358,6 +364,10 @@ pub struct FunctionCfg {
     pub live_out: Vec<u64>,
     /// Locally resolved indirect function-pointer / struct-field call targets per `IlNodeId`.
     pub indirect_call_targets: std::collections::BTreeMap<IlNodeId, Vec<String>>,
+    /// What calls surely call by their full names, by the node of the callee, where the name of the
+    /// call does not say it: in Python by what is imported, and in Go after a dot import. Read it
+    /// with [`Self::full_name`].
+    pub full_names: std::collections::BTreeMap<AstNodeId, Box<str>>,
     /// `chain node -> (base node, base span)` for every field, subscript and dereference read,
     /// so a spec matching a base expression still binds after the chain collapses into one [`Lval`].
     pub chain_bases: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
@@ -397,6 +407,25 @@ pub struct FunctionCfg {
     /// The spans are those of the AST nodes.
     pub unreached: Vec<ByteSpan>,
     pub nesting: Nesting,
+}
+
+impl FunctionCfg {
+    /// The full name of the function of a package that `call` surely calls, as far as the file
+    /// tells.
+    pub fn full_name<'a>(&'a self, call: &'a CallInstr) -> Option<&'a str> {
+        let CallTarget::Direct {
+            name, origin_ast, ..
+        } = &call.callee
+        else {
+            return None;
+        };
+        // The Go lowering writes the path of a package in quotes. No other name has any.
+        if name.starts_with('"') {
+            return Some(name);
+        }
+        let callee = (*origin_ast)?;
+        self.full_names.get(&callee).map(|name| &**name)
+    }
 }
 
 /// What links a callable to the functions around and inside it.
@@ -740,6 +769,9 @@ impl FileCfgs {
                     .saturating_mul(size_of::<ByteSpan>()),
             );
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
+            for name in cfg.full_names.values() {
+                bytes = bytes.saturating_add(name.len().saturating_add(32));
+            }
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes
                     .saturating_add(64)

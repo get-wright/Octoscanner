@@ -1994,6 +1994,7 @@ impl WorkspaceEngine {
         let max_file_bytes = self.config.max_file_bytes;
         let c_meta_ref = self.c_build_metadata.as_ref();
         let go_target_ref = &go_target;
+        let go_vocab = &self.config.vocabs.go;
 
         // Compute cold-bulk-load flag BEFORE `parse_one` so Python drops `FileCfgs` immediately
         // inside each worker instead of accumulating all 2,791 `Arc<FileCfgs>` in `parsed_results`.
@@ -2080,8 +2081,14 @@ impl WorkspaceEngine {
                 let (go_summary, cfgs_arc) = if has_taint_rules && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                     match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, &flat_specs));
-                    let summary =
-                        extract_go_file_summary(fid, &rel_path, &lowered.ast, &cfgs, go_target_ref);
+                    let summary = extract_go_file_summary(
+                        fid,
+                        &rel_path,
+                        &lowered.ast,
+                        &cfgs,
+                        go_target_ref,
+                        go_vocab,
+                    );
                     cfgs.drop_symbols();
                     (Some(summary), Some(Arc::new(cfgs)))
                 } else {
@@ -2370,7 +2377,13 @@ impl WorkspaceEngine {
                 let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                 let specs = &match_out.raw_taint_specs;
                 match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
-                let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
+                let summary = extract_file_index_summary(
+                    fid,
+                    &rel_path,
+                    &lowered,
+                    &cfgs,
+                    &self.config.vocabs.python,
+                );
                 cfgs.drop_symbols();
                 if rule_subset.is_none()
                     && let Some(specs_map) = raw_specs.as_deref()
@@ -2658,15 +2671,27 @@ impl WorkspaceEngine {
                 let mut extracted_go = None;
                 if needs_py_summary && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                    let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
+                    let summary = extract_file_index_summary(
+                        fid,
+                        &rel_path,
+                        &lowered,
+                        &cfgs,
+                        &self.config.vocabs.python,
+                    );
                     cfgs.drop_symbols();
                     let sm = FileSpanMap::from_file_cfgs(&cfgs);
                     extracted_py = Some((summary, sm, Arc::new(cfgs)));
                     need_index_rebuild = true;
                 } else if needs_go_summary && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                    let summary =
-                        extract_go_file_summary(fid, &rel_path, &lowered.ast, &cfgs, &go_target);
+                    let summary = extract_go_file_summary(
+                        fid,
+                        &rel_path,
+                        &lowered.ast,
+                        &cfgs,
+                        &go_target,
+                        &self.config.vocabs.go,
+                    );
                     cfgs.drop_symbols();
                     extracted_go = Some((summary, Arc::new(cfgs)));
                     self.go_dirty = true;
@@ -2774,7 +2799,13 @@ impl WorkspaceEngine {
                         }
                     } else {
                         let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                        let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
+                        let summary = extract_file_index_summary(
+                            fid,
+                            &rel_path,
+                            &lowered,
+                            &cfgs,
+                            &self.config.vocabs.python,
+                        );
                         cfgs.drop_symbols();
                         let sm = FileSpanMap::from_file_cfgs(&cfgs);
                         drop(lowered.ast);

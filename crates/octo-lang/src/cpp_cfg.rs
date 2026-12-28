@@ -3412,6 +3412,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             live_out_words,
             live_out,
             indirect_call_targets: BTreeMap::new(),
+            full_names: Default::default(),
             chain_bases: Default::default(),
             indexes: self.indexes,
             staged: Default::default(),

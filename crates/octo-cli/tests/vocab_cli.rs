@@ -97,6 +97,26 @@ fn assert_described(language: &str, models_yaml: &str, files: &[(&str, &str)]) {
     assert_eq!(project.reported(&["vocab"]), still, "with the vocab");
 }
 
+impl Project {
+    /// The incomplete places of a scan of `src/`, each with the text there.
+    fn notes(&self, args: &[&str]) -> BTreeSet<String> {
+        let mut all = vec!["scan", "--rules", "rules.yaml", "--format", "json", "src"];
+        all.extend(args);
+        let report: serde_json::Value = serde_json::from_slice(&self.run(&all).stdout).unwrap();
+        let notes = report["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter();
+        let written = |note: &serde_json::Value| {
+            let file = note["file"].as_str().unwrap();
+            let text = fs::read_to_string(self.root.join("src").join(file)).unwrap();
+            let at = |key: &str| note[key].as_u64().unwrap() as usize;
+            format!("{file}: {}", &text[at("start_byte")..at("end_byte")])
+        };
+        notes.map(written).collect()
+    }
+}
+
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
@@ -536,4 +556,246 @@ fn watch_uses_the_entries() {
     let lines: Vec<_> = report["findings"].as_array().unwrap().iter().collect();
     assert_eq!(lines.len(), 1, "{first}");
     assert_eq!(lines[0]["start_line"], 5, "{first}");
+}
+
+/// A Python call gets the full name of what is imported, however it is imported.
+#[test]
+fn a_python_entry_holds_under_each_import_form() {
+    let entries = "  - {package: customlib, function: count, flows: []}
+  - {package: a.b, function: count, flows: []}
+";
+    let forms = "import a.b
+import customlib
+import customlib as c
+import otherlib
+from a import b
+from customlib import count as n
+
+def forms():
+    sink(customlib.count(src()))
+    sink(c.count(src()))
+    sink(n(src()))
+    sink(a.b.count(src()))
+    sink(b.count(src()))
+    sink(otherlib.count(src()))  # still
+
+def inside():
+    from customlib import count
+    sink(count(src()))
+
+def inside_module():
+    import customlib as late
+    sink(late.count(src()))
+";
+    assert_described("python", entries, &[("forms.py", forms)]);
+}
+
+/// A method, a function of the project, a variable, or a name that may be something else with the
+/// name of a described function is not that function.
+#[test]
+fn a_python_entry_does_not_touch_another_function_of_the_name() {
+    let entries = "  - {package: customlib, function: count, flows: []}
+  - {package: own, function: count, flows: []}
+";
+    let others = "import customlib
+import otherlib
+import own
+from customlib import count
+
+class Box:
+    def count(self, x):
+        return x
+
+def others(box):
+    sink(otherlib.count(src()))  # still
+    sink(box.count(src()))  # still
+    sink(Box().count(src()))  # still
+    sink(own.count(src()))  # still
+
+def parameter(count):
+    sink(count(src()))  # still
+
+def variable():
+    count = pick()
+    sink(count(src()))  # still
+
+def described():
+    sink(customlib.count(src()))
+    sink(count(src()))
+";
+    let defined = "from customlib import count
+
+def count(x):
+    return x
+
+sink(count(src()))  # still
+";
+    let branches = "try:
+    from fastlib import count
+except ImportError:
+    from customlib import count
+
+sink(count(src()))  # still
+";
+    let star = "from customlib import *
+
+sink(count(src()))  # still
+";
+    let files = [
+        ("others.py", others),
+        ("own.py", "def count(x):\n    return x\n"),
+        ("defined.py", defined),
+        ("branches.py", branches),
+        ("star.py", star),
+    ];
+    assert_described("python", entries, &files);
+}
+
+/// A gap: a module of the project that passes a described function on hides its full name, so the
+/// entry does not count in the module that gets it from there.
+#[test]
+fn a_python_entry_is_not_found_through_a_module_that_passes_the_function_on() {
+    let entries = "  - {package: customlib, function: count, flows: []}\n";
+    let passing = "from customlib import count\n\nsink(count(src()))\n";
+    let using = "from passing import count\n\nsink(count(src()))  # still\n";
+    let files = [("passing.py", passing), ("using.py", using)];
+    assert_described("python", entries, &files);
+}
+
+/// The entry counts only where the call surely leaves the project. Here the name is imported, and
+/// the project has a lambda under it that may or may not be what runs.
+#[test]
+fn source_in_the_scan_wins_over_an_entry_also_for_a_guess() {
+    let entries = "  - {package: util, function: count, flows: []}\n";
+    let util = "from other import make
+
+count = lambda x: 1
+if make:
+    count = make()
+";
+    let using = "from util import count\n\nsink(count(src()))  # still\n";
+    assert_described("python", entries, &[("util.py", util), ("using.py", using)]);
+}
+
+/// A keyword argument has no position: it may be any that is not passed by position. Where
+/// arguments are unpacked, any of them may be at a position.
+#[test]
+fn a_python_entry_names_the_arguments_that_reach_the_result() {
+    let entries = "  - {package: p, function: second, flows: [{from: arg1, to: result}]}
+  - {package: p, function: rest, flows: [{from: arg1.., to: result}]}
+";
+    let main = "import p
+
+def main():
+    sink(p.second(src(), 1))
+    sink(p.second(1, src()))  # still
+    sink(p.second(1, 2, src()))
+    sink(p.second(b=src()))  # still
+    sink(p.second(1, b=src()))  # still
+    sink(p.second(1, 2, key=src()))
+    sink(p.second(*src()))  # still
+    sink(p.second(**src()))  # still
+    sink(p.second(*src(), 1))  # still
+    sink(p.rest(src(), 1))
+    sink(p.rest(1, 2, src()))  # still
+    sink(p.rest(1, key=src()))  # still
+";
+    assert_described("python", entries, &[("main.py", main)]);
+}
+
+/// `xs...` in Go also holds the arguments after it.
+#[test]
+fn a_go_entry_names_arguments_that_are_passed_as_one() {
+    let entries = "  - {package: p, function: Third, flows: [{from: arg2, to: result}]}\n";
+    let main = "package app
+import \"p\"
+func main() {
+	sink(p.Third(src(), rest...))
+	sink(p.Third(1, src()...)) // still
+	sink(p.Third(1, 2, src())) // still
+}
+";
+    assert_described("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// After a dot import the name alone means the function of that package, if only one is imported
+/// that way.
+#[test]
+fn a_go_entry_holds_after_a_dot_import() {
+    let entries = "  - {package: example.com/customlib, function: Count, flows: []}\n";
+    let one = "package app
+import . \"example.com/customlib\"
+func one(Sum func(string) string) {
+	sink(Count(src()))
+	sink(Other(src())) // still
+	Count := Sum
+	sink(Count(src())) // still
+}
+";
+    let two = "package app
+import (
+	. \"example.com/customlib\"
+	. \"example.com/otherlib\"
+)
+func two() {
+	sink(Count(src())) // still
+}
+";
+    assert_described("go", entries, &[GO_MOD, ("one.go", one), ("two.go", two)]);
+}
+
+/// A call with an entry is explained: no note says that it could not be resolved, with and without
+/// `--report-lost-taint`. A call without one has its notes.
+#[test]
+fn a_described_call_has_no_note() {
+    let project = Project::new();
+    let entry = "  - {package: customlib, function: count, flows: []}\n";
+    project.write("vocab/python/a.yaml", &models(entry));
+    let entry = "  - {package: example.com/customlib, function: Count, flows: []}\n";
+    project.write("vocab/go/a.yaml", &models(entry));
+    project.write(
+        "src/a.py",
+        "import customlib as c
+from customlib import count
+
+def main():
+    count(src())
+    sink(c.count(src()))
+",
+    );
+    project.write("src/go.mod", GO_MOD.1);
+    project.write(
+        "src/a.go",
+        "package app
+import . \"example.com/customlib\"
+func main() {
+	Count(src())
+	sink(Count(src()))
+}
+",
+    );
+    for flags in [&[][..], &["--report-lost-taint"]] {
+        assert!(!project.notes(flags).is_empty(), "{flags:?}");
+        let described = [flags, &["--vocab", "vocab"]].concat();
+        assert_eq!(project.notes(&described), BTreeSet::new(), "{flags:?}");
+    }
+    project.write("src/b.py", "from customlib import total\n\ntotal(src())\n");
+    let left = BTreeSet::from(["b.py: total(src())".to_string()]);
+    assert_eq!(project.notes(&["--vocab", "vocab"]), left);
+}
+
+/// A call that has more arguments than the entry says is one of another function.
+#[test]
+fn a_call_with_more_arguments_than_the_entry_says_keeps_its_note() {
+    let project = Project::new();
+    let entry = "  - {package: customlib, function: count, arguments: 1, flows: []}\n";
+    project.write("vocab/python/a.yaml", &models(entry));
+    project.write(
+        "src/a.py",
+        "from customlib import count\n\ncount(src())\ncount(src(), 1)\nsink(count(src(), 1))\n",
+    );
+    let left = BTreeSet::from(["a.py: count(src(), 1)".to_string()]);
+    assert_eq!(project.notes(&["--vocab", "vocab"]), left);
+    let found = BTreeSet::from(["a.py:5".to_string()]);
+    assert_eq!(project.reported(&["vocab"]), found);
 }

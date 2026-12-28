@@ -1904,3 +1904,45 @@ fn a_chain_of_calls_as_long_as_the_project_is_followed() {
     dir.write(&name, &code);
     next_cycle("the call restored", &initial);
 }
+
+/// What an entry of `--vocab` says follows the imports: after an edit of them, `watch` finds and
+/// notes what a new scan does.
+#[test]
+fn watch_equals_a_scan_after_an_edit_changes_what_a_vocab_entry_describes() {
+    let dir = TempDir::new("vocab_imports");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"rules:
+  - id: flow
+    languages: [python]
+    severity: ERROR
+    message: flow
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink($X)
+"#,
+    );
+    dir.write(
+        "vocab/python/a.yaml",
+        "version: 1\nmodels:\n  - {package: customlib, function: count, flows: []}\n",
+    );
+    let described = "from customlib import count\n\ncount(src())\nsink(count(src()))\n";
+    let other = "from otherlib import count\n\ncount(src())\nsink(count(src()))\n";
+    let app = dir.write("src/app.py", described);
+    let src = app.parent().unwrap();
+    let vocab = dir.path().join("vocab");
+    for flags in [&[][..], &["--report-lost-taint"]] {
+        fs::write(&app, described).unwrap();
+        let args = [flags, &["--vocab", vocab.to_str().unwrap()]].concat();
+        let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
+        assert_eq!(finding_count(&first), 0, "{first}");
+        for text in [other, described] {
+            fs::write(&app, text).unwrap();
+            let (_, cold) = cold_scan_json(&rules, src, &args);
+            assert_eq!(finding_count(&cold), usize::from(text == other), "{cold}");
+            watch.expect("the edited imports", &cold);
+        }
+    }
+}

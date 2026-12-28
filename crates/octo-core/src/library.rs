@@ -2,7 +2,7 @@
 //! arguments such a call can have. A function of another number of arguments that has the name of
 //! one of them is not that function. The entries come from vocab files (ADR 0006).
 
-use crate::without_std_prefix;
+use crate::{CallInstr, FunctionCfg, without_std_prefix};
 use rustc_hash::FxHashMap;
 use std::ops::RangeInclusive;
 
@@ -158,6 +158,15 @@ impl Vocab {
     pub fn in_package(&self, full_name: &str) -> Option<&LibraryModel> {
         let (package, function) = full_name.rsplit_once('.')?;
         self.packages.get(package.trim_matches('"'))?.get(function)
+    }
+
+    /// The entry that says what `call` of `cfg` does, found by the full name of what it calls. It
+    /// is surely meant, so it counts whatever it says, unless its flows are unknown.
+    pub fn of_full_name(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<&LibraryModel> {
+        let model = self.in_package(cfg.full_name(call)?)?;
+        // With more arguments than the function takes, it is another one.
+        let fits = !model.passes_more(call.args.len(), call.packs());
+        (model.flows.is_some() && fits).then_some(model)
     }
 
     /// The entry for a method called `name`, whatever the type of the object is.
