@@ -3121,15 +3121,6 @@ fn throw_tuple_and_range_patterns_match_as_semgrep_does() {
 #[test]
 fn known_limits_of_the_supported_forms() {
     let python = LanguageId::Python;
-    // [1, 5, 10] and [5, 10]: a function with a second decorator.
-    assert_each(
-        python,
-        "@app.route(\"/\")\ndef a():\n    pass\n\n@login\n@app.route(\"/\")\ndef b():\n    pass\n\n@app.route(\"/\")\n@login\ndef c():\n    pass\n",
-        &[
-            ("@app.route(...)\ndef $F(...):\n    ...", &[1]),
-            ("@login\ndef $F(...):\n    ...", &[]),
-        ],
-    );
     // [1] and [2]: subscripts inside annotations.
     let annotated = "def f(a: List[int]):\n    x: Tuple[int] = y\n";
     assert_each(python, annotated, &[("List[$T]", &[]), ("Tuple[$T]", &[])]);
@@ -3185,6 +3176,25 @@ fn a_switch_with_an_elided_body_matches_though_semgrep_reports_nothing() {
     for lang in [LanguageId::C, LanguageId::Cpp] {
         assert_each(lang, src, &[("switch ($X) { ... }", &[2])]);
     }
+}
+
+// The lines are those Semgrep 1.178.0 and OpenGrep 2.2.0 report.
+#[test]
+fn the_decorators_of_a_rule_are_among_those_of_the_code() {
+    let src = "@a\n@b\ndef f():\n    pass\n\n@b\n@a\ndef g():\n    pass\n\n@a\ndef h():\n    pass\n\n@b\ndef i():\n    pass\n\n@a\n@z(1)\n@b\ndef j():\n    pass\n\n@a\n@a\ndef k():\n    pass\n";
+    assert_each(
+        LanguageId::Python,
+        src,
+        &[
+            ("@a\ndef $F(...):\n    ...", &[1, 6, 11, 19, 25]),
+            ("@a\n@b\ndef $F(...):\n    ...", &[1, 6, 19]),
+            ("@b\n@a\ndef $F(...):\n    ...", &[1, 6, 19]),
+            ("@a\n@a\ndef $F(...):\n    ...", &[25]),
+            ("@$D\ndef $F(...):\n    ...", &[1, 6, 11, 15, 19, 25]),
+            ("@$D($N)\ndef $F(...):\n    ...", &[19]),
+            ("@z(...)\n@$D\ndef $F(...):\n    ...", &[19]),
+        ],
+    );
 }
 
 #[test]
