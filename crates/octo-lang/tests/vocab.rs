@@ -1,0 +1,259 @@
+//! The reader of vocab files, and the shipped ones.
+
+use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write};
+use octo_lang::vocab::{self, VocabError};
+
+fn read(source: &str) -> Result<Vocab, VocabError> {
+    let mut entries = Vocab::default();
+    vocab::read(&mut entries, "v.yaml", source)?;
+    Ok(entries)
+}
+
+#[test]
+fn an_entry_says_what_a_function_does() {
+    let entries = read(
+        "version: 1
+models:
+  - function: sprintf
+    arguments: 2..
+    flows:
+      - {from: arg1.., to: arg0, write: replace}
+      - {from: arg0.., to: result}
+  - function: fgets
+    arguments: 3
+    flows: []
+    fills: [{to: arg0}]
+  - function: move
+    arguments: [1, 3..4]
+    flows: unknown
+",
+    )
+    .unwrap();
+    let flow = |from, to, write| Flow { from, to, write };
+    let sprintf = LibraryModel {
+        arguments: std::iter::once(2..=usize::MAX).collect(),
+        flows: Some(vec![
+            flow(Place::ArgsFrom(1), Place::Arg(0), Write::Replace),
+            flow(Place::ArgsFrom(0), Place::Result, Write::Part),
+        ]),
+        fills: Vec::new(),
+    };
+    assert_eq!(entries.get("std::sprintf"), Some(&sprintf));
+    let fgets = entries.get("::fgets").unwrap();
+    let filled = Fill {
+        to: Place::Arg(0),
+        write: Write::Part,
+    };
+    assert_eq!(fgets.fills, [filled]);
+    let moves = entries.get("move").unwrap();
+    assert_eq!(moves.arguments, [1..=1, 3..=4]);
+    assert_eq!(moves.flows, None);
+}
+
+/// `std::` and `::` before a name mean the C function, in an entry as in a call.
+#[test]
+fn a_name_may_be_written_with_std() {
+    let source = "version: 1
+models:
+  - {function: 'std::getline', flows: []}
+  - {function: '::abort', flows: []}
+";
+    let entries = read(source).unwrap();
+    for name in ["getline", "std::getline", "abort", "::abort"] {
+        assert!(entries.get(name).is_some(), "{name}");
+    }
+}
+
+/// Each mistake is an error that names the file, the line and the column.
+#[test]
+fn a_mistake_is_reported_with_its_place() {
+    let model = |lines: &str| format!("version: 1\nmodels:\n  - function: f\n{lines}");
+    let flow = |flow: &str| model(&format!("    flows:\n      - {flow}\n"));
+    let cases = [
+        (
+            "version: 1\nmodels: [\n".to_string(),
+            "3:1",
+            "not valid YAML",
+        ),
+        (String::new(), "1:1", "is empty"),
+        (
+            "version: 1\n---\nversion: 1\n".to_string(),
+            "3:1",
+            "one YAML document",
+        ),
+        ("- 1\n".to_string(), "1:1", "expected a mapping"),
+        (
+            "version: 1\nmodels: []\nmodel: []\n".to_string(),
+            "3:1",
+            "unknown key `model`",
+        ),
+        ("models: []\n".to_string(), "1:1", "missing `version`"),
+        (
+            "version: 2\nmodels: []\n".to_string(),
+            "1:10",
+            "`version` must be 1",
+        ),
+        (
+            "version: \"1\"\nmodels: []\n".to_string(),
+            "1:10",
+            "`version` must be 1",
+        ),
+        ("version: 1\n".to_string(), "1:1", "missing `models`"),
+        (
+            "version: 1\nmodels: {}\n".to_string(),
+            "2:9",
+            "expected a list",
+        ),
+        (
+            "version: 1\nmodels: [f]\n".to_string(),
+            "2:10",
+            "expected a mapping",
+        ),
+        (
+            "version: 1\nmodels:\n  - flows: []\n".to_string(),
+            "3:5",
+            "missing `function`",
+        ),
+        (
+            "version: 1\nmodels:\n  - function: 3\n    flows: []\n".to_string(),
+            "3:15",
+            "name of a function",
+        ),
+        (
+            model("    flows: []\n    calls: []\n"),
+            "5:5",
+            "unknown key `calls`",
+        ),
+        (model("    arguments: 1\n"), "3:5", "missing `flows`"),
+        (model("    flows: none\n"), "4:12", "a list or `unknown`"),
+        (
+            model("    flows: []\n  - function: f\n    flows: []\n"),
+            "5:15",
+            "`f` has an entry already",
+        ),
+        (
+            model("    flows: []\n    flows: []\n"),
+            "5:5",
+            "not valid YAML",
+        ),
+        (
+            model("    flows: []\n  - function: std::f\n    flows: []\n"),
+            "5:15",
+            "has an entry already",
+        ),
+        (
+            model("    flows: []\n  - function: \"\"\n    flows: []\n"),
+            "5:15",
+            "name of a function",
+        ),
+        (
+            model("    flows: []\n  - function: \"std::\"\n    flows: []\n"),
+            "5:15",
+            "name of a function",
+        ),
+        (
+            model("    arguments: 3..2\n    flows: []\n"),
+            "4:16",
+            "a number of arguments",
+        ),
+        (
+            model("    arguments: -1\n    flows: []\n"),
+            "4:16",
+            "a number of arguments",
+        ),
+        (
+            model("    arguments: [1, two]\n    flows: []\n"),
+            "4:20",
+            "a number of arguments",
+        ),
+        (
+            model("    arguments: []\n    flows: []\n"),
+            "4:16",
+            "a number of arguments",
+        ),
+        (flow("{to: result}"), "5:9", "missing `from`"),
+        (flow("{from: arg0}"), "5:9", "missing `to`"),
+        (
+            flow("{from: arg0, to: result, when: 1}"),
+            "5:34",
+            "unknown key `when`",
+        ),
+        (
+            flow("{from: arg, to: result}"),
+            "5:16",
+            "unknown place `arg`",
+        ),
+        (
+            flow("{from: arg+1, to: result}"),
+            "5:16",
+            "unknown place `arg+1`",
+        ),
+        (
+            flow("{from: result, to: arg0}"),
+            "5:16",
+            "no data comes from `result`",
+        ),
+        (flow("{from: arg0, to: ret}"), "5:26", "unknown place `ret`"),
+        (
+            flow("{from: arg0, to: arg1, write: all}"),
+            "5:39",
+            "`part`, `replace` or `append`",
+        ),
+        (
+            model("    flows: []\n    fills: [{to: result}]\n"),
+            "5:18",
+            "a fill goes to an argument",
+        ),
+        (
+            model("    flows: []\n    fills: [{from: arg0, to: arg1}]\n"),
+            "5:14",
+            "unknown key `from`",
+        ),
+        (
+            model("    flows: []\n    fills: [{write: part}]\n"),
+            "5:13",
+            "missing `to`",
+        ),
+    ];
+    for (source, place, message) in cases {
+        let error = read(&source).expect_err(&source).to_string();
+        assert!(
+            error.starts_with(&format!("v.yaml:{place}: ")) && error.contains(message),
+            "{source:?} gives {error:?}"
+        );
+    }
+}
+
+/// Several files make up one vocab, and no function has two entries in it.
+#[test]
+fn a_function_of_an_earlier_file_cannot_have_a_second_entry() {
+    let entry = "version: 1\nmodels:\n  - {function: f, flows: []}\n";
+    let mut entries = read(entry).unwrap();
+    let error = vocab::read(&mut entries, "w.yaml", entry).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "w.yaml:3:16: the function `f` has an entry already"
+    );
+}
+
+/// A mistake in a shipped file fails here: they are read when first asked for.
+#[test]
+fn the_shipped_files_load() {
+    let (c, cpp) = (vocab::c(), vocab::cpp());
+    assert!(c.get("strcpy").is_some());
+    assert!(c.get("move").is_none());
+    assert!(cpp.get("strcpy").is_some() && cpp.get("move").is_some());
+    // That a function only reads is not written down: it follows from its flows.
+    let only_reads = |name| c.get(name).is_some_and(LibraryModel::only_reads);
+    assert!(only_reads("strlen") && only_reads("abort"));
+    assert!(!only_reads("strcpy") && !only_reads("fgets") && !only_reads("read"));
+    // Neither says anything of the taint that is not guessed without an entry.
+    let says_more = |name| {
+        c.get(name)
+            .is_some_and(LibraryModel::says_more_than_the_guess)
+    };
+    assert!(!says_more("strlen") && !says_more("abort") && says_more("strcpy"));
+    for (name, model) in cpp.iter() {
+        assert!(!model.arguments.is_empty(), "{name}: no `arguments`");
+    }
+}

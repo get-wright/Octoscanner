@@ -15,12 +15,13 @@ use crate::cpp_cfg::{
 use crate::header_lookup::{
     Fitting, Guess, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude,
 };
+use crate::vocab;
 use octo_core::limits::MAX_BUILD_FILE_BYTES;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
-    OriginSpan, PathExistenceProbe, ProgramModel, SelfArg, c_function_arguments, may_take,
+    OriginSpan, PathExistenceProbe, ProgramModel, SelfArg,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
@@ -1308,8 +1309,9 @@ pub fn build_c_program_model_from_summaries(
             // Neither the file nor a header of it defines this library function. The definition
             // may be a stub, or belong to another program of the scan.
             let is_of_unit = ext_defs.iter().any(|&(unit, ..)| unit == tu_file);
-            let is_library =
-                c_function_arguments(name).any(|takes| may_take(&takes, call.arg_count, 0));
+            let is_library = vocab::c()
+                .get(name)
+                .is_some_and(|function| function.may_take(call.arg_count, 0));
             return Some(if !is_of_unit && is_library {
                 CallResolution::Guessed {
                     targets,
@@ -1542,8 +1544,8 @@ pub(crate) fn unknown_callee_resolution(is_known_library_fn: bool) -> CallResolu
     }
 }
 
-/// Whether `callee`, if it is no function of the project, is a C library function whose effect is
-/// known: what a library model says, or only a result that depends on its arguments.
+/// Whether `callee`, if it is no function of the project, is a C library function: one that the
+/// shipped vocab has an entry for. Only the name is asked.
 pub(crate) fn is_known_c_stdlib_fn(callee: &str) -> bool {
-    c_function_arguments(callee).next().is_some()
+    vocab::c().get(callee).is_some()
 }
