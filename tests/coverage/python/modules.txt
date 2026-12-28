@@ -2305,3 +2305,204 @@ def go():
     Holder().use()
 go()
 Factory = Quiet
+
+=== function-named-like-a-container-method
+--- a.py
+from operator import add
+from vendor.lib import add as plus, append
+def main():
+    sink(add("a", "b"))
+    sink(add(src(), "x")) #~ report
+    sink(append("", b=src())) #~ report
+    x = add(src(), "x")
+    sink(x) #~ report
+    sink(plus(src(), "x")) #~ report
+    inside()
+def inside():
+    from vendor.lib import add
+    sink(add(src(), "x")) #~ report
+--- vendor/lib.py
+# A folder `vendor` is not scanned: these are functions of a library.
+def add(a, b=""):
+    return f"{a}{b}"
+def append(a, b=""):
+    return f"{a}{b}"
+
+=== module-function-named-like-a-container-method
+--- a.py
+import operator
+from vendor import lib
+import vendor.lib
+import vendor.lib as short
+def main():
+    sink(operator.add("a", "b"))
+    sink(operator.add(src(), "x")) #~ report
+    sink(short.add(src(), "x")) #~ report
+    sink(short.append("", b=src())) #~ report
+    sink(vendor.lib.add(src(), "x")) #~ report
+    x = lib.add(src(), "x")
+    sink(x) #~ report
+    inside()
+def inside():
+    import vendor.lib as inner
+    sink(inner.add(src(), "x")) #~ report
+--- vendor/lib.py
+# A folder `vendor` is not scanned: these are functions of a library.
+def add(a, b=""):
+    return f"{a}{b}"
+def append(a, b=""):
+    return f"{a}{b}"
+
+=== project-function-named-like-a-container-method
+--- a.py
+from mine import add
+import mine
+import quiet
+def main():
+    sink(add(src())) #~ report
+    sink(mine.add(src())) #~ report
+    sink(quiet.add(src()))
+--- mine.py
+def add(x):
+    return x
+--- quiet.py
+def add(x):
+    return "k"
+
+=== container-method-beside-an-imported-name
+--- a.py
+from vendor import lib
+from vendor.lib import box
+def main():
+    s = set()
+    sink(s.add(src()))
+    sink(s) #~ report
+    parameter(set())
+    chain({"k": set()})
+    hidden()
+    imported()
+def parameter(obj):
+    sink(obj.add(src()))
+    sink(obj) #~ report
+def chain(table):
+    sink(table.get("k").add(src()))
+def hidden():
+    lib = set()
+    sink(lib.add(src()))
+    sink(lib) #~ report
+def imported():
+    sink(box.add(src())) #~ clean, gap no-issue: `from` may give a module or an object, so the result is guessed
+    sink(box) #~ report
+--- vendor/lib.py
+box = set()
+
+=== call-on-a-name-that-can-only-be-a-module
+--- a.py
+import vendor.lib
+import vendor.lib as short
+def main():
+    joined()
+    second()
+    submodule()
+def joined():
+    x = short.append([], src())
+    sink(x) #~ report
+def second():
+    x = short.append([], src())
+    y = short.append([1], [2])
+    sink(y)
+    sink(short.zeros(3))
+def submodule():
+    vendor.lib.append([], src())
+    sink(vendor.lib.zeros(3)) #~ clean, gap no-issue: only a name alone is known to be a module
+--- vendor/lib.py
+# A folder `vendor` is not scanned: these are functions of a library.
+def append(a, b):
+    return a + [b]
+def zeros(n):
+    return [0] * n
+
+=== call-on-an-imported-name-that-may-be-an-object
+--- a.py
+import sys
+from vendor.lib import cache, items
+def main():
+    lock()
+    used()
+    either()
+    of_a_module()
+def lock():
+    if cache.add("k", src()):
+        sink(cache.get("k")) #~ report
+def used():
+    n = items.append(src())
+    sink(items) #~ report
+def either():
+    if src() == "":
+        import vendor.lib as bag
+    else:
+        bag = []
+    bag.append(src())
+    sink(bag) #~ report
+def of_a_module():
+    sys.path.append(src())
+    sink(sys.path) #~ report
+--- vendor/lib.py
+class Cache(dict):
+    def add(self, key, value):
+        self[key] = value
+        return True
+cache = Cache()
+items = []
+
+=== submodule-replaced-by-a-container
+--- a.py
+import vendor.lib
+def main():
+    vendor.lib = []
+    vendor.lib.append(src())
+    sink(vendor.lib) #~ report
+--- vendor/lib.py
+
+=== module-name-that-held-an-object-while-the-module-loaded
+--- a.py
+ops = []
+def f():
+    ops.append(src())
+    sink(ops) #~ report
+f()
+import vendor.lib as ops
+--- vendor/lib.py
+
+=== module-that-stores-what-it-is-given
+--- a.py
+import vendor.registry as registry
+def main():
+    registry.add(src())
+    sink(registry.get()) #~ report, gap no-issue: what a module outside the scan stores is not known
+--- vendor/registry.py
+stored = []
+def add(value):
+    stored.append(value)
+def get():
+    return stored
+
+=== container-method-on-a-name-from-an-import-of-all
+--- a.py
+# No import statement binds `box`: it may come from the module or not.
+from vendor.lib import *
+def main():
+    sink(box.add(src()))
+    sink(box) #~ report
+--- vendor/lib.py
+box = set()
+
+=== imported-module-under-a-second-name
+--- a.py
+from vendor import lib
+def main():
+    o = lib
+    sink(o.add(src(), "x")) #~ report, gap #20
+--- vendor/lib.py
+def add(a, b):
+    return f"{a}{b}"

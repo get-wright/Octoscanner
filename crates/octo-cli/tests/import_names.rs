@@ -1173,6 +1173,23 @@ fn watch_follows_calls_through_import_edits() {
     files.write("pkg/show.py", reports, &[]);
 }
 
+/// How the receiver was imported decides what a call of a method name stores and returns, and an
+/// edit can change that.
+#[test]
+fn watch_follows_how_a_receiver_is_imported() {
+    let user = |binding: &str| format!("{binding}\nsink(ops.add(src(), 1))\nsink(ops)\n");
+    let mut files = Watched::new(
+        rule("python", taint("src()", "sink(...)", None)),
+        &[("a.py", &user("import ops"))],
+    );
+    // A module returns something and stores nothing, an object of the file the other way round,
+    // and what `from` gives may be either.
+    files.check(&["a.py:2"]);
+    files.write("a.py", &user("from lib import ops"), &["a.py:2", "a.py:3"]);
+    files.write("a.py", &user("ops = set()"), &["a.py:3"]);
+    files.write("a.py", &user("import lib as ops"), &["a.py:2"]);
+}
+
 #[test]
 fn watch_follows_names_through_rule_edits() {
     let two = |first: &str, second: Value| {

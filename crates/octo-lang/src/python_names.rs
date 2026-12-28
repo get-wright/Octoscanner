@@ -1839,7 +1839,8 @@ impl<'a> Resolver<'a> {
             self.meanings.values.insert(id, held);
         }
         let meaning = self.meaning(at, values);
-        if let Some(was) = self.older(at).filter(|&was| was != values) {
+        let was = self.older(at).filter(|&was| was != values);
+        if let Some(was) = was {
             self.use_older(id, at, was, &meaning);
         }
         if meaning.imports.is_empty() {
@@ -1849,6 +1850,11 @@ impl<'a> Resolver<'a> {
         let meaning = &known.map_or_else(|| Arc::new(meaning), |(known, _)| Arc::clone(known));
         self.meanings.imports.insert(id, Arc::clone(meaning));
         self.publish(id, meaning, None);
+        // In every state the name can have here.
+        let values = was.map_or(values, |was| values.or(was));
+        if self.meaning(at, values).is_only_module() {
+            self.names.insert_module(id);
+        }
     }
 
     /// Publishes what `meaning` names at the name `id` and at what is read from it: in

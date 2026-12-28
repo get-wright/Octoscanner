@@ -5335,7 +5335,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                let mut ret_shape = match call_model {
+                let mut ret_shape = match self.library.result_model(instr.id, call_model) {
                     Some(model) => self.result_of(model, &values),
                     None => {
                         let mut out = arg_shape;

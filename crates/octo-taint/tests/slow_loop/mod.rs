@@ -138,6 +138,7 @@ impl SlowLoop {
             written_deeper: Default::default(),
             address_args: Default::default(),
             whole_args: Default::default(),
+            imported_receivers: Default::default(),
             written_through: Default::default(),
         };
         let model = ProgramModel {
