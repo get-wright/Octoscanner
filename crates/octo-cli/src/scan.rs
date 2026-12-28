@@ -15,7 +15,8 @@ use octo_core::{
     ByteSpan, CallableId, FileCfgs, FileId, FuncId, IlNodeId, IncompleteCode, IncompleteCollector,
     IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, ProgramModel, RawFinding,
     RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId, RuleMode, TaintClauseKind,
-    TraceStepKind, build_scan_report, classify_exit_code, render_human, render_json, render_sarif,
+    TraceStepKind, build_scan_report, classify_exit_code, limits, render_human, render_json,
+    render_sarif,
 };
 use octo_lang::{
     CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
@@ -1026,6 +1027,7 @@ pub fn run_scan_with_cfg_threshold(
     let taint_limits = TaintLimits {
         find_lost_taint: config.report_lost_taint || config.strict_complete,
         max_cfg_iters: config.max_cfg_iters,
+        max_function_memory: limits::MAX_FUNCTION_MEMORY,
         max_scc_rounds: config.max_scc_rounds,
         max_shape_depth: config.max_shape_depth,
         max_polymorphic_targets: config.max_polymorphic_targets,
