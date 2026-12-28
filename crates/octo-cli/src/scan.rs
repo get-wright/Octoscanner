@@ -734,17 +734,20 @@ fn materialize_interproc_findings(
     max_file_bytes: u64,
     all_findings: &mut Vec<RawFinding>,
 ) {
-    let mut pending_findings: Vec<RawFinding> = Vec::new();
+    // Straight into the list of all findings: a list of its own would be a second copy.
+    let already = all_findings.len();
+    all_findings.reserve_exact(outputs.iter().map(|o| o.findings.len()).sum());
     for tout in outputs {
         record_incomplete(all_incomplete, tout.incomplete, false);
         for tf in tout.findings {
             if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
                 let path_of = |file| file_paths.get(&file).cloned().unwrap_or_default();
-                pending_findings.push(raw_taint_finding(tf, meta, path_of));
+                all_findings.push(raw_taint_finding(tf, meta, path_of));
             }
         }
     }
-    let needed_files: BTreeSet<FileId> = pending_findings
+    let new_findings = &mut all_findings[already..];
+    let needed_files: BTreeSet<FileId> = new_findings
         .iter()
         .flat_map(|f| f.trace.iter().map(|step| step.file).chain([f.file]))
         .collect();
@@ -758,8 +761,7 @@ fn materialize_interproc_findings(
             text_store.insert(fid, Arc::<str>::from(content));
         }
     }
-    hydrate_trace_snippets(&mut pending_findings, text_store);
-    all_findings.extend(pending_findings);
+    hydrate_trace_snippets(new_findings, text_store);
 }
 
 pub(crate) fn compute_header_rel_path(
