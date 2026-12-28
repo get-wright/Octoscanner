@@ -1989,9 +1989,8 @@ fn build_program_model_with_state_inner(
     let mut method_orders: FxHashMap<ClassId, MethodOrders> = FxHashMap::default();
     for (ci, cls) in classes.iter().enumerate() {
         let cid = ClassId(ci);
-        let mut visiting = FxHashSet::default();
-        let orders = find_method_orders(cid, &classes, &mut method_orders, &mut visiting);
-        if !orders.is_complete {
+        find_method_orders(cid, &classes, &mut method_orders);
+        if !method_orders[&cid].is_complete {
             resolver.incomplete.insert(IncompleteSiteKey::new(
                 cls.file,
                 cls.origin.range,
@@ -2711,30 +2710,59 @@ struct MethodOrders {
 
 const MAX_METHOD_ORDERS: usize = 16;
 
+/// Puts the method orders of `class` and of the classes above it into `memo`, a class after the
+/// classes above it. The way up is kept in a list and not on the stack of the thread, since a
+/// chain of base classes can be as long as the project.
 fn find_method_orders(
     class: ClassId,
     classes: &[GlobalClassInfo],
     memo: &mut FxHashMap<ClassId, MethodOrders>,
-    visiting: &mut FxHashSet<ClassId>,
+) {
+    if memo.contains_key(&class) {
+        return;
+    }
+    let mut way = vec![class];
+    let mut on_way = FxHashSet::from_iter([class]);
+    while let Some(&class) = way.last() {
+        let mut bases = classes[class.0].resolved_bases.iter().flatten().copied();
+        match bases.find(|base| !memo.contains_key(base) && !on_way.contains(base)) {
+            Some(base) => {
+                on_way.insert(base);
+                way.push(base);
+            }
+            None => {
+                let found = method_orders_of(class, classes, memo);
+                memo.insert(class, found);
+                on_way.remove(&class);
+                way.pop();
+            }
+        }
+    }
+}
+
+/// The method orders of a class from those of its base classes. A base class without them is one
+/// that `class` is itself above.
+fn method_orders_of(
+    class: ClassId,
+    classes: &[GlobalClassInfo],
+    memo: &FxHashMap<ClassId, MethodOrders>,
 ) -> MethodOrders {
-    if let Some(known) = memo.get(&class) {
-        return known.clone();
-    }
-    if !visiting.insert(class) {
-        return MethodOrders {
-            orders: vec![vec![class]],
-            is_complete: false,
-        };
-    }
     let mut is_complete = true;
     // For each choice of base classes, the order of each.
     let mut choices: Vec<Vec<Vec<ClassId>>> = vec![Vec::new()];
     for base in &classes[class.0].resolved_bases {
         let mut of_base = Vec::new();
         for &class in base {
-            let found = find_method_orders(class, classes, memo, visiting);
-            is_complete &= found.is_complete;
-            of_base.extend(found.orders);
+            match memo.get(&class) {
+                Some(found) => {
+                    is_complete &= found.is_complete;
+                    of_base.extend(found.orders.iter().cloned());
+                }
+                None => {
+                    is_complete = false;
+                    of_base.push(vec![class]);
+                }
+            }
         }
         let (count, all) = (choices.len(), choices.len() * of_base.len());
         // If there are too many, each order at least once.
@@ -2764,17 +2792,19 @@ fn find_method_orders(
     if orders.is_empty() {
         orders.push(vec![class]);
     }
-    let found = MethodOrders {
+    MethodOrders {
         orders,
         is_complete,
-    };
-    visiting.remove(&class);
-    memo.insert(class, found.clone());
-    found
+    }
 }
 
 /// The order of the classes behind some base classes, each given with its own order.
-fn merge_c3(bases: Vec<Vec<ClassId>>) -> Option<Vec<ClassId>> {
+fn merge_c3(mut bases: Vec<Vec<ClassId>>) -> Option<Vec<ClassId>> {
+    // The order of one base class is the answer as it is. Merging it takes its length squared,
+    // for each class of a long chain.
+    if bases.len() == 1 {
+        return bases.pop();
+    }
     let direct = bases.iter().map(|order| order[0]).collect();
     let mut orders = bases;
     orders.push(direct);
@@ -3050,8 +3080,28 @@ mod tests {
         };
         let classes: Vec<_> = bases.iter().map(class).collect();
         let last = ClassId(classes.len() - 1);
-        let (mut memo, mut visiting) = (FxHashMap::default(), FxHashSet::default());
-        find_method_orders(last, &classes, &mut memo, &mut visiting)
+        let mut memo = FxHashMap::default();
+        find_method_orders(last, &classes, &mut memo);
+        memo.remove(&last).unwrap()
+    }
+
+    #[test]
+    fn a_very_long_chain_of_base_classes_is_ordered_without_recursion() {
+        const CLASSES: usize = 2_000;
+        // Far less stack than a walk would need that called itself for each class.
+        const STACK: usize = 64 << 10;
+        let above: Vec<[usize; 1]> = (0..CLASSES - 1).map(|class| [class]).collect();
+        let bases: Vec<[&[usize]; 1]> = above.iter().map(|base| [&base[..]]).collect();
+        let mut classes: Vec<&[&[usize]]> = vec![&[]];
+        classes.extend(bases.iter().map(|base| &base[..]));
+        let found = std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let walk = thread.spawn_scoped(scope, || orders_of_last(&classes));
+            walk.unwrap().join().unwrap()
+        });
+        let up: Vec<_> = (0..CLASSES).rev().map(ClassId).collect();
+        assert_eq!(found.orders, [up]);
+        assert!(found.is_complete);
     }
 
     #[test]

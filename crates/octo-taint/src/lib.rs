@@ -6,6 +6,7 @@
 mod bind;
 mod call;
 mod env;
+mod groups;
 mod inner;
 mod interproc;
 mod lost;
