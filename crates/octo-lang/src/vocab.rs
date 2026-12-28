@@ -277,7 +277,7 @@ impl Reader<'_> {
         let written = self.list(flows_at)?;
         for (flow, written) in model.flows.iter().flatten().zip(written) {
             let [from, to, _] = self.mapping(written, ["from", "to", "write"])?;
-            if let Some(to) = to.filter(|_| !matches!(flow.to, Place::Result | Place::Receiver)) {
+            if let Some(to) = to.filter(|_| flow.to != Place::Result) {
                 let message = "a flow to anything but `result` is not supported yet";
                 return Err(self.error(to, message));
             }

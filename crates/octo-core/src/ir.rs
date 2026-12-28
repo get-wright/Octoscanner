@@ -768,10 +768,10 @@ impl FileCfgs {
                     .capacity()
                     .saturating_mul(size_of::<ByteSpan>()),
             );
-            // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for name in cfg.full_names.values() {
                 bytes = bytes.saturating_add(name.len().saturating_add(32));
             }
+            // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes
                     .saturating_add(64)
