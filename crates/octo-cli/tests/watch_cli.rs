@@ -1657,6 +1657,35 @@ fn watch_follows_a_name_that_another_file_writes_like_a_cold_scan() {
     }
 }
 
+/// A call of `self.handle` in one file runs what the subclasses of other files have.
+#[test]
+fn watch_follows_an_override_in_another_file_like_a_cold_scan() {
+    let dir = TempDir::new("override");
+    let rules = dir.write("rules.yaml", SRC_TO_SINK);
+    dir.write(
+        "src/base.py",
+        "class Base:\n    def handle(self, v):\n        pass\n    def show(self, v):\n        self.handle(v)\n",
+    );
+    dir.write("src/use.py", "from base import Base\nBase().show(src())\n");
+    let src = dir.path().join("src");
+    let (watch, first) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&first), 0);
+    // A file that sorts before the others gives the functions of those new numbers.
+    let subclass = |body: &str| {
+        format!("from base import Base\nclass A(Base):\n    def handle(self, v):\n        {body}\n")
+    };
+    for (body, findings) in [("sink(v)", 1), ("pass", 0), ("sink(v)", 1)] {
+        dir.write("src/a.py", &subclass(body));
+        let (_, cold) = cold_scan_json(&rules, &src, &[]);
+        assert_eq!(finding_count(&cold), findings, "{body}");
+        watch.expect(body, &cold);
+    }
+    std::fs::remove_file(dir.path().join("src/a.py")).expect("remove the subclass");
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(finding_count(&cold), 0);
+    watch.expect("removed", &cold);
+}
+
 /// What a name in `pattern-not-inside` stands for can change with another file.
 #[test]
 fn watch_follows_pattern_not_inside_like_a_cold_scan() {

@@ -26,7 +26,7 @@ pub struct DottedName {
     pub(crate) object: Option<SymbolId>,
     /// Whether it is written as `staticmethod(a.b.f)` or `classmethod(a.b.f)`.
     pub(crate) wrapper: Option<Wrapper>,
-    /// What the name also was when the module loaded, see `add_older` in `python_index`.
+    /// What the name also was when the module loaded, see `add_targets` in `python_index`.
     pub(crate) older: Option<Arc<DottedName>>,
 }
 
