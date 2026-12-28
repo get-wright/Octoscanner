@@ -917,6 +917,99 @@ fn names_that_may_be_the_same_have_parity() {
 }
 
 #[test]
+fn go_assignment_patterns_match_var_and_const() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+var top = src()
+const fixed = src()
+
+func f() {
+	var a, b = other(), src()
+	var c int = src()
+	d := src()
+	var e, g error
+	var (
+		h = src()
+		i error
+	)
+}
+"#;
+    for (pattern, expected) in [
+        ("$X = src()", &[3, 4, 7, 8, 9, 12][..]),
+        ("$X := src()", &[9]),
+        ("var $X = src()", &[3, 4, 7, 8, 12]),
+        ("var $X int = src()", &[8]),
+        ("const $X = src()", &[4]),
+        ("var $X error", &[10, 13]),
+    ] {
+        assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
+    }
+}
+
+#[test]
+fn go_import_blocks_read_over_ellipses() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+import (
+	"fmt"
+	"os"
+	"net"
+)
+"#;
+    for (entries, expected) in [
+        (&["...", "\"os\"", "..."][..], &[3][..]),
+        (&["\"fmt\"", "...", "\"os\""], &[3]),
+        (&["\"os\"", "\"net\""], &[3]),
+        (&["\"fmt\"", "...", "\"net\""], &[]),
+        (&["\"os\"", "\"fmt\""], &[]),
+    ] {
+        let entries = entries.join("\n    ");
+        let formula = format!("pattern: |\n  import (\n    {entries}\n  )");
+        assert_lines(go, &formula, src, expected);
+    }
+}
+
+#[test]
+fn go_struct_patterns_name_some_fields_in_any_order() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+type a struct{}
+
+type b struct {
+	x, y int
+	s    string `json:"s"`
+}
+
+type (
+	c struct {
+		Base
+	}
+	d[T any] struct {
+		v T
+	}
+)
+"#;
+    for (body, expected) in [
+        ("", &[3, 5, 11, 14][..]),
+        ("...", &[3, 5, 11, 14]),
+        ("$F $TY", &[5, 14]),
+        ("..., s string, ..., x int, ...", &[5]),
+        ("$F int, $G int", &[5]),
+        ("$F $TY \"$TAG\"", &[5]),
+        ("s string `json:\"s\"`", &[5]),
+        ("Base", &[11]),
+        ("$X", &[11]),
+    ] {
+        let fields = body.replace(", ", "\n    ");
+        let formula = format!("pattern: |\n  type $T struct {{\n    {fields}\n  }}");
+        assert_lines(go, &formula, src, expected);
+    }
+}
+
+#[test]
 fn go_imports_match_inside_grouped_declarations() {
     let go = LanguageId::Go;
     let src = r#"package m

@@ -2108,3 +2108,262 @@ import (
 	"net"
 	"os"
 )
+
+=== rule-struct-field-among-others
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    $F int
+    ...
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	x int
+}
+
+type b struct { //~ report
+	s string
+	y int
+	t string
+}
+
+type c struct { //~ report
+	s, z int
+}
+
+type d[T any] struct { //~ report
+	v T
+	n int
+}
+
+type e struct {
+	s string
+}
+
+type f struct{}
+
+type g interface {
+	m() int
+}
+
+var h struct {
+	x int
+}
+
+func use() {
+	type l struct { //~ report
+		w int
+	}
+}
+
+=== rule-struct-field-without-dots
+--- rule
+pattern: |
+  type $T struct {
+    $F int
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	s string
+	x int
+}
+
+type b struct {
+	s string
+}
+
+=== rule-struct-fields-in-any-order
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    y string
+    ...
+    x int
+    ...
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	x int
+	y string
+}
+
+type b struct {
+	x int
+}
+
+=== rule-struct-field-with-a-tag
+--- rule
+patterns:
+  - pattern: |
+      type $T struct {
+        ...
+        $F $TY "$TAG"
+        ...
+      }
+  - metavariable-regex:
+      metavariable: $TAG
+      regex: ^json:"-,
+--- a.go
+package m
+
+type a struct { //~ report
+	x int `json:"-,string"`
+}
+
+type b struct {
+	x int `json:"x"`
+}
+
+type c struct {
+	x int
+}
+
+=== rule-struct-tag-in-backquotes
+--- rule
+patterns:
+  - pattern: |
+      type $T struct {
+        ...
+        $F $TY `$TAG`
+        ...
+      }
+  - focus-metavariable: $TAG
+--- a.go
+package m
+
+type a struct {
+	x int `json:"-"` //~ report
+	y int
+}
+
+type b struct {
+	x int
+}
+
+=== rule-struct-of-any-kind
+--- rule
+pattern: |
+  type $T struct {
+    ...
+  }
+--- a.go
+package m
+
+type a struct{} //~ report
+
+type (
+	b struct { //~ report
+		x int
+	}
+)
+
+type c int
+
+=== rule-struct-field-embedded
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    Base
+    ...
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	x int
+	Base
+}
+
+type b struct { //~ report
+	Base `json:"base"`
+}
+
+type c struct {
+	Base int
+}
+
+type d struct {
+	Other
+}
+
+=== rule-struct-two-fields-of-one-line
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    $F int
+    ...
+    $G int
+    ...
+  }
+--- a.go
+package m
+
+type a struct { //~ report
+	x, y int
+}
+
+type b struct { //~ report
+	x int
+	s string
+	y int
+}
+
+type c struct {
+	x int
+	s string
+}
+
+=== rule-struct-empty-literal
+--- rule
+pattern: $V := struct{}{}
+--- a.go
+package m
+
+func f() {
+	a := struct{}{} //~ report
+	b := struct{ x int }{} //~ report
+	c := []struct{ x int }{}
+	use(a, b, c)
+}
+
+=== rule-struct-types-in-a-group
+--- rule
+pattern: |
+  type $T struct {
+    ...
+    $F error
+    ...
+  }
+--- a.go
+package m
+
+type (
+	a struct { //~ report
+		err error
+	}
+	b struct {
+		x int
+	}
+	c int
+)
+
+=== rule-var-in-a-group-without-a-value
+--- rule
+pattern: var $X $T
+--- a.go
+package m
+
+var (
+	a int //~ report
+	b error //~ report
+)

@@ -1248,7 +1248,8 @@ pub(crate) fn align_loose<'a>(
     match pattern.language {
         LanguageId::Go => align_go_grouped(pattern, pat_id, source, src_id)
             .or_else(|| align_go_keyed_element(pattern, pat_id, source, src_id))
-            .or_else(|| align_go_spec(pattern, pat_id, source, src_id)),
+            .or_else(|| align_go_spec(pattern, pat_id, source, src_id))
+            .or_else(|| align_go_struct(pattern, pat_id, source, src_id)),
         LanguageId::Python => align_python_parameter(pattern, pat_id, source, src_id)
             .or_else(|| align_decorator(pattern, pat_id, source, src_id))
             .or_else(|| align_elif(pattern, pat_id, source, src_id)),
@@ -1256,18 +1257,21 @@ pub(crate) fn align_loose<'a>(
     }
 }
 
-/// A rule declaring with `var` or `const`, which parses as a declaration of one assignment.
+/// A rule declaring one line with `var`, `const` or `type`, which parses as a declaration of an
+/// assignment, a declaration or a type.
 pub(crate) fn is_go_declaration(ast: &NormalizedAst, id: AstNodeId) -> bool {
     ast.language == LanguageId::Go
         && ast.node(id).kind == AstNodeKind::Declaration
         && matches!(
             ast.child_ids(id),
             [only] if ast.node(*only).detail == AstNodeDetail::VarDecl
+                || ast.node(*only).kind == AstNodeKind::Declaration
+                || starts_with_keyword(ast.node_text(id), "type")
         )
 }
 
-/// A one-name declaration rule matches each line of a grouped `var ( )` or `const ( )` rather
-/// than the group as a whole.
+/// A one-name declaration rule matches each line of a grouped `var ( )`, `const ( )` or `type ( )`
+/// rather than the group as a whole.
 fn align_go_spec<'a>(
     pattern: &'a NormalizedAst,
     pat_id: AstNodeId,
@@ -1283,6 +1287,7 @@ fn align_go_spec<'a>(
                 .node_text(id)
                 .trim_start_matches("var")
                 .trim_start_matches("const")
+                .trim_start_matches("type")
                 .trim_start()
                 .starts_with('(')
     };
@@ -1385,6 +1390,126 @@ fn align_go_names<'a>(pk: &[AstNodeId], source: &NormalizedAst, sk: &[AstNodeId]
         vec![Step::Node(name, found), written_type]
     });
     Shape::Any(steps.collect())
+}
+
+/// A rule need not write all fields of a Go struct, nor in their order, and each name of
+/// `a, b int` is a field of its own.
+fn align_go_struct<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Option<Shape<'a>> {
+    if is_go_field_list(pattern, pat_id) {
+        if !is_go_field_list(source, src_id) {
+            return Some(Shape::Mismatch);
+        }
+        let mut wanted = go_field_entries(pattern, pat_id);
+        wanted.retain(|&entry| {
+            !matches!(pattern.child_ids(entry), [only] if is_gap(pattern, *only, Gap::Elements))
+        });
+        return Some(Shape::Steps(vec![Step::List {
+            keyed: wanted,
+            ordered: Cow::Borrowed(&[]),
+            sources: Cow::Owned(go_field_entries(source, src_id)),
+            gap: Gap::Elements,
+            open: true,
+        }]));
+    }
+    // The type parameters of `type E[T any] struct` need not be written.
+    if let (&[name, body], &[source_name, _, source_body]) =
+        (pattern.child_ids(pat_id), source.child_ids(src_id))
+        && starts_with_keyword(pattern.node_text(body), "struct")
+        && starts_with_keyword(source.node_text(source_body), "struct")
+    {
+        return Some(Shape::Steps(vec![
+            Step::Node(name, source_name),
+            Step::Node(body, source_body),
+        ]));
+    }
+    let wanted = go_field_entry(pattern, pat_id)?;
+    let Some(found) = go_field_entry(source, src_id) else {
+        return Some(Shape::Mismatch);
+    };
+    let mut steps = vec![Step::Node(wanted.type_, found.type_)];
+    match (wanted.name, found.name) {
+        (Some(name), Some(source_name)) => steps.push(Step::Name(name, source_name)),
+        (None, None) => {}
+        _ => return Some(Shape::Mismatch),
+    }
+    match (wanted.tag, found.tag) {
+        (Some(tag), Some(source_tag)) => steps.push(Step::Node(tag, source_tag)),
+        (Some(_), None) => return Some(Shape::Mismatch),
+        (None, _) => {}
+    }
+    Some(Shape::Steps(steps))
+}
+
+/// The list between the braces of a Go struct type.
+fn is_go_field_list(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && ast.node(id).parent.is_some_and(|parent| {
+            ast.child_ids(parent).len() == 1 && starts_with_keyword(ast.node_text(parent), "struct")
+        })
+}
+
+/// One field of a list: a name with its type and tag, or an embedded type, which has no name.
+struct GoField {
+    name: Option<AstNodeId>,
+    type_: AstNodeId,
+    tag: Option<AstNodeId>,
+}
+
+/// The names, the type and the tag of a field declaration.
+fn go_field(ast: &NormalizedAst, field: AstNodeId) -> (&[AstNodeId], Option<GoField>) {
+    let mut kids = ast.child_ids(field);
+    let is_string =
+        |&id: &AstNodeId| ast.node(id).detail == AstNodeDetail::Literal(LiteralKind::String);
+    let tag = kids
+        .last()
+        .copied()
+        .filter(|id| kids.len() > 1 && is_string(id));
+    kids = &kids[..kids.len() - usize::from(tag.is_some())];
+    match kids.split_last() {
+        Some((&type_, names)) => (
+            names,
+            Some(GoField {
+                name: None,
+                type_,
+                tag,
+            }),
+        ),
+        None => (&[], None),
+    }
+}
+
+/// What the fields of a list are matched as: each name, and each embedded field.
+fn go_field_entries(ast: &NormalizedAst, list: AstNodeId) -> Vec<AstNodeId> {
+    let mut out = Vec::new();
+    for &field in ast.child_ids(list) {
+        match go_field(ast, field).0 {
+            [] => out.push(field),
+            names => out.extend_from_slice(names),
+        }
+    }
+    out
+}
+
+fn go_field_entry(ast: &NormalizedAst, id: AstNodeId) -> Option<GoField> {
+    let parent = ast.node(id).parent?;
+    if is_go_field_list(ast, parent) {
+        let (names, field) = go_field(ast, id);
+        return field.filter(|_| names.is_empty());
+    }
+    if !is_go_field_list(ast, ast.node(parent).parent?) {
+        return None;
+    }
+    let (names, field) = go_field(ast, parent);
+    let name = names.contains(&id).then_some(id)?;
+    field.map(|field| GoField {
+        name: Some(name),
+        ..field
+    })
 }
 
 /// A prototype also matches a member function declared in a class, unless it is pure virtual.
