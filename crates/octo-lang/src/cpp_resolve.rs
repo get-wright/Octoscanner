@@ -6,7 +6,6 @@
 //! - Which methods override one? `with_overrides`, `overrides_of`
 //! - What may a header that was not found bring? `find_targets`
 
-use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::{normalize_cpp_type, short_cpp_name, strip_ptr, strip_template_args};
 use crate::cpp_index::{
     Body, CppCallHint, CppClassSummary, CppFileIndexSummary, CppFuncSummary, is_builtin_type_word,
@@ -15,7 +14,7 @@ use crate::cpp_index::{
 use crate::header_lookup::{Fitting, HeaderLookup, UnitText};
 use octo_core::{
     ByteSpan, CallResolution, FileId, FuncId, IncompleteCode, IncompleteSiteKey, SelfArg,
-    without_std_prefix,
+    cpp_function_arguments, may_take, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::OnceCell;
@@ -637,10 +636,54 @@ impl Resolver<'_> {
             && f.class_name
                 .as_deref()
                 .is_some_and(|cls| self.classes.may_have_member(cls, short));
-        let found = self.find_targets(site, &candidates, &names, may_be_member, &call.arg_types);
+        let mut found =
+            self.find_targets(site, &candidates, &names, may_be_member, &call.arg_types);
+        // Whether one of the names is of a library function that can take the arguments.
+        let written = call.arg_types.len();
+        let is_library = call.callee_names.iter().any(|name| {
+            cpp_function_arguments(strip_template_args(name))
+                .any(|takes| may_take(&takes, written, call.packs))
+        });
+        if is_library && self.may_mean_library(site, &found) {
+            found.certainty = Certainty::MayBeOther;
+        }
         found
             .in_reach
             .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certainty))
+    }
+
+    /// Whether a plain call by the name of a library function that can take its arguments may
+    /// mean that one, whatever was `found` in the project.
+    fn may_mean_library(&self, site: &Site<'_>, found: &Found) -> bool {
+        let target = |func: &FuncId| &self.indexed_funcs[func.0 as usize];
+        // No global function of the file or its headers: what there is may be a stub, or belong
+        // to another program of the scan.
+        let is_elsewhere = |func: &FuncId| {
+            let of = target(func);
+            let is_global = of.f.class_name.is_none() && of.f.namespace.is_empty();
+            is_global && of.file != site.summary.file_id
+        };
+        let all_elsewhere = !found.targets.is_empty() && found.targets.iter().all(is_elsewhere);
+        // The library declares no class of the project: one that takes such a class, and fits
+        // the arguments exactly, is what is meant. A parameter that gets no argument says nothing.
+        let takes_own_class = |func: &FuncId| {
+            let f = target(func).f;
+            let mut types = f.param_types.iter().take(site.call.arg_types.len());
+            types.any(|ty| self.classes.class_of(ty, &f.namespace).is_some())
+        };
+        let is_own = found.fit == Fit::Exact && found.targets.iter().all(takes_own_class);
+        // A `using` passes a function on under a further name. If one of the names is the
+        // library's, `::f` or `std::f`, what it declares there may be meant instead of a function
+        // of the project that does not fit exactly. Only a `using`: a call by the plain name
+        // goes to a definition in the same file alone, though it may not fit that one either.
+        let is_library_name =
+            |name: &String| name.starts_with("::") && is_known_library_name(site.call, name);
+        let names = &site.call.callee_names;
+        let is_passed_on = names.len() > 1 && names.iter().any(is_library_name);
+        // The library function fits better than one that needs a conversion.
+        all_elsewhere && !is_own
+            || found.fit == Fit::Converted
+            || is_passed_on && found.fit != Fit::Exact
     }
 
     /// The resolution of `call`, which may mean functions of the project: to `targets`, cut to as
@@ -702,11 +745,9 @@ impl Resolver<'_> {
         // Internal functions are strictly TU-local.
         let own = visible_if(&|cand| !cand.f.is_internal || cand.file == unit);
         let (targets, fit) = best(&own);
-        // The library function of that name may fit better.
         let certainty = match fit {
-            Fit::Exact | Fit::Unknown => Certainty::Known,
-            Fit::Converted if !is_known_library_call(call) => Certainty::Known,
-            Fit::Converted | Fit::Doubtful => Certainty::MayBeOther,
+            Fit::Exact | Fit::Unknown | Fit::Converted => Certainty::Known,
+            Fit::Doubtful => Certainty::MayBeOther,
         };
         let mut own = Found {
             in_reach: !own.is_empty(),
@@ -745,11 +786,7 @@ impl Resolver<'_> {
         };
         let guessed: Vec<usize> = guess.targets.iter().map(|func| func.0 as usize).collect();
         let fit = best(&guessed).1;
-        // The library function of that name may be meant as well.
-        guess.certain &= !may_differ
-            && !is_known_library_call(call)
-            && fit != Fit::Doubtful
-            && own.targets.is_empty();
+        guess.certain &= !may_differ && fit != Fit::Doubtful && own.targets.is_empty();
         own.certainty = if guess.certain {
             Certainty::SurelyOneOf
         } else {
@@ -1156,16 +1193,5 @@ fn is_known_library_name(call: &CppCallHint, name: &str) -> bool {
                 "c_str" | "data" | "size" | "length" | "empty" | "begin" | "end" | "substr"
             );
     }
-    is_known_c_stdlib_fn(name)
-        || matches!(
-            without_std_prefix(name),
-            "move"
-                | "forward"
-                | "to_string"
-                | "string"
-                | "string_view"
-                | "make_pair"
-                | "make_unique"
-                | "make_shared"
-        )
+    cpp_function_arguments(name).next().is_some()
 }

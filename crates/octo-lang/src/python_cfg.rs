@@ -673,6 +673,8 @@ struct CfgBuilder<'a, 'r> {
     /// The number of `finally` clauses around the current code.
     finally_depth: u32,
     unreached: Vec<ByteSpan>,
+    /// What becomes [`FunctionCfg::indexes`].
+    indexes: FxHashMap<AstNodeId, Vec<Rval>>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -717,6 +719,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             seen_by: None,
             finally_depth: 0,
             unreached: Vec::new(),
+            indexes: Default::default(),
         }
     }
 
@@ -886,7 +889,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             self.terminate(Terminator::Return(None));
         }
         let (live_out_words, live_out) =
-            compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
+            compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id, &self.indexes);
         FunctionCfg {
             param_spans: Vec::new(),
             callable: self.callable,
@@ -903,6 +906,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: Default::default(),
+            indexes: self.indexes,
+            staged: Default::default(),
             changed_since_base: Default::default(),
             second_names: Default::default(),
             pointees: Default::default(),
@@ -1706,7 +1711,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             AstNodeKind::Subscript => {
                 let kids = self.ast.child_ids(id).to_vec();
                 if !kids.is_empty() {
-                    self.lower_indexes(&kids[1..]);
+                    self.lower_indexes(id, &kids[1..]);
                     if let Some(mut base_lval) = self.lower_lval_read(kids[0]) {
                         base_lval.offsets.push(LvalOffset::DynamicIndex);
                         base_lval.origin_ast = Some(id);
@@ -1721,10 +1726,14 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     }
 
     /// Evaluates what an element is read or written with.
-    fn lower_indexes(&mut self, indexes: &[AstNodeId]) {
-        for &index in indexes {
-            let index = self.lower_expr(index, false);
+    fn lower_indexes(&mut self, element: AstNodeId, indexes: &[AstNodeId]) {
+        for &node in indexes {
+            let index = self.lower_expr(node, false);
             let at = index.origin;
+            // The bounds of `t[a:b]` are no index: the tools do not see them as one.
+            if self.ast.node(node).kind != AstNodeKind::Slice {
+                self.indexes.entry(element).or_default().push(index.clone());
+            }
             if let Some(kind) = unfollowed_index(self.returns_unfollowed(), index) {
                 self.push_instr(None, at, false, true, kind);
             }
@@ -1936,13 +1945,18 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 }
                 let base_rv = self.lower_expr(kids[0], false);
-                self.lower_indexes(&kids[1..]);
+                self.lower_indexes(id, &kids[1..]);
                 match base_rv.kind {
                     RvalKind::Var(mut lval) => {
                         lval.offsets.push(LvalOffset::DynamicIndex);
                         lval.origin_ast = Some(id);
                         lval.origin = origin;
                         Rval::new(Some(id), origin, RvalKind::Var(lval))
+                    }
+                    // A base that no variable holds, as in `[1, 2][i]`: the value is still the
+                    // base's, under the element's own node, which is where its index is kept.
+                    _ if self.indexes.contains_key(&id) => {
+                        Rval::new(Some(id), origin, RvalKind::Container(vec![base_rv]))
                     }
                     _ => base_rv,
                 }
@@ -2419,6 +2433,7 @@ pub(crate) fn compute_temp_liveness(
     blocks: &[BasicBlock],
     edges: &[(BasicBlockId, BasicBlockId, EdgeKind)],
     temp_count: u32,
+    indexes: &FxHashMap<AstNodeId, Vec<Rval>>,
 ) -> (usize, Vec<u64>) {
     let n = blocks.len();
     let words = (temp_count as usize).div_ceil(64);
@@ -2515,6 +2530,16 @@ pub(crate) fn compute_temp_liveness(
         }
     }
 
+    // A sink can read an index long after the instruction that computed it.
+    for index in indexes.values().flatten() {
+        index.for_each_var(&mut |_, place| {
+            if let VarBase::Temp(t) = place.base {
+                for live in &mut live_out {
+                    set_bit(live, t.0 as usize);
+                }
+            }
+        });
+    }
     (words, live_out.into_iter().flatten().collect())
 }
 
@@ -2605,7 +2630,7 @@ mod tests {
             },
         ];
         let edges = vec![(BasicBlockId(0), BasicBlockId(1), EdgeKind::Normal)];
-        let (words, live_out) = compute_temp_liveness(&blocks, &edges, 1);
+        let (words, live_out) = compute_temp_liveness(&blocks, &edges, 1, &Default::default());
         assert_eq!(words, 1);
         assert_eq!(live_out[0] & 1, 1, "t0 must be live-out of block 0");
         assert_eq!(live_out[1] & 1, 0, "t0 must not be live-out of block 1");

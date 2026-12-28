@@ -3,6 +3,7 @@ use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
 use crate::ignore_files::IgnoreRules;
+use crate::output::{OutputWriteError, write_report};
 use crate::solve::{
     BoundFile, LostTaint, RawFile, cfgs_by_function, solve_bound_rules, solve_each, solve_rules,
     worker_pool,
@@ -14,7 +15,8 @@ use octo_core::{
     ByteSpan, CallableId, FileCfgs, FileId, FuncId, IlNodeId, IncompleteCode, IncompleteCollector,
     IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, ProgramModel, RawFinding,
     RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId, RuleMode, TaintClauseKind,
-    TraceStepKind, build_scan_report, classify_exit_code, render_human, render_json, render_sarif,
+    TraceStepKind, build_scan_report, classify_exit_code, limits, render_human, render_json,
+    render_sarif,
 };
 use octo_lang::{
     CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
@@ -38,15 +40,13 @@ use octo_taint::{
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub enum OutputFormat {
@@ -468,17 +468,6 @@ fn validate_output_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) enum OutputWriteError {
-    Cancelled,
-    Io(io::Error),
-}
-
-impl From<io::Error> for OutputWriteError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
 pub(crate) enum DiscoveryError {
     Cancelled,
     ScanTimedOut,
@@ -746,17 +735,20 @@ fn materialize_interproc_findings(
     max_file_bytes: u64,
     all_findings: &mut Vec<RawFinding>,
 ) {
-    let mut pending_findings: Vec<RawFinding> = Vec::new();
+    // Straight into the list of all findings: a list of its own would be a second copy.
+    let already = all_findings.len();
+    all_findings.reserve_exact(outputs.iter().map(|o| o.findings.len()).sum());
     for tout in outputs {
         record_incomplete(all_incomplete, tout.incomplete, false);
         for tf in tout.findings {
             if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
                 let path_of = |file| file_paths.get(&file).cloned().unwrap_or_default();
-                pending_findings.push(raw_taint_finding(tf, meta, path_of));
+                all_findings.push(raw_taint_finding(tf, meta, path_of));
             }
         }
     }
-    let needed_files: BTreeSet<FileId> = pending_findings
+    let new_findings = &mut all_findings[already..];
+    let needed_files: BTreeSet<FileId> = new_findings
         .iter()
         .flat_map(|f| f.trace.iter().map(|step| step.file).chain([f.file]))
         .collect();
@@ -770,8 +762,7 @@ fn materialize_interproc_findings(
             text_store.insert(fid, Arc::<str>::from(content));
         }
     }
-    hydrate_trace_snippets(&mut pending_findings, text_store);
-    all_findings.extend(pending_findings);
+    hydrate_trace_snippets(new_findings, text_store);
 }
 
 pub(crate) fn compute_header_rel_path(
@@ -824,67 +815,6 @@ pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<St
     String::from_utf8(buf)
         .map(Some)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
-pub(crate) fn write_output_atomic(
-    path: &Path,
-    data: &[u8],
-    cancel: &AtomicBool,
-) -> Result<(), OutputWriteError> {
-    // Write directly to existing special non-regular files (e.g. /dev/null or FIFOs)
-    // instead of attempting to create a sibling temp file in e.g. /dev/.
-    if let Ok(meta) = fs::metadata(path)
-        && !meta.file_type().is_file()
-    {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(OutputWriteError::Cancelled);
-        }
-        let mut file = OpenOptions::new().write(true).open(path)?;
-        file.write_all(data)?;
-        file.flush()?;
-        return Ok(());
-    }
-
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "report".to_string());
-    let pid = std::process::id();
-
-    let (tmp_path, mut tmp_file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{file_name}.octoscanner-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(OutputWriteError::Io(err)),
-        }
-    };
-
-    let write_res = tmp_file.write_all(data).and_then(|()| tmp_file.flush());
-    // Close the file handle explicitly before any unlink or rename.
-    drop(tmp_file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(OutputWriteError::Io(err));
-    }
-    if cancel.load(Ordering::Relaxed) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(OutputWriteError::Cancelled);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(OutputWriteError::Io(err));
-    }
-    Ok(())
 }
 
 pub(crate) struct ValidatedScanConfig {
@@ -1097,6 +1027,7 @@ pub fn run_scan_with_cfg_threshold(
     let taint_limits = TaintLimits {
         find_lost_taint: config.report_lost_taint || config.strict_complete,
         max_cfg_iters: config.max_cfg_iters,
+        max_function_memory: limits::MAX_FUNCTION_MEMORY,
         max_scc_rounds: config.max_scc_rounds,
         max_shape_depth: config.max_shape_depth,
         max_polymorphic_targets: config.max_polymorphic_targets,
@@ -2098,33 +2029,15 @@ pub fn run_scan_with_cfg_threshold(
         .completeness
         .note_lost_taint_skipped(lost_taint_skipped);
 
-    let mut rendered = Vec::new();
-    let render_res = match config.format {
-        OutputFormat::Text => render_human(&report, config.verbose_incomplete, &mut rendered),
-        OutputFormat::Json => render_json(&report, &mut rendered),
-        OutputFormat::Sarif => render_sarif(&report, config.verbose_incomplete, &mut rendered),
-    };
-    if let Err(err) = render_res {
-        eprintln!("error: failed to render scan output: {err}");
-        return ExitCode::from(2);
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        eprintln!("cancelled: scan interrupted by signal");
-        return ExitCode::from(130);
-    }
-
-    let write_res = match &config.output {
-        Some(path) => write_output_atomic(path, &rendered, cancel.as_ref()),
-        None => {
-            let stdout = io::stdout();
-            let mut handle = stdout.lock();
-            handle
-                .write_all(&rendered)
-                .and_then(|()| handle.flush())
-                .map_err(OutputWriteError::Io)
-        }
-    };
+    let write_res = write_report(
+        config.output.as_deref(),
+        cancel.as_ref(),
+        |out| match config.format {
+            OutputFormat::Text => render_human(&report, config.verbose_incomplete, out),
+            OutputFormat::Json => render_json(&report, out),
+            OutputFormat::Sarif => render_sarif(&report, config.verbose_incomplete, out),
+        },
+    );
 
     match write_res {
         Ok(()) => ExitCode::from(classify_exit_code(&report, config.strict_complete) as u8),

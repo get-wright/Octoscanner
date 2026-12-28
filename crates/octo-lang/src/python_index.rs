@@ -844,13 +844,45 @@ pub(crate) fn named_defaults(
         .filter_map(|(param, value)| Some((param, value, dotted_expr_name(ast, value)?)))
 }
 
-/// Stands among the written names for a `setattr` with a name that is not a text.
+/// Stands among the written names for one that the code does not tell.
 const ANY_NAME: &str = "*";
 
+/// The name that a call writes on an object or a class, if it does. `setattr`, `type.__setattr__`
+/// and `thing.__setattr__` all get it before the value, and those that delete it get it last.
+/// `vars` gives a dictionary with all names, which can be written to. Returns the name of the
+/// function as well.
+fn name_written_by_call<'a>(
+    ast: &'a NormalizedAst,
+    call: &[AstNodeId],
+) -> Option<(AstNodeId, &'a str)> {
+    let (&callee, args) = call.split_first()?;
+    let function = match ast.node(callee).kind {
+        AstNodeKind::Attribute => *ast.child_ids(callee).last()?,
+        _ => callee,
+    };
+    let name = match ast.node_text(function) {
+        "setattr" | "__setattr__" => args.iter().nth_back(1),
+        "delattr" | "__delattr__" => args.last(),
+        "vars" | "locals" => None,
+        _ => return None,
+    };
+    let text = name.and_then(|&name| {
+        let text = ast.node_text(name).strip_prefix(['"', '\''])?;
+        let text = text.strip_suffix(['"', '\''])?;
+        // Not a name are `"sh" + "ow"`, a text with an escape, and `"module.Class.show"`.
+        (!text.contains(['"', '\'', '\\', '.'])).then_some(text)
+    });
+    Some((function, text.unwrap_or(ANY_NAME)))
+}
+
 /// The names that something writes on an object or a class: what an assignment, `for`, `with` or
-/// `del` writes to as `object.name`, and the name that `setattr` gets.
+/// `del` writes to as `object.name`, and what [`name_written_by_call`] finds. Code that uses a
+/// `__dict__`, or one of those functions other than by a call of its name, may write any.
 fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    // Where one of the functions that write a name is mentioned, and where that is no use of it as a
+    // value: a call of it, or a `def` of that name.
+    let (mut mentioned, mut no_value) = (Vec::new(), FxHashSet::default());
     for at in 0..ast.nodes.len() {
         let id = AstNodeId(at as u32);
         let (node, children) = (ast.node(id), ast.child_ids(id));
@@ -863,13 +895,22 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
             }
             (AstNodeKind::Delete, _) => Some(children),
             (AstNodeKind::Call, _) => {
-                if let &[callee, _, name, ..] = children
-                    && ast.node_text(callee) == "setattr"
-                {
-                    let name = ast.node_text(name);
-                    let text = name.strip_prefix(['"', '\'']);
-                    let text = text.and_then(|rest| rest.strip_suffix(['"', '\'']));
-                    names.insert(text.unwrap_or(ANY_NAME).to_string());
+                if let Some((function, name)) = name_written_by_call(ast, children) {
+                    no_value.insert(function);
+                    names.insert(name.to_string());
+                }
+                None
+            }
+            (AstNodeKind::FunctionDef, _) => {
+                no_value.extend(children.first());
+                None
+            }
+            (AstNodeKind::Identifier, _) => {
+                if matches!(
+                    ast.node_text(id),
+                    "setattr" | "__setattr__" | "delattr" | "__delattr__" | "__dict__"
+                ) {
+                    mentioned.push(id);
                 }
                 None
             }
@@ -887,6 +928,9 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
                 _ => targets.extend_from_slice(ast.child_ids(target)),
             }
         }
+    }
+    if mentioned.iter().any(|id| !no_value.contains(id)) {
+        names.insert(ANY_NAME.to_string());
     }
     names
 }
@@ -2073,9 +2117,8 @@ fn build_program_model_with_state_inner(
     let mut method_orders: FxHashMap<ClassId, MethodOrders> = FxHashMap::default();
     for (ci, cls) in classes.iter().enumerate() {
         let cid = ClassId(ci);
-        let mut visiting = FxHashSet::default();
-        let orders = find_method_orders(cid, &classes, &mut method_orders, &mut visiting);
-        if !orders.is_complete {
+        find_method_orders(cid, &classes, &mut method_orders);
+        if !method_orders[&cid].is_complete {
             resolver.incomplete.insert(IncompleteSiteKey::new(
                 cls.file,
                 cls.origin.range,
@@ -2935,30 +2978,59 @@ struct MethodOrders {
 
 const MAX_METHOD_ORDERS: usize = 16;
 
+/// Puts the method orders of `class` and of the classes above it into `memo`, a class after the
+/// classes above it. The way up is kept in a list and not on the stack of the thread, since a
+/// chain of base classes can be as long as the project.
 fn find_method_orders(
     class: ClassId,
     classes: &[GlobalClassInfo],
     memo: &mut FxHashMap<ClassId, MethodOrders>,
-    visiting: &mut FxHashSet<ClassId>,
+) {
+    if memo.contains_key(&class) {
+        return;
+    }
+    let mut way = vec![class];
+    let mut on_way = FxHashSet::from_iter([class]);
+    while let Some(&class) = way.last() {
+        let mut bases = classes[class.0].resolved_bases.iter().flatten().copied();
+        match bases.find(|base| !memo.contains_key(base) && !on_way.contains(base)) {
+            Some(base) => {
+                on_way.insert(base);
+                way.push(base);
+            }
+            None => {
+                let found = method_orders_of(class, classes, memo);
+                memo.insert(class, found);
+                on_way.remove(&class);
+                way.pop();
+            }
+        }
+    }
+}
+
+/// The method orders of a class from those of its base classes. A base class without them is one
+/// that `class` is itself above.
+fn method_orders_of(
+    class: ClassId,
+    classes: &[GlobalClassInfo],
+    memo: &FxHashMap<ClassId, MethodOrders>,
 ) -> MethodOrders {
-    if let Some(known) = memo.get(&class) {
-        return known.clone();
-    }
-    if !visiting.insert(class) {
-        return MethodOrders {
-            orders: vec![vec![class]],
-            is_complete: false,
-        };
-    }
     let mut is_complete = true;
     // For each choice of base classes, the order of each.
     let mut choices: Vec<Vec<Vec<ClassId>>> = vec![Vec::new()];
     for base in &classes[class.0].resolved_bases {
         let mut of_base = Vec::new();
         for &class in base {
-            let found = find_method_orders(class, classes, memo, visiting);
-            is_complete &= found.is_complete;
-            of_base.extend(found.orders);
+            match memo.get(&class) {
+                Some(found) => {
+                    is_complete &= found.is_complete;
+                    of_base.extend(found.orders.iter().cloned());
+                }
+                None => {
+                    is_complete = false;
+                    of_base.push(vec![class]);
+                }
+            }
         }
         let (count, all) = (choices.len(), choices.len() * of_base.len());
         // If there are too many, each order at least once.
@@ -2988,17 +3060,19 @@ fn find_method_orders(
     if orders.is_empty() {
         orders.push(vec![class]);
     }
-    let found = MethodOrders {
+    MethodOrders {
         orders,
         is_complete,
-    };
-    visiting.remove(&class);
-    memo.insert(class, found.clone());
-    found
+    }
 }
 
 /// The order of the classes behind some base classes, each given with its own order.
-fn merge_c3(bases: Vec<Vec<ClassId>>) -> Option<Vec<ClassId>> {
+fn merge_c3(mut bases: Vec<Vec<ClassId>>) -> Option<Vec<ClassId>> {
+    // The order of one base class is the answer as it is. Merging it takes its length squared,
+    // for each class of a long chain.
+    if bases.len() == 1 {
+        return bases.pop();
+    }
     let direct = bases.iter().map(|order| order[0]).collect();
     let mut orders = bases;
     orders.push(direct);
@@ -3274,8 +3348,28 @@ mod tests {
         };
         let classes: Vec<_> = bases.iter().map(class).collect();
         let last = ClassId(classes.len() - 1);
-        let (mut memo, mut visiting) = (FxHashMap::default(), FxHashSet::default());
-        find_method_orders(last, &classes, &mut memo, &mut visiting)
+        let mut memo = FxHashMap::default();
+        find_method_orders(last, &classes, &mut memo);
+        memo.remove(&last).unwrap()
+    }
+
+    #[test]
+    fn a_very_long_chain_of_base_classes_is_ordered_without_recursion() {
+        const CLASSES: usize = 2_000;
+        // Far less stack than a walk would need that called itself for each class.
+        const STACK: usize = 64 << 10;
+        let above: Vec<[usize; 1]> = (0..CLASSES - 1).map(|class| [class]).collect();
+        let bases: Vec<[&[usize]; 1]> = above.iter().map(|base| [&base[..]]).collect();
+        let mut classes: Vec<&[&[usize]]> = vec![&[]];
+        classes.extend(bases.iter().map(|base| &base[..]));
+        let found = std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let walk = thread.spawn_scoped(scope, || orders_of_last(&classes));
+            walk.unwrap().join().unwrap()
+        });
+        let up: Vec<_> = (0..CLASSES).rev().map(ClassId).collect();
+        assert_eq!(found.orders, [up]);
+        assert!(found.is_complete);
     }
 
     #[test]

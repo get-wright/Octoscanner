@@ -255,8 +255,8 @@ pattern-sinks:
       - pattern: sink($A, $X)
       - pattern: $X
 --- a.py
-sink(1, src()) #~ report, gap no-issue: a sink given as a bare metavariable that is itself the source
-sink(src(), 1) #~ clean, gap no-issue: a sink that is one argument, not a call, also checks the others
+sink(1, src()) #~ report
+sink(src(), 1)
 x = src()
 sink(1, x) #~ report
 sink(1, g(x)) #~ report
