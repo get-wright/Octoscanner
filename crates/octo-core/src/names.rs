@@ -170,7 +170,7 @@ impl ImportedNames {
     pub fn text(&self, name: NameId) -> String {
         let last = self.last_part(name);
         match self.parent(name) {
-            Some(parent) => format!("{}.{last}", self.text(parent)),
+            Some(parent) => [&self.text(parent), ".", last].concat(),
             None => last.to_string(),
         }
     }

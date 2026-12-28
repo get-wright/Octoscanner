@@ -181,6 +181,10 @@ impl Vocab {
     /// The entry that says what `call` of `cfg` does, found by the full name of what it calls. It
     /// is surely meant, so it counts whatever it says, unless its flows are unknown.
     pub fn of_full_name(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<&LibraryModel> {
+        // The shipped entries for Python have no package: nothing to look up without `--vocab`.
+        if self.packages.is_empty() {
+            return None;
+        }
         let (package, function) = cfg.full_name(call)?;
         let model = self.in_package(package, function)?;
         // With more arguments than the function takes, it is another one.

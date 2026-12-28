@@ -222,12 +222,11 @@ impl<'a> LibraryCalls<'a> {
 
     /// The entry of the library function that `call` surely calls, found by its full name.
     fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
+        let model = self.vocab.of_full_name(self.cfg, call)?;
         // Source in the scan wins over an entry: that of its package, and what the call may go to.
         let (package, _) = self.cfg.full_name(call)?;
-        if self.model.own_packages.holds(package) || self.may_go_to_project(instr) {
-            return None;
-        }
-        self.vocab.of_full_name(self.cfg, call)
+        let is_own = self.model.own_packages.holds(package) || self.may_go_to_project(instr);
+        (!is_own).then_some(model)
     }
 
     /// The model that says what `call` returns, out of `model`, the one that says what it does.

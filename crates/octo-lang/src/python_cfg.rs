@@ -2460,7 +2460,8 @@ fn surely_imported(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
         (ast.node(callee).kind, ast.child_ids(callee))
     {
         let object = surely_imported(ast, object)?;
-        return Some(format!("{object}.{}", ast.node_text(attribute)));
+        // Sized to fit: the name is kept without what a `format!` would leave over.
+        return Some([&object, ".", ast.node_text(attribute)].concat());
     }
     let name = ast.names.of(callee).next();
     let name = name.filter(|_| ast.names.is_sure(callee))?;
