@@ -338,27 +338,37 @@ fn rejects_python_forms_that_have_no_meaning() {
 #[test]
 fn rejects_anonymous_and_ellipsis_metavariables_as_strings() {
     let code = octo_core::RuleConfigErrorCode::PatternParse;
-    // A whole string or a text of an f-string: the same names are refused as in code.
+    // What Semgrep reads as a metavariable: `$_NAME` in any string, `$...NAME` in an f-string.
     let python = [
         r#"f("$_")"#,
         r#"f("$_A")"#,
-        r#"f("$...A")"#,
         r#"f"$_{...}...""#,
-        r#"f"...{$X}$...A""#,
+        r#"f"$...A{...}...""#,
+        r#"f"...{$X}$..._A""#,
+        r#"f(f"$...A")"#,
     ];
     assert_rejected("python", code, &python);
     for language in ["go", "c", "cpp"] {
-        assert_rejected(language, code, &[r#"f("$_")"#, r#"f("$...A")"#]);
+        assert_rejected(language, code, &[r#"f("$_")"#]);
+        compile_pattern(language, r#"f("$...A")"#).expect(language);
     }
-    // Inside a longer text it is text.
+    // Plain text for Semgrep as well.
     for pattern in [
-        r#"f("a $_")"#,
+        r#"f("$...A")"#,
+        r#"f("$..._A")"#,
         r#"f("$...")"#,
         r#"f("$_a")"#,
+        r#"f("a $_")"#,
         r#"f"$... {$X}""#,
     ] {
         compile_pattern("python", pattern).expect(pattern);
     }
+    // The error is at the string that is just the name.
+    let place = |pattern| {
+        let error = compile_pattern("python", pattern).expect_err(pattern);
+        error.location.byte_span.start
+    };
+    assert_eq!(place(r#"f("a $_", "$_")"#), place(r#"f("$_", "a $_")"#) + 8);
 }
 
 #[test]

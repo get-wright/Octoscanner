@@ -122,12 +122,49 @@ pub(crate) fn is_fstring_text(ast: &NormalizedAst, id: AstNodeId) -> bool {
     node.kind == AstNodeKind::Literal && parent == Some(AstNodeKind::FormatString)
 }
 
+/// Whether the pattern node is a `$NAME` hole that stands for a text of an f-string.
+pub(crate) fn is_text_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = pattern.node(id);
+    let is_hole = matches!(
+        node.kind,
+        AstNodeKind::Hole {
+            kind: HoleKind::StringContent,
+            ..
+        }
+    );
+    let parent = node.parent.map(|p| pattern.node(p).kind);
+    is_hole && parent == Some(AstNodeKind::FormatString)
+}
+
+/// How many of `sources` the pattern node at `pat_id` of a sequence takes up, one of which it
+/// matches: all the texts in a row for a text of an f-string, else one. Strings written one after
+/// another are one string, so `$NAME` stands for any of their texts up to the next placeholder.
+pub(crate) fn sources_taken(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    sources: &[AstNodeId],
+) -> usize {
+    if !is_text_hole(pattern, pat_id) {
+        return 1;
+    }
+    let texts = sources
+        .iter()
+        .take_while(|&&id| is_fstring_text(source, id));
+    texts.count().max(1)
+}
+
+/// A name that is refused as a string, as it is in code.
+pub(crate) struct Refused {
+    pub(crate) name: String,
+    /// What the parser calls such a name.
+    pub(crate) kind: &'static str,
+}
+
 /// Turns every `"$NAME"` literal of a freshly parsed pattern, and every `$NAME` that is a text of
-/// an f-string, into a hole that binds the content of a string to `$NAME`. Fails with a `$_NAME` or
-/// `$...NAME` there, and what the parser calls it where it refuses it in code.
-pub(crate) fn lift_string_metavariables(
-    pattern: &mut ParsedPattern,
-) -> Result<(), (String, &'static str)> {
+/// an f-string, into a hole that binds the content of a string to `$NAME`. Fails with the first
+/// name that Semgrep reads as a metavariable here and that is not supported.
+pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) -> Result<(), Refused> {
     for index in 0..pattern.ast.nodes.len() {
         let id = AstNodeId(index as u32);
         let node = *pattern.ast.node(id);
@@ -138,23 +175,18 @@ pub(crate) fn lift_string_metavariables(
         }
         let text = pattern.ast.node_text(id);
         let body = if is_fstring_text(&pattern.ast, id) {
-            Some(text.to_string())
+            Some((text.to_string(), true))
         } else {
             string_literal_parts(pattern.language, text).and_then(|parts| match &*parts {
-                [part] => Some(part.body.to_string()),
+                [part] => Some((part.body.to_string(), part.prefix.contains(['f', 'F']))),
                 _ => None,
             })
         };
-        let Some(name) = body else {
+        let Some((name, is_fstring)) = body else {
             continue;
         };
-        if name.strip_prefix("$_").is_some_and(is_name_rest) {
-            return Err((name, "anonymous or underscore-prefixed"));
-        }
-        if let Some(rest) = name.strip_prefix("$...")
-            && is_metavariable(&format!("${rest}"))
-        {
-            return Err((name, "ellipsis"));
+        if let Some(kind) = refused_kind(&name, is_fstring) {
+            return Err(Refused { name, kind });
         }
         if !is_metavariable(&name) {
             continue;
@@ -181,6 +213,17 @@ fn is_metavariable(text: &str) -> bool {
     text.strip_prefix('$').is_some_and(|name| {
         name.starts_with(|c: char| c.is_ascii_uppercase()) && is_name_rest(name)
     })
+}
+
+/// `$_` and `$_NAME` match any string in Semgrep. `$...NAME` is plain text there, except in an
+/// f-string.
+fn refused_kind(text: &str, is_fstring: bool) -> Option<&'static str> {
+    if text.strip_prefix("$_").is_some_and(is_name_rest) {
+        return Some("anonymous or underscore-prefixed");
+    }
+    let rest = text.strip_prefix("$...").filter(|_| is_fstring)?;
+    let starts = rest.starts_with(|c: char| c.is_ascii_uppercase() || c == '_');
+    (starts && is_name_rest(rest)).then_some("ellipsis")
 }
 
 fn is_name_rest(text: &str) -> bool {

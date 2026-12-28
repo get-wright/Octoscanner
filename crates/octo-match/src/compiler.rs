@@ -1,7 +1,7 @@
 use crate::compiled_plan::CompiledPlan;
 use crate::semantics::{
-    content_wildcard, find_regex_string, hole_names, is_new_expression, lift_string_metavariables,
-    tokens,
+    Refused, content_wildcard, find_regex_string, hole_names, is_new_expression,
+    lift_string_metavariables, tokens,
 };
 use crate::text_regex::TextRegex;
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
@@ -1753,8 +1753,14 @@ fn compile_pattern_scalar(
     for &lang in ctx.languages {
         match ctx.host.parse_pattern(lang, raw) {
             Ok(mut parsed) => {
-                if let Err((name, kind)) = lift_string_metavariables(&mut parsed) {
-                    let start = raw.find(&name).unwrap_or(0);
+                if let Err(Refused { name, kind }) = lift_string_metavariables(&mut parsed) {
+                    // Where a string or a text of an f-string is just the name, not in `"a $_"`.
+                    let is_alone = |&(at, _): &(usize, &str)| {
+                        raw[..at].ends_with(['"', '\'', '}'])
+                            && raw[at + name.len()..].starts_with(['"', '\'', '{'])
+                    };
+                    let found = raw.match_indices(&name).find(is_alone);
+                    let start = found.map_or(0, |(at, _)| at);
                     let span = ByteSpan::new(start as u32, (start + name.len()) as u32);
                     ctx.push_error(
                         RuleConfigErrorCode::PatternParse,

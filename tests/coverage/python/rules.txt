@@ -1782,3 +1782,73 @@ log(f"{x}") #~ report
 log(f"plain") #~ report
 log(f"user {x}")
 log("user")
+
+=== rule-fstring-text-of-strings-written-one-after-another
+--- rule
+patterns:
+  - pattern: f"$SQL{...}..."
+  - metavariable-regex:
+      metavariable: $SQL
+      regex: '(?i)(select\b|.*\bwhere\b)'
+--- a.py
+a = ("SELECT * " #~ report
+     f"FROM t WHERE a = {x}")
+b = ("DELETE FROM t " #~ report
+     "WHERE "
+     f"a = {x}")
+c = ("DELETE FROM t "
+     f"ORDER BY {x}")
+
+=== rule-string-metavariable-as-source-on-fstring-text
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: '"$A"'
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^token='
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(name):
+    sink(f"token={name}") #~ report
+    sink(f"user={name}")
+
+=== rule-metavariable-as-fstring-text-sanitizer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - patterns:
+      - pattern: f"$A{$X}"
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^id-'
+--- a.py
+def f():
+    q = src()
+    sink(f"id-{q}")
+    sink(f"name-{q}") #~ report
+
+=== rule-metavariable-as-fstring-text-focus
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: f"$A{$X}..."
+      - metavariable-regex:
+          metavariable: $A
+          regex: '^token='
+      - focus-metavariable: $A
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(x):
+    a = f"token={x}"
+    b = f"user={x}"
+    sink(a) #~ report
+    sink(b)

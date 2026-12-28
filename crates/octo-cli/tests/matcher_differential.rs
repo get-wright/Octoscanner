@@ -639,6 +639,20 @@ f(f"-{x}-")
         );
         assert_lines(py, &formula, src, lines);
     }
+    // Strings written one after another are one string, as in Python: `$A` stands for any of the
+    // texts in a row. Semgrep does not join them: it matches the f-string among them on its own.
+    let joined =
+        "q = (\"SELECT * \"\n     f\"FROM t WHERE a = {x}\")\nr = f\"a {x} b \" f\"c {y}\"\n";
+    let regex = |pattern: &str, regex: &str| {
+        format!(
+            "patterns:\n- pattern: f\"{pattern}\"\n- metavariable-regex:\n    metavariable: $A\n    regex: '{regex}'"
+        )
+    };
+    assert_lines(py, &regex("$A{...}...", "^SELECT"), joined, &[1]);
+    assert_lines(py, &regex("$A{...}...", ".*WHERE"), joined, &[1]);
+    assert_lines(py, &regex("...{...}$A{...}", "^c"), joined, &[3]);
+    assert_lines(py, &regex("...{...}$A{...}", "^ b"), joined, &[3]);
+    assert_lines(py, &regex("$A{...}...", "^c"), joined, &[]);
     // A text is equal to another text and to a string with the same content.
     let pairs = "g(\"k\", f\"k{x}\")\ng(\"k\", f\"other{x}\")\ng(f\"id{x}\", f\"id{y}\")\n";
     assert_lines(py, r#"pattern: g("$K", f"$K{...}...")"#, pairs, &[1]);
