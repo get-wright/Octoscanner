@@ -49,6 +49,8 @@ EOF
 "$scanner" scan --rules rules/ --vocab vocab .
 ```
 
+An entry is about the result. What the function writes into its arguments is still guessed.
+
 [The README](../README.md#library-functions) has the format. A change that can edit the folder can
 hide its own finding with it, so review changes to it as you review changes to the rules.
 

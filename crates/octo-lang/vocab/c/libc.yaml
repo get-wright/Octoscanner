@@ -32,8 +32,12 @@
 # `fills` counts only if a rule names the call as a taint source. It makes no function a source.
 #
 # An entry with a `package` is found by the full name of the function, whatever the file calls the
-# package. It is surely meant, and counts whatever it says, unless its flows are unknown. An entry
-# without is found by the name alone, which a function of the project may have too.
+# package. It is surely meant, and counts whatever it says, unless its flows are unknown, or the
+# scan holds the package: then its source says what the function does. An entry without is found
+# by the name alone, which a function of the project may have too.
+#
+# A file of `--vocab` has entries with `package`, `function` and `flows` to `result` only. An entry
+# is about the result. What the function writes into its arguments is still guessed.
 #
 # An entry with a `type` describes a method:
 #

@@ -51,7 +51,6 @@ models:
     flows: []            # the result carries no taint
   - package: customlib
     function: join
-    arguments: 1..       # optional: a call with more arguments is one of another function
     flows:               # all that reaches the result
       - {from: arg1.., to: result}
 ```
@@ -65,13 +64,22 @@ An entry holds for every rule, however the function is imported: `import customl
 imported that way. Not followed yet: a module of your project that passes the function on. After
 `from customlib import count` in `util.py`, the entry does not count for `from util import count`.
 In Go, a package whose name is not what its path ends in (leaving out a version, `go-` and `-go`) is
-found only under an alias.
+found only under an alias, and a generic call such as `customlib.Count[int](x)` gets no entry. An
+entry that fits no call gives no message yet (#280).
 
+- An entry is about the result. What the function writes into its arguments is still guessed.
+- The note that a call could not be resolved goes only if at most one argument of the call is not a
+  literal. With two, as in `apply(callback, data)` or `join(base, name)`, it stays, and
+  `--strict-complete` then ends with exit code 3. In Go it also stays for a call as the only
+  argument (`Count(load())`), for `xs...` and for a deferred call.
+- A name counts only if one import binds it and nothing else may: not where a later `import *`, or
+  an older value of the name, may be what is called.
 - Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
 - A keyword argument counts for `arg1..`, and for `arg1` if the call passes no second argument by
   position. With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts
   for the positions after it too.
-- Code of the scanned project wins over an entry. Your entry replaces a shipped one.
+- If the module or Go package of an entry is in the scan, the entry does not count: its source says
+  what it does. "In the scan" means files that are scanned, so a copy in `vendor/` does not count.
 - Not supported yet: methods (`type`), flows to anything but `result`, and C and C++.
 - A mistake in a file stops the command with exit code 2, before anything is searched. A folder
   `vocab` in the scanned project counts only if you name it.
