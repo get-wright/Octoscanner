@@ -4,26 +4,33 @@ version: 1
 models:
   # These change their object and return `None`. `dict.update` also stands for that of a set,
   # and `dict.__setitem__` for that of a list.
-  - function: list.append
+  - type: list
+    function: append
     unknown_receiver: true
     flows: [{from: arg0.., to: receiver, write: append}]
-  - function: list.extend
+  - type: list
+    function: extend
     unknown_receiver: true
     flows: [{from: arg0.., to: receiver, write: append}]
-  - function: list.insert
+  - type: list
+    function: insert
     unknown_receiver: true
     flows: [{from: arg0.., to: receiver, write: append}]
-  - function: dict.update
+  - type: dict
+    function: update
     unknown_receiver: true
     flows: [{from: arg0.., to: receiver, write: append}]
-  - function: set.add
+  - type: set
+    function: add
     unknown_receiver: true
     flows: [{from: arg0.., to: receiver, write: append}]
-  - function: dict.__setitem__
+  - type: dict
+    function: __setitem__
     unknown_receiver: true
     flows: [{from: arg0.., to: receiver, write: append}]
   # This one also returns what the dictionary holds under the key, or what it was given.
-  - function: dict.setdefault
+  - type: dict
+    function: setdefault
     unknown_receiver: true
     flows:
       - {from: arg0.., to: receiver, write: append}

@@ -136,18 +136,28 @@ impl LibraryModel {
     }
 }
 
-/// The library models of a language: those of functions, by their names, and those of methods.
+/// The library models of a language: those of functions and those of methods.
 #[derive(Clone, Debug, Default)]
 pub struct Vocab {
+    /// Functions of no package, by their plain names: built-ins, C and `std` functions.
     functions: FxHashMap<String, LibraryModel>,
+    /// Functions of packages, by the package and then the name.
+    packages: FxHashMap<String, FxHashMap<String, LibraryModel>>,
     /// By the name of the method alone, whatever the type of the object is.
     methods: FxHashMap<String, LibraryModel>,
 }
 
 impl Vocab {
-    /// The entry of the function `name`, which may be written with `std::` or `::`.
+    /// The entry of the function `name` of no package, which may be written with `std::` or `::`.
     pub fn function(&self, name: &str) -> Option<&LibraryModel> {
         self.functions.get(without_std_prefix(name))
+    }
+
+    /// The entry of a function of a package by its full name, as `os.path.join`, or with the
+    /// package in quotes, as a Go call has it.
+    pub fn in_package(&self, full_name: &str) -> Option<&LibraryModel> {
+        let (package, function) = full_name.rsplit_once('.')?;
+        self.packages.get(package.trim_matches('"'))?.get(function)
     }
 
     /// The entry for a method called `name`, whatever the type of the object is.
@@ -155,10 +165,15 @@ impl Vocab {
         self.methods.get(name)
     }
 
-    /// Adds the entry of the function `name`, stored as [`Self::function`] looks it up, or
-    /// returns false if it has one.
+    /// Adds the entry of the function `name` of no package, or returns false if it has one.
     pub fn add_function(&mut self, name: &str, model: LibraryModel) -> bool {
-        add(&mut self.functions, without_std_prefix(name), model)
+        add(&mut self.functions, name, model)
+    }
+
+    /// Adds the entry of the function `name` of `package`, or returns false if it has one.
+    pub fn add_in_package(&mut self, package: &str, name: &str, model: LibraryModel) -> bool {
+        let functions = self.packages.entry(package.to_string()).or_default();
+        add(functions, name, model)
     }
 
     /// Adds the entry for methods called `name`, or returns false if there is one.

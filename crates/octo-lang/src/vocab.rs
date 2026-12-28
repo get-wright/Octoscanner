@@ -2,7 +2,7 @@
 //! built in.
 
 use octo_core::yaml::{SourceIndex, as_str};
-use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write, YamlLocation, without_std_prefix};
+use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write, YamlLocation};
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use saphyr_parser::Marker;
 use std::ops::RangeInclusive;
@@ -155,18 +155,26 @@ impl Reader<'_> {
 
     fn add_model(&self, vocab: &mut Vocab, node: &MarkedYaml<'_>) -> Result<(), VocabError> {
         let keys = [
+            "package",
+            "type",
             "function",
             "arguments",
             "unknown_receiver",
             "flows",
             "fills",
         ];
-        let [function, arguments, unknown_receiver, flows, fills] = self.mapping(node, keys)?;
+        let [
+            package,
+            of_type,
+            function,
+            arguments,
+            unknown_receiver,
+            flows,
+            fills,
+        ] = self.mapping(node, keys)?;
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
         let flows = flows.ok_or_else(|| self.missing(node, "flows"))?;
-        let name = as_str(function)
-            .filter(|name| !without_std_prefix(name).is_empty())
-            .ok_or_else(|| self.error(function, "expected the name of a function"))?;
+        let name = self.function_name(function)?;
         let arguments = arguments.map(|node| self.arguments(node));
         let fills = fills.map(|node| self.fills(node));
         let model = LibraryModel {
@@ -174,52 +182,93 @@ impl Reader<'_> {
             flows: self.flows(flows)?,
             fills: fills.transpose()?.unwrap_or_default(),
         };
-        match unknown_receiver {
-            Some(node) => self.add_method(vocab, function, name, node, model),
-            None => self.add_function(vocab, function, name, model),
+        match (of_type, unknown_receiver) {
+            (Some(of_type), _) => {
+                self.check_method(package, of_type, unknown_receiver)?;
+                self.add_method(vocab, function, name, model)
+            }
+            (None, Some(node)) => Err(self.error(
+                node,
+                "`unknown_receiver` is for a method, which has a `type`",
+            )),
+            (None, None) => self.add_function(vocab, function, package, name, model),
         }
+    }
+
+    /// The `function` of an entry: the name alone.
+    fn function_name<'n>(&self, node: &'n MarkedYaml<'n>) -> Result<&'n str, VocabError> {
+        let name = as_str(node)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| self.error(node, "expected the name of a function"))?;
+        if name.contains(['.', ':', '"']) {
+            let message = "`function` is one name, without a package or a type";
+            return Err(self.error(node, message));
+        }
+        Ok(name)
+    }
+
+    /// The `package` or `type` of an entry, which `what` names.
+    fn name_of<'n>(&self, node: &'n MarkedYaml<'n>, what: &str) -> Result<&'n str, VocabError> {
+        as_str(node)
+            .filter(|name| !name.is_empty() && !name.contains('"'))
+            .ok_or_else(|| self.error(node, format!("expected the name of {what}")))
     }
 
     fn add_function(
         &self,
         vocab: &mut Vocab,
         function: &MarkedYaml<'_>,
+        package: Option<&MarkedYaml<'_>>,
         name: &str,
         model: LibraryModel,
     ) -> Result<(), VocabError> {
         if model.uses_receiver() {
-            return Err(self.error(function, METHOD_OF_A_KNOWN_TYPE));
+            let message = "`receiver` is for a method, which has a `type`";
+            return Err(self.error(function, message));
         }
-        if !vocab.add_function(name, model) {
-            let message = format!("the function `{name}` has an entry already");
+        let package = package.map(|node| self.name_of(node, "a package"));
+        let (is_new, full_name) = match package.transpose()? {
+            Some(package) => {
+                let is_new = vocab.add_in_package(package, name, model);
+                (is_new, format!("{package}.{name}"))
+            }
+            None => (vocab.add_function(name, model), name.to_string()),
+        };
+        if !is_new {
+            let message = format!("the function `{full_name}` has an entry already");
             return Err(self.error(function, message));
         }
         Ok(())
     }
 
-    /// Adds the entry of a method that has `unknown_receiver`.
+    /// Checks the keys that say what a method is one of. Only the name of the method is looked
+    /// at yet, so it must hold wherever the type of the object is not known.
+    fn check_method(
+        &self,
+        package: Option<&MarkedYaml<'_>>,
+        of_type: &MarkedYaml<'_>,
+        unknown_receiver: Option<&MarkedYaml<'_>>,
+    ) -> Result<(), VocabError> {
+        if package.is_some() {
+            return Err(self.error(of_type, "an entry has `package` or `type`, not both"));
+        }
+        self.name_of(of_type, "a type")?;
+        let says = unknown_receiver.unwrap_or(of_type);
+        if !matches!(says.data, YamlData::Value(Scalar::Boolean(true))) {
+            return Err(self.error(says, METHOD_OF_A_KNOWN_TYPE));
+        }
+        Ok(())
+    }
+
     fn add_method(
         &self,
         vocab: &mut Vocab,
         function: &MarkedYaml<'_>,
         name: &str,
-        unknown_receiver: &MarkedYaml<'_>,
         model: LibraryModel,
     ) -> Result<(), VocabError> {
-        if !matches!(
-            unknown_receiver.data,
-            YamlData::Value(Scalar::Boolean(true))
-        ) {
-            return Err(self.error(unknown_receiver, METHOD_OF_A_KNOWN_TYPE));
-        }
-        let method = method_name(name).ok_or_else(|| {
-            self.error(
-                function,
-                "a method is named with its type, as `list.append`",
-            )
-        })?;
-        if !vocab.add_method(method, model) {
-            let message = format!("the method `{method}` has an entry already");
+        if !vocab.add_method(name, model) {
+            let message = format!("the method `{name}` has an entry already");
             return Err(self.error(function, message));
         }
         Ok(())
@@ -300,13 +349,6 @@ impl Reader<'_> {
             _ => Err(self.error(node, "`write` must be `part`, `replace` or `append`")),
         }
     }
-}
-
-/// `append` of `list.append`, or `substr` of `std::string::substr`.
-fn method_name(name: &str) -> Option<&str> {
-    let name = without_std_prefix(name);
-    let (of, method) = name.rsplit_once("::").or_else(|| name.rsplit_once('.'))?;
-    (!of.is_empty() && !method.is_empty()).then_some(method)
 }
 
 /// `receiver`, `argN`, `argN..` or `result`.

@@ -197,20 +197,31 @@ impl<'a> LibraryCalls<'a> {
 
     /// The model that says what `call`, the instruction `instr`, does.
     ///
-    /// An entry that says no more than is guessed of any call gives none, whether its flows are
-    /// unknown or are those of the guess. A function of the project may have its name, and the
-    /// guess is right for both.
+    /// An entry of a plain name or of a method that says no more than is guessed of any call
+    /// gives none, whether its flows are unknown or are those of the guess. A function of the
+    /// project may have its name, and the guess is right for both.
     pub(crate) fn model(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         // A variable that has the name of a library function is not that function.
         if self.cfg.nesting.called.contains_key(&instr) {
             return None;
         }
+        // An entry that is found by the full name is surely meant, and believed whatever it says.
+        let model = match self.in_package(call).filter(|model| model.flows.is_some()) {
+            Some(model) => model,
+            None => self
+                .entry(call)
+                .filter(|model| model.says_more_than_the_guess())?,
+        };
         // With more arguments than the library function takes, it is another one. Fewer may be
         // all that is written: a macro of a header that was not found may stand for several.
-        let model = self
-            .entry(call)
-            .filter(|model| model.says_more_than_the_guess())?;
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
+    }
+
+    /// The entry of the function of a package that `call` goes to.
+    fn in_package(&self, call: &CallInstr) -> Option<&'a LibraryModel> {
+        // The Go lowering writes the path of a package in quotes. No other name has any.
+        let name = callee_name(call).filter(|name| name.starts_with('"'))?;
+        self.vocab.in_package(name)
     }
 
     /// The entry for what `call` names: that of a function, if it is called without a receiver,
