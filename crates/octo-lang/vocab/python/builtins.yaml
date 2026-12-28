@@ -1,0 +1,90 @@
+# The built-in functions of Python and the methods of its containers. The format is explained at
+# the top of `vocab/c/libc.yaml`.
+version: 1
+models:
+  # These change their object and return `None`. `dict.update` also stands for that of a set,
+  # and `dict.__setitem__` for that of a list.
+  - function: list.append
+    unknown_receiver: true
+    flows: [{from: arg0.., to: receiver, write: append}]
+  - function: list.extend
+    unknown_receiver: true
+    flows: [{from: arg0.., to: receiver, write: append}]
+  - function: list.insert
+    unknown_receiver: true
+    flows: [{from: arg0.., to: receiver, write: append}]
+  - function: dict.update
+    unknown_receiver: true
+    flows: [{from: arg0.., to: receiver, write: append}]
+  - function: set.add
+    unknown_receiver: true
+    flows: [{from: arg0.., to: receiver, write: append}]
+  - function: dict.__setitem__
+    unknown_receiver: true
+    flows: [{from: arg0.., to: receiver, write: append}]
+  # This one also returns what the dictionary holds under the key, or what it was given.
+  - function: dict.setdefault
+    unknown_receiver: true
+    flows:
+      - {from: arg0.., to: receiver, write: append}
+      - {from: arg0.., to: result}
+      - {from: receiver, to: result}
+
+  # Known, but nothing says yet what they do.
+  - {function: len, flows: unknown}
+  - {function: str, flows: unknown}
+  - {function: int, flows: unknown}
+  - {function: float, flows: unknown}
+  - {function: bool, flows: unknown}
+  - {function: bytes, flows: unknown}
+  - {function: bytearray, flows: unknown}
+  - {function: complex, flows: unknown}
+  - {function: list, flows: unknown}
+  - {function: dict, flows: unknown}
+  - {function: set, flows: unknown}
+  - {function: frozenset, flows: unknown}
+  - {function: tuple, flows: unknown}
+  - {function: range, flows: unknown}
+  - {function: enumerate, flows: unknown}
+  - {function: zip, flows: unknown}
+  - {function: map, flows: unknown}
+  - {function: filter, flows: unknown}
+  - {function: sorted, flows: unknown}
+  - {function: reversed, flows: unknown}
+  - {function: sum, flows: unknown}
+  - {function: min, flows: unknown}
+  - {function: max, flows: unknown}
+  - {function: abs, flows: unknown}
+  - {function: round, flows: unknown}
+  - {function: divmod, flows: unknown}
+  - {function: pow, flows: unknown}
+  - {function: isinstance, flows: unknown}
+  - {function: issubclass, flows: unknown}
+  - {function: type, flows: unknown}
+  - {function: id, flows: unknown}
+  - {function: hash, flows: unknown}
+  - {function: repr, flows: unknown}
+  - {function: format, flows: unknown}
+  - {function: print, flows: unknown}
+  - {function: open, flows: unknown}
+  - {function: super, flows: unknown}
+  - {function: object, flows: unknown}
+  - {function: any, flows: unknown}
+  - {function: all, flows: unknown}
+  - {function: iter, flows: unknown}
+  - {function: next, flows: unknown}
+  - {function: hasattr, flows: unknown}
+  - {function: callable, flows: unknown}
+  - {function: chr, flows: unknown}
+  - {function: ord, flows: unknown}
+  - {function: hex, flows: unknown}
+  - {function: oct, flows: unknown}
+  - {function: bin, flows: unknown}
+  - {function: slice, flows: unknown}
+  - {function: memoryview, flows: unknown}
+  - {function: input, flows: unknown}
+  - {function: staticmethod, flows: unknown}
+  - {function: classmethod, flows: unknown}
+  - {function: property, flows: unknown}
+  - {function: vars, flows: unknown}
+  - {function: dir, flows: unknown}

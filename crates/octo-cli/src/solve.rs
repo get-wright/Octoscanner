@@ -1,10 +1,10 @@
 //! Runs the taint rules, for a scan and for a watch revision alike.
 
 use crate::scan::TuSpecs;
-use octo_core::{FileCfgs, FileId, FuncId, FunctionCfg, ProgramModel, RawSpecMatch, RuleId};
+use octo_core::{FileCfgs, FileId, FuncId, FunctionCfg, ProgramModel, RawSpecMatch, RuleId, Vocab};
 use octo_taint::{
-    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits, solve_taint_flows,
-    solve_taint_rule, solve_taint_rule_with_bound_specs,
+    BoundTaintSpecs, InterprocOutput, TaintLimits, solve_taint_flows, solve_taint_rule,
+    solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +51,7 @@ pub(crate) fn solve_rules(
     pool: Option<&rayon::ThreadPool>,
     model: &ProgramModel,
     files: &[RawFile<'_>],
-    library_models: &LibraryModelCatalog,
+    library_models: &Vocab,
     lost: LostTaint,
     limits: &TaintLimits<'_>,
 ) -> Vec<InterprocOutput> {
@@ -85,7 +85,7 @@ pub(crate) fn solve_bound_rules(
     pool: Option<&rayon::ThreadPool>,
     model: &ProgramModel,
     files: &[BoundFile<'_>],
-    library_models: &LibraryModelCatalog,
+    library_models: &Vocab,
     limits: &TaintLimits<'_>,
 ) -> Vec<InterprocOutput> {
     let cfg_map = cfgs_by_function(model, files.iter().map(|&(file, cfgs, ..)| (file, cfgs)));

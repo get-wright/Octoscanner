@@ -8,11 +8,11 @@ use octo_core::{
     CallSiteMeta, CallTarget, CallableId, EdgeKind, FileId, FuncId, FuncMeta, FunctionCfg, IlInstr,
     IlInstrKind, IlNodeId, IncompleteCode, Lval, LvalOffset, OriginSpan, ProgramModel,
     RawSpecMatch, RuleId, Rval, RvalKind, SelfArg, SymbolId, TaintClauseKind, TempId, Terminator,
-    VarBase,
+    VarBase, Vocab,
 };
 use octo_taint::{
-    AccessPath, IncrementalRuleCache, IncrementalSolveInput, InterprocOutput, LibraryModelCatalog,
-    TaintLimits, compute_tarjan_sccs, solve_taint_flows_incremental, solve_taint_rule,
+    AccessPath, IncrementalRuleCache, IncrementalSolveInput, InterprocOutput, TaintLimits,
+    compute_tarjan_sccs, solve_taint_flows_incremental, solve_taint_rule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -278,7 +278,7 @@ fn context_sensitivity_does_not_poison_clean_call() {
         &cfgs,
         &raw_specs,
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &TaintLimits::default(),
     );
     assert_eq!(out.findings.len(), 1);
@@ -511,7 +511,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
         &cfgs,
         &raw_specs,
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &TaintLimits::default(),
     );
     let sinks: Vec<ByteSpan> = out.findings.iter().map(|f| f.sink_span).collect();
@@ -705,7 +705,7 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
         &cfgs,
         &raw_specs,
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &TaintLimits::default(),
     );
     assert!(out.summaries[&FuncId(0)].is_empty());
@@ -838,7 +838,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
         &cfgs,
         &raw_specs,
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &TaintLimits::default(),
     );
     assert!(ok.incomplete.is_empty());
@@ -856,7 +856,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
         &cfgs,
         &raw_specs,
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &tight,
     );
     assert!(
@@ -908,7 +908,7 @@ fn function_summary_is_span_decoupled_for_adr_0005_early_cutoff() {
         &BTreeMap::from([(FuncId(0), &f1)]),
         &BTreeMap::new(),
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &TaintLimits::default(),
     );
     let o2 = solve_taint_rule(
@@ -916,7 +916,7 @@ fn function_summary_is_span_decoupled_for_adr_0005_early_cutoff() {
         &BTreeMap::from([(FuncId(0), &f2)]),
         &BTreeMap::new(),
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &TaintLimits::default(),
     );
     assert_eq!(o1.summaries[&FuncId(0)], o2.summaries[&FuncId(0)]);
@@ -1066,7 +1066,7 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
     let (m1, c1, k1, s0_1, s1_1, sm1) = build_pair(0);
     let (m2, c2, k2, s0_2, s1_2, sm2) = build_pair(200);
     let mut cache = IncrementalRuleCache::default();
-    let lib = LibraryModelCatalog::empty();
+    let lib = Vocab::default();
     let limits = TaintLimits::default();
 
     let (out1, _) = solve_taint_flows_incremental(
@@ -1274,7 +1274,7 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
         &cfgs,
         &BTreeMap::from([(FileId(1), specs_f1.as_slice())]),
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &limits,
     );
     assert_eq!(out.findings.len(), 1);
@@ -1435,7 +1435,7 @@ fn pass_through_call_preserves_field_sensitivity() {
         &cfgs,
         &BTreeMap::from([(FileId(1), specs_f1.as_slice())]),
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &TaintLimits::default(),
     );
     let sinks: Vec<ByteSpan> = out.findings.iter().map(|f| f.sink_span).collect();
@@ -1546,7 +1546,7 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         &BTreeMap::from([(FuncId(0), &f_walk)]),
         &BTreeMap::new(),
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &limits,
     );
     assert_eq!(out.incomplete, Vec::new());
@@ -1669,7 +1669,7 @@ fn paths_from_a_parameter_to_a_sink_are_limited_and_reported() {
             &BTreeMap::from([(FuncId(0), &sink), (FuncId(2), &source)]),
             &BTreeMap::new(),
             RuleId(0),
-            &LibraryModelCatalog::empty(),
+            &Vocab::default(),
             &TaintLimits::default(),
         );
         assert_eq!(out.findings.len(), 1, "{count}");
@@ -1766,7 +1766,7 @@ fn solve_chain(calls: u32, sinks: u32, path: &[&str]) -> InterprocOutput {
         &(0..).map(FuncId).zip(&cfgs).collect(),
         &BTreeMap::from([(FileId(0), &sinks[..]), (FileId(calls), &source[..])]),
         RuleId(0),
-        &LibraryModelCatalog::empty(),
+        &Vocab::default(),
         &TaintLimits::default(),
     )
 }

@@ -12,6 +12,17 @@ use thiserror::Error;
 /// The format of the files that are read.
 const VERSION: i64 = 1;
 
+const METHOD_OF_A_KNOWN_TYPE: &str =
+    "a method without `unknown_receiver: true` is not supported yet";
+
+static PYTHON: LazyLock<Vocab> = LazyLock::new(|| {
+    let source = include_str!("../vocab/python/builtins.yaml");
+    shipped(Vocab::default(), "vocab/python/builtins.yaml", source)
+});
+static GO: LazyLock<Vocab> = LazyLock::new(|| {
+    let source = include_str!("../vocab/go/builtins.yaml");
+    shipped(Vocab::default(), "vocab/go/builtins.yaml", source)
+});
 static C: LazyLock<Vocab> = LazyLock::new(|| {
     let source = include_str!("../vocab/c/libc.yaml");
     shipped(Vocab::default(), "vocab/c/libc.yaml", source)
@@ -20,6 +31,16 @@ static CPP: LazyLock<Vocab> = LazyLock::new(|| {
     let source = include_str!("../vocab/cpp/std.yaml");
     shipped(C.clone(), "vocab/cpp/std.yaml", source)
 });
+
+/// The shipped entries for Python.
+pub fn python() -> &'static Vocab {
+    &PYTHON
+}
+
+/// The shipped entries for Go.
+pub fn go() -> &'static Vocab {
+    &GO
+}
 
 /// The shipped entries for C.
 pub fn c() -> &'static Vocab {
@@ -34,7 +55,7 @@ pub fn cpp() -> &'static Vocab {
 /// Whether a call of `name` with `written` arguments can mean a C function that changes nothing
 /// the program has.
 pub(crate) fn only_reads(name: &str, written: usize) -> bool {
-    let function = c().get(name);
+    let function = c().function(name);
     function.is_some_and(|function| function.only_reads() && function.may_take(written, 0))
 }
 
@@ -53,8 +74,8 @@ pub struct VocabError {
     pub message: String,
 }
 
-/// Adds the entries of the vocab file `file`, whose text is `source`, to `vocab`. A function
-/// that has an entry there already is a mistake, like anything that is not understood.
+/// Adds the entries of the vocab file `file`, whose text is `source`, to `vocab`. A function or
+/// method that has an entry there already is a mistake, like anything that is not understood.
 pub fn read(vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
     let reader = Reader {
         index: SourceIndex::new(file, source),
@@ -133,8 +154,14 @@ impl Reader<'_> {
     }
 
     fn add_model(&self, vocab: &mut Vocab, node: &MarkedYaml<'_>) -> Result<(), VocabError> {
-        let [function, arguments, flows, fills] =
-            self.mapping(node, ["function", "arguments", "flows", "fills"])?;
+        let keys = [
+            "function",
+            "arguments",
+            "unknown_receiver",
+            "flows",
+            "fills",
+        ];
+        let [function, arguments, unknown_receiver, flows, fills] = self.mapping(node, keys)?;
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
         let flows = flows.ok_or_else(|| self.missing(node, "flows"))?;
         let name = as_str(function)
@@ -147,8 +174,52 @@ impl Reader<'_> {
             flows: self.flows(flows)?,
             fills: fills.transpose()?.unwrap_or_default(),
         };
-        if !vocab.add(name, model) {
+        match unknown_receiver {
+            Some(node) => self.add_method(vocab, function, name, node, model),
+            None => self.add_function(vocab, function, name, model),
+        }
+    }
+
+    fn add_function(
+        &self,
+        vocab: &mut Vocab,
+        function: &MarkedYaml<'_>,
+        name: &str,
+        model: LibraryModel,
+    ) -> Result<(), VocabError> {
+        if model.uses_receiver() {
+            return Err(self.error(function, METHOD_OF_A_KNOWN_TYPE));
+        }
+        if !vocab.add_function(name, model) {
             let message = format!("the function `{name}` has an entry already");
+            return Err(self.error(function, message));
+        }
+        Ok(())
+    }
+
+    /// Adds the entry of a method that has `unknown_receiver`.
+    fn add_method(
+        &self,
+        vocab: &mut Vocab,
+        function: &MarkedYaml<'_>,
+        name: &str,
+        unknown_receiver: &MarkedYaml<'_>,
+        model: LibraryModel,
+    ) -> Result<(), VocabError> {
+        if !matches!(
+            unknown_receiver.data,
+            YamlData::Value(Scalar::Boolean(true))
+        ) {
+            return Err(self.error(unknown_receiver, METHOD_OF_A_KNOWN_TYPE));
+        }
+        let method = method_name(name).ok_or_else(|| {
+            self.error(
+                function,
+                "a method is named with its type, as `list.append`",
+            )
+        })?;
+        if !vocab.add_method(method, model) {
+            let message = format!("the method `{method}` has an entry already");
             return Err(self.error(function, message));
         }
         Ok(())
@@ -229,6 +300,13 @@ impl Reader<'_> {
             _ => Err(self.error(node, "`write` must be `part`, `replace` or `append`")),
         }
     }
+}
+
+/// `append` of `list.append`, or `substr` of `std::string::substr`.
+fn method_name(name: &str) -> Option<&str> {
+    let name = without_std_prefix(name);
+    let (of, method) = name.rsplit_once("::").or_else(|| name.rsplit_once('.'))?;
+    (!of.is_empty() && !method.is_empty()).then_some(method)
 }
 
 /// `receiver`, `argN`, `argN..` or `result`.

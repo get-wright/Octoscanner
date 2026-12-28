@@ -15,7 +15,7 @@ use octo_core::{
     ByteSpan, CallableId, FileCfgs, FileId, FuncId, IlNodeId, IncompleteCode, IncompleteCollector,
     IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, ProgramModel, RawFinding,
     RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId, RuleMode, TaintClauseKind,
-    TraceStepKind, build_scan_report, classify_exit_code, limits, render_human, render_json,
+    TraceStepKind, Vocab, build_scan_report, classify_exit_code, limits, render_human, render_json,
     render_sarif,
 };
 use octo_lang::{
@@ -27,15 +27,15 @@ use octo_lang::{
     load_c_build_metadata, lower_cpp_file_and_extract_summary, lower_file_to_cfgs,
     normalize_rel_path, parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod,
     parse_go_work, preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, read_build_file,
-    resolve_include_dir,
+    resolve_include_dir, vocab,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, StructuralMatch, match_file_with_mode,
 };
 use octo_taint::{
-    BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
-    TaintLimits, bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches,
-    compute_lost_scope, compute_relevant_funcs, unanalyzed_matches, unanalyzed_matches_by_role,
+    BoundTaintSpecs, InterprocFinding, InterprocOutput, LostTaintPass, TaintLimits,
+    bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches, compute_lost_scope,
+    compute_relevant_funcs, unanalyzed_matches, unanalyzed_matches_by_role,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -691,7 +691,7 @@ fn solve_and_materialize_prebound(
     pool: &rayon::ThreadPool,
     program_model: &ProgramModel,
     files: &[BoundFile<'_>],
-    models: &LibraryModelCatalog,
+    models: &Vocab,
     taint_limits: &TaintLimits<'_>,
     rule_meta_map: &FxHashMap<RuleId, CompiledRuleMeta>,
     file_paths: &FxHashMap<FileId, String>,
@@ -1035,10 +1035,6 @@ pub fn run_scan_with_cfg_threshold(
         deadline: scan_deadline,
         cancel: Some(cancel.as_ref()),
     };
-    let library_models = LibraryModelCatalog::default_python();
-    let c_models = LibraryModelCatalog::of_functions(octo_lang::vocab::c());
-    let cpp_models = LibraryModelCatalog::of_functions(octo_lang::vocab::cpp());
-    let go_models = LibraryModelCatalog::default_go();
     let probe_root = discovery.probe_root.clone();
     let explicit_python_roots = resolve_explicit_python_roots(&config.python_roots, &probe_root);
     let has_go_rules = compiled.active_languages().contains(&LanguageId::Go);
@@ -1805,7 +1801,7 @@ pub fn run_scan_with_cfg_threshold(
                 &two_pass_files,
                 &relower,
                 two_pass_threshold.max(1),
-                &library_models,
+                vocab::python(),
                 &mut interproc_acc,
             ) {
                 eprintln!("cancelled: scan interrupted by signal");
@@ -1825,7 +1821,7 @@ pub fn run_scan_with_cfg_threshold(
                 &program_model,
                 &entries,
                 &all_raw_specs,
-                &library_models,
+                vocab::python(),
                 LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );
@@ -1878,7 +1874,7 @@ pub fn run_scan_with_cfg_threshold(
                 &two_pass_files,
                 &relower,
                 two_pass_threshold.max(1),
-                &go_models,
+                vocab::go(),
                 &mut interproc_acc,
             ) {
                 eprintln!("cancelled: scan interrupted by signal");
@@ -1898,7 +1894,7 @@ pub fn run_scan_with_cfg_threshold(
                 &program_model,
                 &entries,
                 &all_raw_specs,
-                &go_models,
+                vocab::go(),
                 LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );
@@ -1942,7 +1938,7 @@ pub fn run_scan_with_cfg_threshold(
             &pool,
             &c_program_model,
             &prebound_files,
-            &c_models,
+            vocab::c(),
             &taint_limits,
             &rule_meta_map,
             &file_paths,
@@ -1989,7 +1985,7 @@ pub fn run_scan_with_cfg_threshold(
             &pool,
             &cpp_program_model,
             &prebound_files,
-            &cpp_models,
+            vocab::cpp(),
             &taint_limits,
             &rule_meta_map,
             &file_paths,
@@ -2715,7 +2711,7 @@ fn solve_and_collect_two_pass(
     files: &[TwoPassFile<'_>],
     relower: &Relower<'_>,
     batch_files: usize,
-    library_models: &LibraryModelCatalog,
+    library_models: &Vocab,
     acc: &mut InterprocAccum<'_>,
 ) -> bool {
     let endpoints = endpoints_by_rule(
@@ -2850,7 +2846,7 @@ fn solve_and_collect_interproc_with_all_specs(
     program_model: &ProgramModel,
     entries: &[RawFile<'_>],
     all_raw_specs: &[(FileId, &[RawSpecMatch])],
-    library_models: &LibraryModelCatalog,
+    library_models: &Vocab,
     lost: LostTaint,
     acc: &mut InterprocAccum<'_>,
 ) {

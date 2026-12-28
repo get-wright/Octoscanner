@@ -16,6 +16,7 @@ use crate::go_cfg::spelled_callee;
 use crate::go_lower::is_other_or_punctuated_type;
 use crate::go_names::package_name;
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
+use crate::vocab;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind,
@@ -1944,11 +1945,6 @@ enum VarType {
     ExternalInterface,
 }
 
-const GO_BUILTINS: &[&str] = &[
-    "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max",
-    "min", "new", "panic", "print", "println", "real", "recover",
-];
-
 /// Builds a [`ProgramModel`] from lightweight Go file summaries and `go.mod`/`go.work` metadata.
 pub fn build_go_program_model_from_summaries(
     summaries: &[GoFileIndexSummary],
@@ -3132,7 +3128,7 @@ impl<'a> GoResolver<'a> {
         }
 
         // A name of the package or the file hides the predeclared one.
-        if GO_BUILTINS.contains(&full_name)
+        if vocab::go().function(full_name).is_some()
             || is_builtin_scalar_type(full_name)
             || full_name == "any"
         {

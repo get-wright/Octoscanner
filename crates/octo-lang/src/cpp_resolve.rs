@@ -643,7 +643,7 @@ impl Resolver<'_> {
         let written = call.arg_types.len();
         let is_library = call.callee_names.iter().any(|name| {
             vocab::cpp()
-                .get(strip_template_args(name))
+                .function(strip_template_args(name))
                 .is_some_and(|function| function.may_take(written, call.packs))
         });
         if is_library && self.may_mean_library(site, &found) {
@@ -1189,11 +1189,7 @@ fn is_known_library_name(call: &CppCallHint, name: &str) -> bool {
             .receiver_type
             .as_deref()
             .is_some_and(|t| t.starts_with("std::") || t.starts_with("string"));
-        return on_std_type
-            && matches!(
-                short_cpp_name(name),
-                "c_str" | "data" | "size" | "length" | "empty" | "begin" | "end" | "substr"
-            );
+        return on_std_type && vocab::cpp().method(short_cpp_name(name)).is_some();
     }
-    vocab::cpp().get(name).is_some()
+    vocab::cpp().function(name).is_some()
 }

@@ -1310,7 +1310,7 @@ pub fn build_c_program_model_from_summaries(
             // may be a stub, or belong to another program of the scan.
             let is_of_unit = ext_defs.iter().any(|&(unit, ..)| unit == tu_file);
             let is_library = vocab::c()
-                .get(name)
+                .function(name)
                 .is_some_and(|function| function.may_take(call.arg_count, 0));
             return Some(if !is_of_unit && is_library {
                 CallResolution::Guessed {
@@ -1547,5 +1547,5 @@ pub(crate) fn unknown_callee_resolution(is_known_library_fn: bool) -> CallResolu
 /// Whether `callee`, if it is no function of the project, is a C library function: one that the
 /// shipped vocab has an entry for. Only the name is asked.
 pub(crate) fn is_known_c_stdlib_fn(callee: &str) -> bool {
-    vocab::c().get(callee).is_some()
+    vocab::c().function(callee).is_some()
 }
