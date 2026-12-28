@@ -2,7 +2,9 @@
 //! built in.
 
 use octo_core::yaml::{SourceIndex, as_str};
-use octo_core::{Fill, Flow, FunctionModels, LibraryModel, Place, Write, YamlLocation};
+use octo_core::{
+    Fill, Flow, FunctionModels, LibraryModel, Place, Write, YamlLocation, without_std_prefix,
+};
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use saphyr_parser::Marker;
 use std::fmt;
@@ -149,6 +151,7 @@ impl Reader<'_> {
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
         let flows = flows.ok_or_else(|| self.missing(node, "flows"))?;
         let name = as_str(function)
+            .filter(|name| !without_std_prefix(name).is_empty())
             .ok_or_else(|| self.error(function, "expected the name of a function"))?;
         let arguments = arguments.map(|node| self.arguments(node));
         let fills = fills.map(|node| self.fills(node));

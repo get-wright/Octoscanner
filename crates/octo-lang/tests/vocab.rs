@@ -50,6 +50,20 @@ models:
     assert_eq!(moves.flows, None);
 }
 
+/// `std::` and `::` before a name mean the C function, in an entry as in a call.
+#[test]
+fn a_name_may_be_written_with_std() {
+    let entries = "version: 1
+models:
+  - {function: 'std::getline', flows: []}
+  - {function: '::abort', flows: []}
+";
+    let functions = read(entries).unwrap();
+    for name in ["getline", "std::getline", "abort", "::abort"] {
+        assert!(functions.get(name).is_some(), "{name}");
+    }
+}
+
 /// Each mistake is an error that names the file, the line and the column.
 #[test]
 fn a_mistake_is_reported_with_its_place() {
@@ -121,6 +135,21 @@ fn a_mistake_is_reported_with_its_place() {
             model("    flows: []\n    flows: []\n"),
             "5:5",
             "not valid YAML",
+        ),
+        (
+            model("    flows: []\n  - function: std::f\n    flows: []\n"),
+            "5:15",
+            "has an entry already",
+        ),
+        (
+            model("    flows: []\n  - function: \"\"\n    flows: []\n"),
+            "5:15",
+            "name of a function",
+        ),
+        (
+            model("    flows: []\n  - function: \"std::\"\n    flows: []\n"),
+            "5:15",
+            "name of a function",
         ),
         (
             model("    arguments: 3..2\n    flows: []\n"),

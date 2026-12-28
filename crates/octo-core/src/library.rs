@@ -124,8 +124,10 @@ impl FunctionModels {
         self.by_name.get(without_std_prefix(name))
     }
 
-    /// Adds the entry of `name`, or returns false if it has one.
+    /// Adds the entry of `name`, stored as [`Self::get`] looks it up, or returns false if it has
+    /// one.
     pub fn add(&mut self, name: &str, model: LibraryModel) -> bool {
+        let name = without_std_prefix(name);
         let is_new = !self.by_name.contains_key(name);
         if is_new {
             self.by_name.insert(name.to_string(), model);
