@@ -17,7 +17,7 @@ impl Names {
 
     /// As [`Names::of`], for a C, C++ or Go leaf, whose kind in the grammar says it too.
     pub(crate) fn of_leaf(&self, span: ByteSpan, kind: &str) -> NameKind {
-        self.0.get(&span).copied().unwrap_or_else(|| match kind {
+        let by_grammar = match kind {
             "type_identifier"
             | "template_type"
             | "primitive_type"
@@ -30,7 +30,8 @@ impl Names {
             | "nested_namespace_specifier"
             | "package_identifier" => NameKind::Place,
             _ => NameKind::Plain,
-        })
+        };
+        self.0.get(&span).copied().unwrap_or(by_grammar)
     }
 
     /// The first note on a span stays: an outer node is seen first and knows more.
