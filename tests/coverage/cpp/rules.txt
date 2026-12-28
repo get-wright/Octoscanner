@@ -1322,6 +1322,7 @@ void argv::m() {}
 void g1(int &argv) {}
 void g2(int argv = 1) {}
 void g3(int... argv) {}
+void g5() { for (argv x : y) {} }
 argv::x y1;
 x::argv y2;
 int y3 = argv::x;

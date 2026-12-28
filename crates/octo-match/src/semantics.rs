@@ -825,11 +825,21 @@ fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
     // Only a name, a literal and the nodes that can consist of one can be other than a value.
     if !matches!(
         kind,
-        Identifier | Literal | Parameter | Import | Container | PreprocDirective | Opaque(_)
+        Identifier
+            | Literal
+            | Parameter
+            | Lambda
+            | Import
+            | Container
+            | PreprocDirective
+            | Opaque(_)
     ) {
         return true;
     }
-    if ast.language == LanguageId::Python && is_case_binding(ast, id) {
+    if ast.language == LanguageId::Python
+        // The parameters of a `lambda` are lowered like a `lambda` of their own.
+        && (is_case_binding(ast, id) || kind == Lambda && !is_lambda_itself(ast, id))
+    {
         return false;
     }
     // The `p` in `*p`, `p[3]` and `(*p)(int)` is declared where all of that is.
@@ -873,6 +883,14 @@ fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
             LanguageId::Go => kind != Identifier,
             _ => true,
         },
+        // The type in C++'s `for (T x : y)`.
+        Loop => {
+            let header = ast
+                .child_ids(parent)
+                .split_last()
+                .map_or(&[][..], |(_, h)| h);
+            !(ast.language == LanguageId::Cpp && first && is_range_for(ast, header))
+        }
         // A type in a Go type switch.
         Case => !(ast.language == LanguageId::Go && kind == Identifier),
         // The `a` in Python's `case a.b`. An `import` has modules, not values.
