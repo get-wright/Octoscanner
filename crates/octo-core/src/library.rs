@@ -181,6 +181,14 @@ impl Vocab {
         add(&mut self.methods, name, model)
     }
 
+    /// Takes over the functions of packages that `newer` has, each in place of the entry of the
+    /// same function.
+    pub fn add_packages_of(&mut self, newer: Self) {
+        for (package, functions) in newer.packages {
+            self.packages.entry(package).or_default().extend(functions);
+        }
+    }
+
     pub fn functions(&self) -> impl Iterator<Item = (&str, &LibraryModel)> {
         let entries = self.functions.iter();
         entries.map(|(name, model)| (name.as_str(), model))

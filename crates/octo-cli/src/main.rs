@@ -72,6 +72,10 @@ struct ScanArgs {
     /// Path to a YAML rule file or directory containing `.yaml`/`.yml` files (repeatable).
     #[arg(long = "rules", required = true)]
     rules: Vec<PathBuf>,
+    /// Folder with YAML files that say what library functions do, in `python/` and `go/`
+    /// (repeatable).
+    #[arg(long = "vocab")]
+    vocab: Vec<PathBuf>,
     /// Target files or directories to scan (defaults to `.`).
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
@@ -167,6 +171,7 @@ fn build_scan_config(args: ScanArgs) -> (Vec<PathBuf>, ScanConfig) {
     let rules = args.rules;
     let config = ScanConfig {
         paths: args.paths,
+        vocab: args.vocab,
         format: args.format,
         output: args.output,
         jobs: args.jobs.unwrap_or(default_jobs),

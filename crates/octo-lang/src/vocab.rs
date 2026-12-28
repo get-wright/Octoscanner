@@ -1,5 +1,5 @@
 //! Reads vocab files, which say what library functions do (ADR 0006), and holds those that are
-//! built in.
+//! built in. A file of a user can say less than a shipped one: see [`read_user`].
 
 use octo_core::yaml::{SourceIndex, as_str};
 use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write, YamlLocation};
@@ -52,6 +52,24 @@ pub fn cpp() -> &'static Vocab {
     &CPP
 }
 
+/// What a scan knows of the functions of Python and Go: the shipped entries and those of the
+/// user.
+#[derive(Clone, Debug)]
+pub struct Vocabs {
+    pub python: Vocab,
+    pub go: Vocab,
+}
+
+/// The shipped entries alone.
+impl Default for Vocabs {
+    fn default() -> Self {
+        Self {
+            python: python().clone(),
+            go: go().clone(),
+        }
+    }
+}
+
 /// Whether a call of `name` with `written` arguments can mean a C function that changes nothing
 /// the program has.
 pub(crate) fn only_reads(name: &str, written: usize) -> bool {
@@ -77,7 +95,25 @@ pub struct VocabError {
 /// Adds the entries of the vocab file `file`, whose text is `source`, to `vocab`. A function or
 /// method that has an entry there already is a mistake, like anything that is not understood.
 pub fn read(vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
+    read_by(Author::Shipped, vocab, file, source)
+}
+
+/// Like [`read`] for a file of a user. It describes functions of packages, and passes on only to
+/// their results.
+pub fn read_user(vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
+    read_by(Author::User, vocab, file, source)
+}
+
+/// Whose file is read.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Author {
+    Shipped,
+    User,
+}
+
+fn read_by(author: Author, vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
     let reader = Reader {
+        author,
         index: SourceIndex::new(file, source),
     };
     let documents = MarkedYaml::load_from_str(source).map_err(|error| {
@@ -103,6 +139,7 @@ pub fn read(vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabErro
 }
 
 struct Reader<'a> {
+    author: Author,
     index: SourceIndex<'a>,
 }
 
@@ -169,19 +206,24 @@ impl Reader<'_> {
             function,
             arguments,
             unknown_receiver,
-            flows,
-            fills,
+            flows_at,
+            fills_at,
         ] = self.mapping(node, keys)?;
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
-        let flows = flows.ok_or_else(|| self.missing(node, "flows"))?;
+        let flows_at = flows_at.ok_or_else(|| self.missing(node, "flows"))?;
         let name = self.function_name(function)?;
         let arguments = arguments.map(|node| self.arguments(node));
-        let fills = fills.map(|node| self.fills(node));
+        let fills = fills_at.map(|node| self.fills(node));
         let model = LibraryModel {
             arguments: arguments.transpose()?.unwrap_or_default(),
-            flows: self.flows(flows)?,
+            flows: self.flows(flows_at)?,
             fills: fills.transpose()?.unwrap_or_default(),
         };
+        if self.author == Author::User {
+            let not_for_users = [("unknown_receiver", unknown_receiver), ("fills", fills_at)];
+            self.check_shipped_only(not_for_users, &model, flows_at)?;
+            self.check_supported_for_users(node, package, of_type, &model, flows_at)?;
+        }
         match (of_type, unknown_receiver) {
             (Some(of_type), _) => {
                 self.check_method(package, of_type, unknown_receiver)?;
@@ -193,6 +235,62 @@ impl Reader<'_> {
             )),
             (None, None) => self.add_function(vocab, function, package, name, model),
         }
+    }
+
+    /// Refuses what only a shipped file may say. `keys` are those that no file of a user has.
+    fn check_shipped_only(
+        &self,
+        keys: [(&str, Option<&MarkedYaml<'_>>); 2],
+        model: &LibraryModel,
+        flows_at: &MarkedYaml<'_>,
+    ) -> Result<(), VocabError> {
+        for (key, node) in keys {
+            if let Some(node) = node {
+                let message = format!("`{key}` is for the shipped files only");
+                return Err(self.error(node, message));
+            }
+        }
+        if model.flows.is_none() {
+            let message = "`flows: unknown` is for the shipped files only";
+            return Err(self.error(flows_at, message));
+        }
+        Ok(())
+    }
+
+    /// Refuses what the file of a user cannot say yet, and places that the function of its entry
+    /// does not have.
+    fn check_supported_for_users(
+        &self,
+        entry: &MarkedYaml<'_>,
+        package: Option<&MarkedYaml<'_>>,
+        of_type: Option<&MarkedYaml<'_>>,
+        model: &LibraryModel,
+        flows_at: &MarkedYaml<'_>,
+    ) -> Result<(), VocabError> {
+        if let Some(of_type) = of_type {
+            return Err(self.error(of_type, "`type` is not supported yet"));
+        }
+        if package.is_none() {
+            return Err(self.missing(entry, "package"));
+        }
+        let most = model.arguments.iter().map(|takes| *takes.end()).max();
+        let written = self.list(flows_at)?;
+        for (flow, written) in model.flows.iter().flatten().zip(written) {
+            let [from, to, _] = self.mapping(written, ["from", "to", "write"])?;
+            if let Some(to) = to.filter(|_| !matches!(flow.to, Place::Result | Place::Receiver)) {
+                let message = "a flow to anything but `result` is not supported yet";
+                return Err(self.error(to, message));
+            }
+            let (Place::Arg(first) | Place::ArgsFrom(first)) = flow.from else {
+                continue;
+            };
+            if let Some(from) = from.filter(|_| most.is_some_and(|most| first >= most)) {
+                let written = as_str(from).unwrap_or_default();
+                let message = format!("the function has no argument at `{written}`");
+                return Err(self.error(from, message));
+            }
+        }
+        Ok(())
     }
 
     /// The `function` of an entry: the name alone.

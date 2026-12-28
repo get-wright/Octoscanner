@@ -8,6 +8,7 @@ use crate::solve::{
     BoundFile, LostTaint, RawFile, cfgs_by_function, solve_bound_rules, solve_each, solve_rules,
     worker_pool,
 };
+use crate::vocab_folders::read_vocab_folders;
 use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -58,6 +59,8 @@ pub enum OutputFormat {
 #[derive(Debug)]
 pub struct ScanConfig {
     pub paths: Vec<PathBuf>,
+    /// The folders of `--vocab`.
+    pub vocab: Vec<PathBuf>,
     pub format: OutputFormat,
     pub output: Option<PathBuf>,
     pub jobs: usize,
@@ -899,6 +902,14 @@ pub fn run_scan_with_cfg_threshold(
         parsed_c_defines,
     } = match validate_scan_config(&config) {
         Ok(v) => v,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let _vocabs = match read_vocab_folders(&config.vocab) {
+        Ok(vocabs) => vocabs,
         Err(msg) => {
             eprintln!("error: {msg}");
             return ExitCode::from(2);

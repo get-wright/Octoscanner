@@ -5,5 +5,6 @@ mod ignore_files;
 mod output;
 pub mod scan;
 mod solve;
+mod vocab_folders;
 pub mod watch;
 pub mod watcher;
