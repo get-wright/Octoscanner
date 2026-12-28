@@ -1,10 +1,30 @@
 # The functions of C and POSIX that are known, as their headers declare them. See ADR 0006.
 #
-# `arguments` is how many a call can have: a function of another number of arguments that has one
-# of these names is another function.
+# An entry, with the parts it can have:
 #
-# `flows` is all that the function does with the data it is given. `flows: []` passes nothing on,
-# and `flows: unknown` does not say: the effect is guessed, as for a function without an entry.
+#   - function: name       # as C code calls it, without `std::`
+#     arguments: 2..       # how many a call can have: `3`, `2..3`, `2..` (two or more), or a list
+#                          # of these, such as `[1, 3..4]`
+#     flows:               # all that it does with the data it is given; must be there
+#       - {from: arg1.., to: arg0, write: replace}
+#       - {from: arg0.., to: result}
+#     fills: [{to: arg0}]  # where data from outside lands
+#
+# A call with more arguments than `arguments` says is one of another function.
+#
+# Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it. A
+# flow comes from an argument or from `receiver`, and goes to an argument, `receiver` or `result`.
+# Data gets from the receiver to the result only by a flow that says so.
+#
+# `write` says what is left of what the destination held. `part`, which counts if it is missing, and
+# `append` keep its taint, and `replace` does not. For `result` only `append` differs: the value is
+# added as an element. A write to `receiver` always adds.
+#
+# `flows: []` passes nothing on. `flows: unknown` does not say: the effect is guessed, as for a
+# function without an entry. An entry with only `{from: arg0.., to: result}` is what is guessed too;
+# it says in addition that the function changes no variable of the program.
+#
+# `fills` counts only if a rule names the call as a taint source. It makes no function a source.
 #
 # A write with `replace` always leaves a complete value: the function ends the string it writes, so
 # nothing that was there can still be read as part of it. Without it the taint the buffer had
@@ -21,7 +41,9 @@
 # that reads the buffer anyway is not modeled.
 version: 1
 models:
-  # Writes to the first argument, which the result points to as well.
+  # Write to the first argument. `strcpy` and the others return a pointer into it, and the
+  # `printf` ones the length of what they wrote: either way the result is said to have what the call
+  # is given, as is guessed of any call.
   - function: strcpy
     arguments: 2
     flows: [{from: arg1.., to: arg0, write: replace}, {from: arg0.., to: result}]

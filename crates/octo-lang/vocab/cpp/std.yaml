@@ -1,4 +1,5 @@
-# The functions that only C++ has, in `std`. C++ code also has those of `vocab/c`.
+# The functions that only C++ has, in `std`. C++ code also has those of `vocab/c`, and the format is
+# explained at the top of `vocab/c/libc.yaml`.
 version: 1
 models:
   # `std::move` passes on one value, or moves a range, with or without an execution policy. It
