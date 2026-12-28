@@ -293,12 +293,12 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         }
 
         let kind_str = node.kind();
-        self.names.note_python(node);
 
         // Skip comments, continued lines and unnamed punctuation tokens.
         if matches!(kind_str, "comment" | "line_continuation") || !node.is_named() {
             return;
         }
+        self.names.note_python(node, kind_str);
 
         // Check pattern hole substitution before standard identifier lowering.
         if kind_str == "identifier"

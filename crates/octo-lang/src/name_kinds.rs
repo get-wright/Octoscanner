@@ -43,6 +43,10 @@ impl Names {
     /// the parser is lost there. Returns what held outside.
     pub(crate) fn enter(&mut self, node: Node<'_>) -> bool {
         let outer = self.lost;
+        // Nothing changes where no parser was lost and none is here; almost all code is such.
+        if !outer && !node.has_error() {
+            return outer;
+        }
         let kind = node.kind();
         if node.is_error() {
             self.lost = true;
@@ -81,8 +85,13 @@ impl Names {
 
     /// Notes what a C or C++ `node` says about the names in it. `may_be_value` tells whether a
     /// parameter can also be read as an expression.
-    pub(crate) fn note_c<'t>(&mut self, node: Node<'t>, may_be_value: impl Fn(Node<'t>) -> bool) {
-        match node.kind() {
+    pub(crate) fn note_c<'t>(
+        &mut self,
+        node: Node<'t>,
+        kind: &str,
+        may_be_value: impl Fn(Node<'t>) -> bool,
+    ) {
+        match kind {
             // `int a;` only declares `a`, but `T a(x);` in a function can construct it from `x`.
             // With a value, as in `if (T a = x)`, nothing is only declared.
             "declaration" if node.child_by_field_name("value").is_none() => {
@@ -149,10 +158,8 @@ impl Names {
             "preproc_include" => self.note_field(node, "path", NameKind::Place),
             // `a.*b` reads `b`.
             "field_expression" => {
-                if let Some(field) = node.child_by_field_name("field")
-                    && field.prev_sibling().is_some_and(|op| op.kind() == ".*")
-                {
-                    self.note(field, NameKind::Plain);
+                if node.child(1).is_some_and(|op| op.kind() == ".*") {
+                    self.note_field(node, "field", NameKind::Plain);
                 }
             }
             // The grammar can read `sizeof(a)` and `typeof(a)` as made of a type `a`.
@@ -170,8 +177,8 @@ impl Names {
     }
 
     /// Notes what a Go `node` says about the names in it.
-    pub(crate) fn note_go(&mut self, node: Node<'_>) {
-        match node.kind() {
+    pub(crate) fn note_go(&mut self, node: Node<'_>, kind: &str) {
+        match kind {
             "parameter_declaration" | "variadic_parameter_declaration" => {
                 self.note(node, NameKind::Declared);
                 self.note_declared_names(node);
@@ -250,8 +257,8 @@ impl Names {
     }
 
     /// Notes what a Python `node` says about the names in it.
-    pub(crate) fn note_python(&mut self, node: Node<'_>) {
-        match node.kind() {
+    pub(crate) fn note_python(&mut self, node: Node<'_>, kind: &str) {
+        match kind {
             // `a`, `a=x`, `a: T`, `*a` and `**a: T`: a default and an annotation are values.
             "parameters" | "lambda_parameters" => {
                 self.note(node, NameKind::Declared);

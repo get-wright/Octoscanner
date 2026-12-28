@@ -674,11 +674,6 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             return;
         }
 
-        // Before the errors below, so that an outer node is noted first.
-        let mut names = std::mem::take(&mut self.names);
-        names.note_c(node, |param| self.may_be_value(param, depth));
-        self.names = names;
-
         if node.is_missing() {
             if !self.has_node_budget(span) {
                 return;
@@ -733,6 +728,10 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         if kind_str == "comment" || (!node.is_named() && !is_hole_token) {
             return;
         }
+        // Before the children, so that an outer node is noted first.
+        let mut names = std::mem::take(&mut self.names);
+        names.note_c(node, kind_str, |param| self.may_be_value(param, depth));
+        self.names = names;
 
         // Check pattern hole substitution before ordinary identifier lowering.
         if let Some(hm) = self.hole_map

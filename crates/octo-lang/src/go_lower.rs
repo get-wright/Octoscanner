@@ -313,12 +313,12 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         }
 
         let kind_str = node.kind();
-        self.names.note_go(node);
 
         // Skip comments, empty statements, and unnamed punctuation tokens.
         if kind_str == "comment" || kind_str == "empty_statement" || !node.is_named() {
             return;
         }
+        self.names.note_go(node, kind_str);
 
         // Check pattern hole substitution before standard identifier lowering.
         if matches!(
