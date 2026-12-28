@@ -68,7 +68,7 @@ pub struct ImportedNames {
     uses: Vec<(AstNodeId, NameUse)>,
     /// The names an import statement binds to what they may be already. Sorted.
     repeated: Vec<AstNodeId>,
-    /// The nodes that can only be a module. Sorted.
+    /// The names that can only be a module. Sorted.
     modules: Vec<AstNodeId>,
 }
 
@@ -138,8 +138,8 @@ impl ImportedNames {
         self.repeated.binary_search(&node).is_ok()
     }
 
-    /// Whether `node` can only be a module: `a` after `import a` if nothing else binds it, and
-    /// `a.b` of it after `import a.b`.
+    /// Whether `node` is a name that can only be a module: `a` after `import a` if nothing else
+    /// binds it.
     pub fn is_module(&self, node: AstNodeId) -> bool {
         self.modules.binary_search(&node).is_ok()
     }

@@ -2414,7 +2414,7 @@ def second():
     sink(short.zeros(3))
 def submodule():
     vendor.lib.append([], src())
-    sink(vendor.lib.zeros(3))
+    sink(vendor.lib.zeros(3)) #~ clean, gap no-issue: only a name alone is known to be a module
 --- vendor/lib.py
 # A folder `vendor` is not scanned: these are functions of a library.
 def append(a, b):
@@ -2455,6 +2455,15 @@ class Cache(dict):
 cache = Cache()
 items = []
 
+=== submodule-replaced-by-a-container
+--- a.py
+import vendor.lib
+def main():
+    vendor.lib = []
+    vendor.lib.append(src())
+    sink(vendor.lib) #~ report
+--- vendor/lib.py
+
 === module-name-that-held-an-object-while-the-module-loaded
 --- a.py
 ops = []
@@ -2467,10 +2476,10 @@ import vendor.lib as ops
 
 === module-that-stores-what-it-is-given
 --- a.py
-import vendor.registry
+import vendor.registry as registry
 def main():
-    vendor.registry.add(src())
-    sink(vendor.registry.get()) #~ report, gap no-issue: what a module outside the scan stores is not known
+    registry.add(src())
+    sink(registry.get()) #~ report, gap no-issue: what a module outside the scan stores is not known
 --- vendor/registry.py
 stored = []
 def add(value):
