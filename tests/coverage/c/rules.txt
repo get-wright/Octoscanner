@@ -1138,6 +1138,11 @@ void f(void) {
 #ifdef X
     f(argv); //~ report
 #endif
+    g(a,
+#ifdef X
+      argv //~ report
+#endif
+    );
     return argv; //~ report
 }
 
@@ -1147,6 +1152,8 @@ pattern: argv
 --- a.c
 #define argv 1
 #define M(argv) 1
+#define N(x, argv) argv
+#undef argv
 #ifdef argv
 #endif
 #if defined(argv)
@@ -1205,6 +1212,8 @@ patterns:
       metavariable: $X
       regex: ^\*?argv$
 --- a.c
+#define M(x) argv
+#undef argv
 int x = argv; //~ report
 int *argv;
 enum E { argv, B };

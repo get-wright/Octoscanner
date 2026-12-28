@@ -858,8 +858,13 @@ fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let first = ast.child_ids(parent).first() == Some(&id);
     let declared = kind == Identifier || is_declarator(ast, id);
     match ast.node(parent).kind {
-        // `goto`, `break`, `global`, and everything that a preprocessor line names.
-        ControlJump | Goto | PreprocDirective => false,
+        // `goto`, `break` and `global`.
+        ControlJump | Goto => false,
+        // What a preprocessor line names, defines and tests. Code that the parser could not place
+        // may follow the condition of an `#ifdef`.
+        PreprocDirective => {
+            !first && kind != PreprocDirective && ast.node_text(parent).starts_with('#')
+        }
         Label | LabeledStmt | KeywordArg | ClassDef | Cast => !first,
         // Its name and result type.
         FunctionDef => kind != Identifier,
