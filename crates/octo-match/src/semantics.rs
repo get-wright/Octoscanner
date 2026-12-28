@@ -1060,13 +1060,15 @@ fn whole_declarator(ast: &NormalizedAst, mut id: AstNodeId) -> AstNodeId {
     id
 }
 
-/// What is written in front of `id` within its parent, without the space at the end.
+/// What is written in front of `id` within its parent, without the spaces and opening
+/// parentheses at the end.
 fn written_before(ast: &NormalizedAst, id: AstNodeId) -> &str {
     let node = ast.node(id);
     let from = node
         .parent
         .map_or(node.span.start, |p| ast.node(p).span.start);
-    ast.slice(ByteSpan::new(from, node.span.start)).trim_end()
+    ast.slice(ByteSpan::new(from, node.span.start))
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '(' || c == '\\')
 }
 
 /// Whether `id` is the key or the designator of an entry, which Python evaluates.

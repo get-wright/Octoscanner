@@ -1269,6 +1269,7 @@ pattern: argv
 --- a.cc
 template <int N = argv> void t() {} //~ report
 void g(int x = argv) {} //~ report
+void g2(int x = (argv)) {} //~ report
 struct I { I() : x(argv) {} }; //~ report
 struct L { int argv = 1; }; //~ report
 struct M { int argv{1}; }; //~ report
