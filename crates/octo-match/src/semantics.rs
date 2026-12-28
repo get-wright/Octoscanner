@@ -1399,6 +1399,10 @@ fn align_go_struct<'a>(
     source: &'a NormalizedAst,
     src_id: AstNodeId,
 ) -> Option<Shape<'a>> {
+    // Every case below is a container; this is asked at each comparison.
+    if pattern.node(pat_id).kind != AstNodeKind::Container {
+        return None;
+    }
     let (pk, sk) = (pattern.child_ids(pat_id), source.child_ids(src_id));
     if is_go_field_list(pattern, pat_id) {
         if !is_go_field_list(source, src_id) {
