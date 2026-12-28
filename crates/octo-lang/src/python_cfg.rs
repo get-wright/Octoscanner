@@ -6,9 +6,10 @@ use crate::python_index::imported_names;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
-    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
-    LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId,
-    ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, ImportedReceiver, IncompleteCode,
+    IncompleteSiteKey, JumpKind, LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan,
+    Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator,
+    UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
@@ -674,6 +675,8 @@ struct CfgBuilder<'a, 'r> {
     /// The number of `finally` clauses around the current code.
     finally_depth: u32,
     unreached: Vec<ByteSpan>,
+    /// What becomes [`FunctionCfg::imported_receivers`].
+    imported_receivers: FxHashMap<IlNodeId, ImportedReceiver>,
     /// What becomes [`FunctionCfg::indexes`].
     indexes: FxHashMap<AstNodeId, Vec<Rval>>,
     /// What becomes [`FunctionCfg::full_names`].
@@ -722,6 +725,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             seen_by: None,
             finally_depth: 0,
             unreached: Vec::new(),
+            imported_receivers: Default::default(),
             indexes: Default::default(),
             full_names: Default::default(),
         }
@@ -919,6 +923,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             written_deeper: Default::default(),
             address_args: Default::default(),
             whole_args: Default::default(),
+            imported_receivers: self.imported_receivers,
             written_through: Default::default(),
             unfollowed: Default::default(),
             nesting,
@@ -2251,6 +2256,22 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         Rval::new(Some(comp_id), origin, RvalKind::Var(result_lval))
     }
 
+    /// What imports say about `a.b` in the callee `a.b.f`; nothing if none binds `a`.
+    fn imported_receiver(&self, callee: AstNodeId) -> Option<ImportedReceiver> {
+        let &object = self.ast.child_ids(callee).first()?;
+        if self.ast.names.is_module(object) {
+            return Some(ImportedReceiver::Module);
+        }
+        let mut first = object;
+        while let (AstNodeKind::Attribute, &[base, ..]) =
+            (self.ast.node(first).kind, self.ast.child_ids(first))
+        {
+            first = base;
+        }
+        let is_imported = self.ast.names.of(first).any(|name| name.certain);
+        is_imported.then_some(ImportedReceiver::ModuleOrObject)
+    }
+
     fn lower_call(&mut self, call_id: AstNodeId, as_stmt_step: bool) -> Rval {
         let origin = self.ast.origin_span(call_id);
         let kids = self.ast.child_ids(call_id).to_vec();
@@ -2353,7 +2374,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
 
         let t = self.fresh_temp();
-        self.push_instr(
+        let instr = self.push_instr(
             Some(call_id),
             origin,
             as_stmt_step,
@@ -2366,6 +2387,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 kwargs,
             })),
         );
+        if callee_kind == AstNodeKind::Attribute
+            && let Some(receiver) = self.imported_receiver(callee_node)
+        {
+            self.imported_receivers.insert(instr, receiver);
+        }
 
         Rval::new(
             Some(call_id),

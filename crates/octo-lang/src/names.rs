@@ -112,6 +112,12 @@ impl Meaning {
         }
     }
 
+    /// Whether every import that binds the name takes a module itself, and nothing else binds
+    /// it. `from a import b` may give a module or an object. Asked of a name that is imported.
+    pub(crate) fn is_only_module(&self) -> bool {
+        !self.own && self.imports.iter().all(|import| import.path.is_empty())
+    }
+
     fn is_explicit(&self) -> bool {
         self.own || self.imports.iter().any(|import| !import.is_star())
     }

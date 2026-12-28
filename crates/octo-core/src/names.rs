@@ -68,6 +68,8 @@ pub struct ImportedNames {
     uses: Vec<(AstNodeId, NameUse)>,
     /// The names an import statement binds to what they may be already. Sorted.
     repeated: Vec<AstNodeId>,
+    /// The names that can only be a module. Sorted.
+    modules: Vec<AstNodeId>,
 }
 
 /// Collects the entries of an [`ImportedNames`].
@@ -105,11 +107,19 @@ impl ImportedNamesBuilder {
         self.0.repeated.push(node);
     }
 
+    /// Records that `node` can only be a module.
+    pub fn insert_module(&mut self, node: AstNodeId) {
+        self.0.modules.push(node);
+    }
+
     pub fn finish(self) -> ImportedNames {
         let mut table = self.0;
         table.repeated.sort_unstable();
         table.repeated.dedup();
         table.repeated.shrink_to_fit();
+        table.modules.sort_unstable();
+        table.modules.dedup();
+        table.modules.shrink_to_fit();
         table.uses.sort_unstable();
         table.uses.dedup();
         table.uses.shrink_to_fit();
@@ -126,6 +136,12 @@ impl ImportedNames {
     /// Whether the import at `node` binds a name to what it may be already.
     pub fn is_repeated(&self, node: AstNodeId) -> bool {
         self.repeated.binary_search(&node).is_ok()
+    }
+
+    /// Whether `node` is a name that can only be a module: `a` after `import a` if nothing else
+    /// binds it.
+    pub fn is_module(&self, node: AstNodeId) -> bool {
+        self.modules.binary_search(&node).is_ok()
     }
 
     /// The names of `node`.

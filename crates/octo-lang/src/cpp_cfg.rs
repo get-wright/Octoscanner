@@ -3422,6 +3422,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             written_deeper: Default::default(),
             address_args: Default::default(),
             whole_args: Default::default(),
+            imported_receivers: Default::default(),
             written_through: self.written_through,
             unfollowed: Default::default(),
             nesting: Nesting {

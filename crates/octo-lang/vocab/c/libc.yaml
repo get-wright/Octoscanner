@@ -42,8 +42,13 @@
 #     unknown_receiver: true  # also applies where the type of the object is not known
 #     flows: [{from: arg0.., to: receiver, write: append}]
 #
-# Such an entry is found by the name of the method alone, so one method name has one entry. Its
-# `fills` do not count yet. A method without `unknown_receiver: true` is not supported yet.
+# Such an entry is found by the name of the method alone, so one method name has one entry. Only a
+# call with a receiver finds it: `add(x)` calls a function, whatever its name. In Python, after
+# `import ops`, `ops.add(x)` calls a function too, and no entry of a method applies. After
+# `from a import ops` the entry says what is stored in `ops`, and the result is guessed.
+#
+# The `fills` of a method do not count yet. A method without `unknown_receiver: true` is not
+# supported yet.
 #
 # A write with `replace` always leaves a complete value: the function ends the string it writes, so
 # nothing that was there can still be read as part of it. Without it the taint the buffer had
