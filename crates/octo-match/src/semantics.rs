@@ -906,12 +906,17 @@ fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
         Call => {
             !(is_new_expression(ast, parent) && split_placement(ast, parent).1.first() == Some(&id))
         }
-        // `case *a`, `case C(a=1)` and the `a` in `type a = int`.
+        // `case *a`, `case C(a=1)`, and the names that `def f[a]` and `type a = int` declare.
         Opaque(_) if ast.language == LanguageId::Python => {
             let after = ByteSpan::new(ast.node(id).span.end, ast.node(parent).span.end);
+            let type_parameters = ast
+                .node(parent)
+                .parent
+                .is_some_and(|owner| matches!(ast.node(owner).kind, FunctionDef | ClassDef));
+            let alias = first && starts_with_keyword(ast.node_text(parent), "type");
             !(written_before(ast, id).ends_with('*')
                 || ast.slice(after).trim_start().starts_with('=')
-                || first && detail_is(ast, id, ContainerKind::Other))
+                || detail_is(ast, id, ContainerKind::Other) && (type_parameters || alias))
         }
         Container => is_value_in_container(ast, parent, id),
         _ => true,
@@ -964,11 +969,22 @@ fn is_value_in_container(ast: &NormalizedAst, parent: AstNodeId, id: AstNodeId) 
                         .node(parent)
                         .parent
                         .is_some_and(|p| ast.node(p).kind == AstNodeKind::Loop)
+                    || first && is_selected_in_index(ast, parent)
             }
             LanguageId::C | LanguageId::Cpp => is_value_in_c_container(ast, parent, id),
         },
         _ => true,
     }
+}
+
+/// Whether this is the `a.b` of Go's `m[a.b][c]`, which may be read as a type argument.
+fn is_selected_in_index(ast: &NormalizedAst, dotted: AstNodeId) -> bool {
+    let is_dotted = matches!(ast.child_ids(dotted), [_, member]
+        if written_before(ast, *member).ends_with('.'));
+    is_dotted
+        && std::iter::successors(Some(dotted), |&id| ast.node(id).parent)
+            .find(|&id| !detail_is(ast, id, ContainerKind::Other))
+            .is_some_and(|id| ast.node(id).kind == AstNodeKind::AmbiguousCallOrCast)
 }
 
 /// The C lowerer keeps types, namespaces, enumerators and much else as containers, which differ

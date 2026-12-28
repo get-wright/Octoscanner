@@ -2647,6 +2647,11 @@ func looped(argv bool) {
 	}
 }
 
+func indexedTwice(m map[int]map[int]int, fs map[int]func(int), argv T) {
+	m[argv.x][argv.k] = 1 //~ report
+	fs[argv.x](1)         //~ report
+}
+
 func entries(argv int) {
 	_ = []int{1: argv} //~ report
 	_ = T{k: argv}     //~ report

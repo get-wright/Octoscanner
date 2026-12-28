@@ -1988,6 +1988,8 @@ a, *argv = x #~ report
 x: argv = 1 #~ report
 def g1(x: argv): pass #~ report
 def g2() -> argv: pass #~ report
+def g6(k: Dict[argv, int]): pass #~ report
+def g7() -> List[argv]: pass #~ report
 def g3(x=argv): pass #~ report
 def g4(x: int = argv): pass #~ report
 class C1(argv): pass #~ report
@@ -2039,6 +2041,7 @@ def g8(argv):
         nonlocal argv
 type argv = int
 def g9[argv](x): pass
+class C2[argv]: pass
 try:
     pass
 except E as argv:
