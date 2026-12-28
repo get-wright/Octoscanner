@@ -68,10 +68,10 @@ found only under an alias, and a generic call such as `customlib.Count[int](x)` 
 entry that fits no call gives no message yet (#280).
 
 - An entry is about the result. What the function writes into its arguments is still guessed.
-- The note that a call could not be resolved goes only if at most one argument of the call is not a
-  literal. With two, as in `apply(callback, data)` or `join(base, name)`, it stays, and
-  `--strict-complete` then ends with exit code 3. In Go it also stays for a call as the only
-  argument (`Count(load())`), for `xs...` and for a deferred call.
+- The note that a call could not be resolved goes only if at most one value written as an argument
+  is not a literal. With two, as in `apply(callback, data)`, `join(base, name)` or `fill([out,
+  data])`, it stays, and `--strict-complete` then ends with exit code 3. In Go it also stays for a
+  call as the only argument (`Count(load())`), for `xs...` and for a deferred call.
 - A name counts only if one import binds it and nothing else may: not where a later `import *`, or
   an older value of the name, may be what is called.
 - Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
@@ -80,6 +80,8 @@ entry that fits no call gives no message yet (#280).
   for the positions after it too.
 - If the module or Go package of an entry is in the scan, the entry does not count: its source says
   what it does. "In the scan" means files that are scanned, so a copy in `vendor/` does not count.
+  For a Python file, a file or folder of that name beside it counts too. A scan of the package's
+  own folder (`octoscanner scan customlib/`) does not find it under that name.
 - Not supported yet: methods (`type`), flows to anything but `result`, and C and C++.
 - A mistake in a file stops the command with exit code 2, before anything is searched. A folder
   `vocab` in the scanned project counts only if you name it.
