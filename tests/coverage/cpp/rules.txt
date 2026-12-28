@@ -1338,6 +1338,14 @@ l:
     x = \
         argv; //~ report
     goto *argv; //~ report
+    if (a)
+        g();
+#if Y
+    else if (b())
+        h();
+#endif
+    else
+        std::advance(first, argv); //~ report
 }
 
 === rule-name-where-it-is-no-value

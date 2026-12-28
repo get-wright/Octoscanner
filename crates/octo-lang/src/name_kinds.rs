@@ -345,7 +345,13 @@ fn possible_arguments<'t>(
 ) -> Option<Vec<Node<'t>>> {
     let function = function_declarator(declarator)?;
     let name = function.child_by_field_name("declarator")?;
-    if !matches!(name.kind(), "identifier" | "structured_binding_declarator") {
+    // `else ns::f(x);` can come out as a prototype.
+    let names = [
+        "identifier",
+        "structured_binding_declarator",
+        "qualified_identifier",
+    ];
+    if !names.contains(&name.kind()) {
         return None;
     }
     let list = function.child_by_field_name("parameters")?;
