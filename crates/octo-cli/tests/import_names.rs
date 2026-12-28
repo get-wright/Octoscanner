@@ -1173,6 +1173,20 @@ fn watch_follows_calls_through_import_edits() {
     files.write("pkg/show.py", reports, &[]);
 }
 
+/// Whether an import binds the receiver decides what a call of a method name returns, and an edit
+/// can add or take away the import.
+#[test]
+fn watch_follows_whether_a_receiver_is_imported() {
+    let user = |binding: &str| format!("{binding}\nsink(ops.add(src(), 1))\n");
+    let mut files = Watched::new(
+        rule("python", taint("src()", "sink(...)", None)),
+        &[("a.py", &user("import ops"))],
+    );
+    files.check(&["a.py:2"]);
+    files.write("a.py", &user("ops = set()"), &[]);
+    files.write("a.py", &user("from lib import ops"), &["a.py:2"]);
+}
+
 #[test]
 fn watch_follows_names_through_rule_edits() {
     let two = |first: &str, second: Value| {

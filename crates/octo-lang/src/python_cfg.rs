@@ -10,7 +10,7 @@ use octo_core::{
     LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId,
     ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 struct LoweringCtx<'a> {
     ast: &'a NormalizedAst,
@@ -673,6 +673,8 @@ struct CfgBuilder<'a, 'r> {
     /// The number of `finally` clauses around the current code.
     finally_depth: u32,
     unreached: Vec<ByteSpan>,
+    /// What becomes [`FunctionCfg::calls_on_imports`].
+    calls_on_imports: FxHashSet<IlNodeId>,
     /// What becomes [`FunctionCfg::indexes`].
     indexes: FxHashMap<AstNodeId, Vec<Rval>>,
 }
@@ -719,6 +721,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             seen_by: None,
             finally_depth: 0,
             unreached: Vec::new(),
+            calls_on_imports: Default::default(),
             indexes: Default::default(),
         }
     }
@@ -914,6 +917,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             written_deeper: Default::default(),
             address_args: Default::default(),
             whole_args: Default::default(),
+            calls_on_imports: self.calls_on_imports,
             written_through: Default::default(),
             unfollowed: Default::default(),
             nesting,
@@ -2246,6 +2250,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         Rval::new(Some(comp_id), origin, RvalKind::Var(result_lval))
     }
 
+    /// Whether an import binds `a` in `a.f` and `a.b.f`.
+    fn starts_at_import(&self, mut node: AstNodeId) -> bool {
+        while let (AstNodeKind::Attribute, &[object, ..]) =
+            (self.ast.node(node).kind, self.ast.child_ids(node))
+        {
+            node = object;
+        }
+        self.ast.names.of(node).any(|name| name.certain)
+    }
+
     fn lower_call(&mut self, call_id: AstNodeId, as_stmt_step: bool) -> Rval {
         let origin = self.ast.origin_span(call_id);
         let kids = self.ast.child_ids(call_id).to_vec();
@@ -2344,7 +2358,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
 
         let t = self.fresh_temp();
-        self.push_instr(
+        let instr = self.push_instr(
             Some(call_id),
             origin,
             as_stmt_step,
@@ -2357,6 +2371,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 kwargs,
             })),
         );
+        if callee_kind == AstNodeKind::Attribute && self.starts_at_import(callee_node) {
+            self.calls_on_imports.insert(instr);
+        }
 
         Rval::new(
             Some(call_id),

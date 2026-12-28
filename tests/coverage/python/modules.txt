@@ -2327,3 +2327,75 @@ def add(a, b=""):
     return f"{a}{b}"
 def append(a, b=""):
     return f"{a}{b}"
+
+=== module-function-named-like-a-container-method
+--- a.py
+import operator
+from vendor import lib
+import vendor.lib
+import vendor.lib as short
+def main():
+    sink(operator.add("a", "b"))
+    sink(operator.add(src(), "x")) #~ report
+    sink(short.add(src(), "x")) #~ report
+    sink(short.append("", b=src())) #~ report
+    sink(vendor.lib.add(src(), "x")) #~ report
+    x = lib.add(src(), "x")
+    sink(x) #~ report
+    inside()
+def inside():
+    import vendor.lib as inner
+    sink(inner.add(src(), "x")) #~ report
+--- vendor/lib.py
+# A folder `vendor` is not scanned: these are functions of a library.
+def add(a, b=""):
+    return f"{a}{b}"
+def append(a, b=""):
+    return f"{a}{b}"
+
+=== container-method-beside-an-imported-name
+--- a.py
+from vendor import lib
+from vendor.lib import box
+def main():
+    s = set()
+    sink(s.add(src()))
+    sink(s) #~ report
+    parameter(set())
+    chain({"k": set()})
+    hidden()
+    imported()
+def parameter(obj):
+    sink(obj.add(src()))
+    sink(obj) #~ report
+def chain(table):
+    sink(table.get("k").add(src()))
+def hidden():
+    lib = set()
+    sink(lib.add(src()))
+    sink(lib) #~ report
+def imported():
+    sink(box.add(src())) #~ clean, gap not-planned: an import may give a module or an object
+    sink(box) #~ report
+--- vendor/lib.py
+box = set()
+
+=== container-method-on-a-name-from-an-import-of-all
+--- a.py
+# No import statement binds `box`: it may come from the module or not.
+from vendor.lib import *
+def main():
+    sink(box.add(src()))
+    sink(box) #~ report
+--- vendor/lib.py
+box = set()
+
+=== imported-module-under-a-second-name
+--- a.py
+from vendor import lib
+def main():
+    o = lib
+    sink(o.add(src(), "x")) #~ report, gap #20
+--- vendor/lib.py
+def add(a, b):
+    return f"{a}{b}"

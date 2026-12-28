@@ -1320,6 +1320,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             pointees: self.pointees,
             address_args: self.address_args,
             whole_args: Default::default(),
+            calls_on_imports: Default::default(),
             written_through: self.written_through,
             written_deeper: self.written_deeper,
             unfollowed: self.unfollowed,

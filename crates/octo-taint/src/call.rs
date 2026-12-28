@@ -213,6 +213,17 @@ impl<'a> LibraryCalls<'a> {
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
+    /// The model that says what the call `instr` returns, out of `model`, the one that says what
+    /// it does. None for a [call on an import](FunctionCfg::calls_on_imports): the result is then
+    /// guessed, as `model` may be that of a method and the call one of a function.
+    pub(crate) fn result_model(
+        &self,
+        instr: IlNodeId,
+        model: Option<&'a LibraryModel>,
+    ) -> Option<&'a LibraryModel> {
+        model.filter(|_| !self.cfg.calls_on_imports.contains(&instr))
+    }
+
     /// The entry for what `call` names: that of a method if it has a receiver, or else that of a
     /// function. A function may have the name of a method and do something else.
     fn entry(&self, call: &CallInstr) -> Option<&'a LibraryModel> {
