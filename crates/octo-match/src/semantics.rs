@@ -797,6 +797,50 @@ fn is_in_declared_type(ast: &NormalizedAst, id: AstNodeId) -> bool {
     false
 }
 
+/// Whether a pattern may match the code at `id` as a whole. A pattern that is one name, literal or
+/// metavariable matches only code that stands for a value; any other pattern matches anywhere.
+pub(crate) fn may_start_at(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    id: AstNodeId,
+) -> bool {
+    let one_word = match pattern.node(pat_id).kind {
+        AstNodeKind::Identifier => true,
+        AstNodeKind::Literal => !is_ellipsis_literal(pattern, pat_id),
+        AstNodeKind::Hole { kind, .. } => {
+            matches!(kind, HoleKind::Metavariable | HoleKind::StringContent)
+        }
+        _ => false,
+    };
+    !one_word || stands_for_value(source, id)
+}
+
+/// Whether the code at `id` stands for a value. It does, unless the lowerer noted that the grammar
+/// knows its name as something else, or the tree shows that it only names something. In doubt it
+/// is a value.
+fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = ast.node(id);
+    if !node.is_value {
+        return false;
+    }
+    let Some(parent) = node.parent else {
+        return true;
+    };
+    let first = ast.child_ids(parent).first() == Some(&id);
+    match ast.node(parent).kind {
+        // `global a`
+        AstNodeKind::ControlJump => false,
+        // `f(a=1)`
+        AstNodeKind::KeywordArg => !first,
+        // `def a()`, `class a`
+        AstNodeKind::FunctionDef | AstNodeKind::ClassDef => {
+            !(first && node.kind == AstNodeKind::Identifier)
+        }
+        _ => true,
+    }
+}
+
 /// The node a plain `$X` binds when matched against `src_id`, or `None` where it binds nothing.
 pub(crate) fn metavariable_target(source: &NormalizedAst, src_id: AstNodeId) -> Option<AstNodeId> {
     match (source.node(src_id).kind, source.child_ids(src_id)) {

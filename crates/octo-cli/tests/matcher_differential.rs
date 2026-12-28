@@ -3987,3 +3987,57 @@ fn overlapping_ranges_have_parity() {
         assert_full_parity(&source, &rules, &source, FileId(i));
     }
 }
+
+#[test]
+fn a_pattern_of_one_word_matches_where_the_code_stands_for_a_value() {
+    use LanguageId::{C, Cpp, Go, Python};
+    let python = "f(a)\ndef g(a): pass\nimport a\nx.a\nx = a\nf(a=1)\nfor a in x: pass\n";
+    assert_lines(Python, "pattern: a", python, &[1, 5, 7]);
+    let metavariable =
+        "patterns:\n- pattern: $X\n- metavariable-regex:\n    metavariable: $X\n    regex: ^a$";
+    assert_lines(Python, metavariable, python, &[1, 5, 7]);
+    // The inner names of a longer pattern are matched wherever they are.
+    assert_lines(Python, "pattern: $O.a", python, &[4]);
+    assert_lines(Python, "pattern: import a", python, &[3]);
+
+    let go = "package p\n\nimport \"s\"\n\ntype T struct{ a int }\n\nvar v = T{a: 1}\n\n\
+        var w = map[string]int{\"s\": a}\n\nfunc f(a int) {\n\tg(a)\n}\n";
+    assert_lines(Go, "pattern: a", go, &[9, 12]);
+    assert_lines(Go, "pattern: '\"s\"'", go, &[9]);
+
+    let c = "#include \"s\"\nstruct S { int a; };\nstruct S s = { .a = 1 };\nvoid f(char **a) {\n\
+        \x20   int b;\n    g(a, s.a, \"s\");\n    b = (a)b;\n}\n";
+    for language in [C, Cpp] {
+        assert_lines(language, "pattern: a", c, &[6]);
+        assert_lines(language, "pattern: '\"s\"'", c, &[6]);
+    }
+    assert_lines(
+        Cpp,
+        "pattern: a",
+        "namespace a {}\nint b = a::c;\nvoid g() { T t(a); }\n",
+        &[3],
+    );
+}
+
+#[test]
+fn a_cut_off_tree_keeps_parity_for_a_pattern_of_one_word() {
+    let source = "int a = 1;\nstruct S { int a : 1; };\nenum E { a, b = a };\n\
+        void f(int (*a)(void)) { g(sizeof(a *), new (a) int, [a] { return a; }, { .a = a }); }\n";
+    let rules = compile_yaml(
+        "one-word.yaml",
+        "rules:\n  - id: name\n    message: m\n    severity: ERROR\n    languages: [cpp]\n    pattern: a\n\
+         \x20 - id: any\n    message: m\n    severity: ERROR\n    languages: [cpp]\n    pattern: $X\n",
+    );
+    for end in (0..source.len()).filter(|&end| source.is_char_boundary(end)) {
+        let lowered = parse_and_lower_file(FileId(0), LanguageId::Cpp, Arc::from(&source[..end]));
+        let limits = MatchLimits::default();
+        let opt = match_file(&rules, &lowered.ast, FileId(0), &limits);
+        let naive = match_file_naive(&rules, &lowered.ast, FileId(0), &limits);
+        assert_eq!(
+            sorted_findings(&opt.findings),
+            sorted_findings(&naive.findings),
+            "{}",
+            &source[..end]
+        );
+    }
+}
