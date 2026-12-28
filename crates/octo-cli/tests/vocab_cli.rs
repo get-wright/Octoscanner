@@ -643,6 +643,21 @@ def inside_module():
     assert_described("python", entries, &[("forms.py", forms)]);
 }
 
+/// `import a.b` binds `a` as `import a` does, so the name stays sure with both.
+#[test]
+fn a_python_entry_holds_beside_an_import_of_a_module_in_it() {
+    let entries = "  - {package: customlib, function: count, flows: []}
+  - {package: customlib.sub, function: count, flows: []}
+";
+    let main = "import customlib
+import customlib.sub
+
+sink(customlib.count(src()))
+sink(customlib.sub.count(src()))
+";
+    assert_described("python", entries, &[("main.py", main)]);
+}
+
 /// A method, a function of the project, a variable, or a name that may be something else with the
 /// name of a described function is not that function.
 #[test]
@@ -1099,6 +1114,41 @@ func using() {
         ("vendor/example.com/vendored/v.go", vendored),
     ];
     assert_described("go", entries, &files);
+}
+
+/// A package whose only file is left out by a build tag is not analyzed: the entry counts, and the
+/// report says that the file was left out.
+#[test]
+fn a_go_entry_holds_for_a_package_that_a_build_tag_leaves_out() {
+    let entries = "  - {package: example.com/app/tags, function: Count, flows: []}\n";
+    let using = "package app
+import \"example.com/app/tags\"
+func using() {
+	sink(tags.Count(src()))
+}
+";
+    let tags = "//go:build plan9
+
+package tags
+func Count(x string) string { return x }
+";
+    let files = [GO_MOD, ("using.go", using), ("tags/t.go", tags)];
+    assert_described("go", entries, &files);
+    let project = Project::new();
+    project.write("vocab/go/a.yaml", &models(entries));
+    for (path, text) in files {
+        project.write(&format!("src/{path}"), text);
+    }
+    let strict = [
+        "scan",
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--strict-complete",
+        "src",
+    ];
+    assert_eq!(project.run(&strict).status.code(), Some(3));
 }
 
 /// A name that something else may bind, in any state it can have where it is used, is not surely
