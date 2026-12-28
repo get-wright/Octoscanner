@@ -1078,8 +1078,9 @@ fn is_value_in_c_container(ast: &NormalizedAst, container: AstNodeId, id: AstNod
     match ast.child_ids(container) {
         // `a` in `(a)y` stands where the type does, and in `new int[a]` where `[a]` does.
         [_] => stands_for_value(ast, container),
-        // The type in `a *` and `a{1}`, and the member in `: a(1)`.
-        [first, ..] => *first != id,
+        // The type in `a *` and `a{1}`, and the member in `: a(1)`, but not the condition in
+        // `static_assert(a, "")`.
+        [first, ..] => *first != id || starts_with_keyword(text, "static_assert"),
         [] => true,
     }
 }

@@ -1301,6 +1301,7 @@ void f() {
     switch (int argv = g()) {} //~ report
     (x.*argv)(); //~ report
     y = x->*argv; //~ report
+    static_assert(argv, "x"); //~ report
     static_cast<int>(argv); //~ report
 }
 
