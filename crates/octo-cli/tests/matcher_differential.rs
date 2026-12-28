@@ -653,6 +653,10 @@ f(f"-{x}-")
     assert_lines(py, &regex("...{...}$A{...}", "^c"), joined, &[3]);
     assert_lines(py, &regex("...{...}$A{...}", "^ b"), joined, &[3]);
     assert_lines(py, &regex("$A{...}...", "^c"), joined, &[]);
+    // A pattern of several strings: each `$A` before another text is one text.
+    let pieces = "f(f\"id\" f\" of {x}\")\nf(f\"id{x}\")\nf(f\"id\" f\" by {x}\")\n";
+    assert_lines(py, r#"pattern: f(f"$A" f" of {x}")"#, pieces, &[1]);
+    assert_lines(py, r#"pattern: f(f"$A" f"$B{x}")"#, pieces, &[1, 3]);
     // A text is equal to another text and to a string with the same content.
     let pairs = "g(\"k\", f\"k{x}\")\ng(\"k\", f\"other{x}\")\ng(f\"id{x}\", f\"id{y}\")\n";
     assert_lines(py, r#"pattern: g("$K", f"$K{...}...")"#, pairs, &[1]);

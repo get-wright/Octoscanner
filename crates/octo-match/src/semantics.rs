@@ -138,14 +138,21 @@ pub(crate) fn is_text_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {
 
 /// How many of `sources` the pattern node at `pat_id` of a sequence takes up, one of which it
 /// matches: all the texts in a row for a text of an f-string, else one. Strings written one after
-/// another are one string, so `$NAME` stands for any of their texts up to the next placeholder.
+/// another are one string, so `$NAME` stands for any of their texts up to the next placeholder. If
+/// the pattern writes another text after it, as in `f"$NAME" f"id {x}"`, it takes one.
 pub(crate) fn sources_taken(
     pattern: &NormalizedAst,
     pat_id: AstNodeId,
     source: &NormalizedAst,
     sources: &[AstNodeId],
 ) -> usize {
-    if !is_text_hole(pattern, pat_id) {
+    let siblings = pattern.node(pat_id).parent.map(|p| pattern.child_ids(p));
+    let mut following = siblings
+        .into_iter()
+        .flatten()
+        .skip_while(|&&id| id != pat_id);
+    let is_text = |&id: &AstNodeId| is_fstring_text(pattern, id) || is_text_hole(pattern, id);
+    if !is_text_hole(pattern, pat_id) || following.nth(1).is_some_and(is_text) {
         return 1;
     }
     let texts = sources
