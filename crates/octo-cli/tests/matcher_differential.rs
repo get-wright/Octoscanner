@@ -999,7 +999,8 @@ type (
         ("...", &[3, 5, 11, 14]),
         ("$F $TY", &[5, 14]),
         ("..., s string, ..., x int, ...", &[5]),
-        ("$F int, $G int", &[5]),
+        // Semgrep also reports line 5: two names of one line for two fields of the rule.
+        ("$F int, $G int", &[]),
         ("$F $TY \"$TAG\"", &[5]),
         ("s string `json:\"s\"`", &[5]),
         ("Base", &[11]),

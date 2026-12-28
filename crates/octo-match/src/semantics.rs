@@ -1392,124 +1392,82 @@ fn align_go_names<'a>(pk: &[AstNodeId], source: &NormalizedAst, sk: &[AstNodeId]
     Shape::Any(steps.collect())
 }
 
-/// A rule need not write all fields of a Go struct, nor in their order, and each name of
-/// `a, b int` is a field of its own.
+/// The fields a rule writes are found among those of the struct, in any order.
 fn align_go_struct<'a>(
     pattern: &'a NormalizedAst,
     pat_id: AstNodeId,
     source: &'a NormalizedAst,
     src_id: AstNodeId,
 ) -> Option<Shape<'a>> {
+    let (pk, sk) = (pattern.child_ids(pat_id), source.child_ids(src_id));
     if is_go_field_list(pattern, pat_id) {
         if !is_go_field_list(source, src_id) {
             return Some(Shape::Mismatch);
         }
-        let mut wanted = go_field_entries(pattern, pat_id);
-        wanted.retain(|&entry| {
-            !matches!(pattern.child_ids(entry), [only] if is_gap(pattern, *only, Gap::Elements))
-        });
+        let is_dots = |field| matches!(pattern.child_ids(field), [only] if is_gap(pattern, *only, Gap::Elements));
         return Some(Shape::Steps(vec![Step::List {
-            keyed: wanted,
+            keyed: pk
+                .iter()
+                .copied()
+                .filter(|&field| !is_dots(field))
+                .collect(),
             ordered: Cow::Borrowed(&[]),
-            sources: Cow::Owned(go_field_entries(source, src_id)),
+            sources: Cow::Borrowed(sk),
             gap: Gap::Elements,
             open: true,
         }]));
     }
     // The type parameters of `type E[T any] struct` need not be written.
-    if let (&[name, body], &[source_name, _, source_body]) =
-        (pattern.child_ids(pat_id), source.child_ids(src_id))
+    if let (&[name, body], &[source_name, _, source_body]) = (pk, sk)
         && starts_with_keyword(pattern.node_text(body), "struct")
         && starts_with_keyword(source.node_text(source_body), "struct")
     {
-        return Some(Shape::Steps(vec![
-            Step::Node(name, source_name),
-            Step::Node(body, source_body),
-        ]));
+        let body = Step::Node(body, source_body);
+        return Some(Shape::Steps(vec![Step::Node(name, source_name), body]));
     }
-    let wanted = go_field_entry(pattern, pat_id)?;
-    let Some(found) = go_field_entry(source, src_id) else {
+    if !is_go_field_list(pattern, pattern.node(pat_id).parent?) {
+        return None;
+    }
+    // A field is its names, its type and its tag.
+    let split = |ast: &NormalizedAst, kids: &'a [AstNodeId]| {
+        let is_tag = |&id: &AstNodeId| {
+            kids.len() > 1 && ast.node(id).detail == AstNodeDetail::Literal(LiteralKind::String)
+        };
+        let tag = kids.last().copied().filter(is_tag);
+        let typed = &kids[..kids.len() - usize::from(tag.is_some())];
+        typed
+            .split_last()
+            .map(|(&type_, names)| (names, type_, tag))
+    };
+    let (names, wanted_type, wanted_tag) = split(pattern, pk)?;
+    let Some((source_names, found_type, found_tag)) = split(source, sk) else {
         return Some(Shape::Mismatch);
     };
-    let mut steps = vec![Step::Node(wanted.type_, found.type_)];
-    match (wanted.name, found.name) {
-        (Some(name), Some(source_name)) => steps.push(Step::Name(name, source_name)),
-        (None, None) => {}
-        _ => return Some(Shape::Mismatch),
+    if wanted_tag.is_some() && found_tag.is_none() {
+        return Some(Shape::Mismatch);
     }
-    match (wanted.tag, found.tag) {
-        (Some(tag), Some(source_tag)) => steps.push(Step::Node(tag, source_tag)),
-        (Some(_), None) => return Some(Shape::Mismatch),
-        (None, _) => {}
-    }
-    Some(Shape::Steps(steps))
+    let rest = || {
+        let tags = wanted_tag.zip(found_tag);
+        let tags = tags.map(|(wanted, found)| Step::Node(wanted, found));
+        std::iter::once(Step::Node(wanted_type, found_type)).chain(tags)
+    };
+    Some(match (names, source_names) {
+        ([], []) => Shape::Steps(rest().collect()),
+        // Any of the names of `a, b int`.
+        (&[name], _) => {
+            let with = |&found| std::iter::once(Step::Name(name, found)).chain(rest());
+            Shape::Any(source_names.iter().map(|n| with(n).collect()).collect())
+        }
+        _ => Shape::Mismatch,
+    })
 }
 
-/// The list between the braces of a Go struct type.
+/// The list between the braces of a Go struct type, the one child of `struct`.
 fn is_go_field_list(ast: &NormalizedAst, id: AstNodeId) -> bool {
     ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
         && ast.node(id).parent.is_some_and(|parent| {
             ast.child_ids(parent).len() == 1 && starts_with_keyword(ast.node_text(parent), "struct")
         })
-}
-
-/// One field of a list: a name with its type and tag, or an embedded type, which has no name.
-struct GoField {
-    name: Option<AstNodeId>,
-    type_: AstNodeId,
-    tag: Option<AstNodeId>,
-}
-
-/// The names, the type and the tag of a field declaration.
-fn go_field(ast: &NormalizedAst, field: AstNodeId) -> (&[AstNodeId], Option<GoField>) {
-    let mut kids = ast.child_ids(field);
-    let is_string =
-        |&id: &AstNodeId| ast.node(id).detail == AstNodeDetail::Literal(LiteralKind::String);
-    let tag = kids
-        .last()
-        .copied()
-        .filter(|id| kids.len() > 1 && is_string(id));
-    kids = &kids[..kids.len() - usize::from(tag.is_some())];
-    match kids.split_last() {
-        Some((&type_, names)) => (
-            names,
-            Some(GoField {
-                name: None,
-                type_,
-                tag,
-            }),
-        ),
-        None => (&[], None),
-    }
-}
-
-/// What the fields of a list are matched as: each name, and each embedded field.
-fn go_field_entries(ast: &NormalizedAst, list: AstNodeId) -> Vec<AstNodeId> {
-    let mut out = Vec::new();
-    for &field in ast.child_ids(list) {
-        match go_field(ast, field).0 {
-            [] => out.push(field),
-            names => out.extend_from_slice(names),
-        }
-    }
-    out
-}
-
-fn go_field_entry(ast: &NormalizedAst, id: AstNodeId) -> Option<GoField> {
-    let parent = ast.node(id).parent?;
-    if is_go_field_list(ast, parent) {
-        let (names, field) = go_field(ast, id);
-        return field.filter(|_| names.is_empty());
-    }
-    if !is_go_field_list(ast, ast.node(parent).parent?) {
-        return None;
-    }
-    let (names, field) = go_field(ast, parent);
-    let name = names.contains(&id).then_some(id)?;
-    field.map(|field| GoField {
-        name: Some(name),
-        ..field
-    })
 }
 
 /// A prototype also matches a member function declared in a class, unless it is pure virtual.

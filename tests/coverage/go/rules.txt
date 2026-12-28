@@ -2308,7 +2308,7 @@ pattern: |
 --- a.go
 package m
 
-type a struct { //~ report
+type a struct { //~ report, gap no-issue: two fields of the rule cannot both be names of one line
 	x, y int
 }
 
