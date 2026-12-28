@@ -400,10 +400,9 @@ pub struct FunctionCfg {
     /// `f(&p)` after `p := &x`. A function that [writes through both](Self::written_deeper) changes
     /// that.
     pub pointees: FxHashMap<IlNodeId, SecondNames>,
-    /// Of the calls that have a [full name](Self::full_name), by their callees, those known to
-    /// pass no second value that could be written to or handed to: at most one of what is
-    /// written there is no literal.
-    pub one_value_calls: rustc_hash::FxHashSet<AstNodeId>,
+    /// Calls that have a [full name](Self::full_name), by their callees, in which at most one of
+    /// the values written as arguments is not a literal.
+    pub one_value_calls: FxHashSet<AstNodeId>,
     /// Call arguments of Go that are an address, `&x`, or a pointer that surely has the address of
     /// something that this callable made. A call that cannot be followed may write there.
     pub address_args: FxHashSet<AstNodeId>,

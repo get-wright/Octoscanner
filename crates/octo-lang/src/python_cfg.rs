@@ -2463,9 +2463,12 @@ fn surely_imported(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
         // Sized to fit: the name is kept without what a `format!` would leave over.
         return Some([&object, ".", ast.node_text(attribute)].concat());
     }
-    let name = ast.names.of(callee).next();
-    let name = name.filter(|_| ast.names.is_sure(callee))?;
-    Some(ast.names.text(name.name))
+    // One import may give several names: where a module of the project passes it on.
+    let mut names = ast.names.of(callee);
+    let (Some(name), None) = (names.next(), names.next()) else {
+        return None;
+    };
+    ast.names.is_sure(callee).then(|| ast.names.text(name.name))
 }
 
 fn dotted_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {

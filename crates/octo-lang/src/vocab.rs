@@ -202,6 +202,17 @@ impl Reader<'_> {
             "flows",
             "fills",
         ];
+        let values = self.mapping(node, keys)?;
+        for (key, value) in keys.into_iter().zip(values) {
+            let refused = value.filter(|_| self.is_user() && FOR_SHIPPED.contains(&key));
+            if let Some(value) = refused {
+                let message = match key {
+                    "type" => "`type` is not supported yet".into(),
+                    _ => format!("`{key}` is for the shipped files only"),
+                };
+                return Err(self.error(value, message));
+            }
+        }
         let [
             package,
             of_type,
@@ -210,28 +221,12 @@ impl Reader<'_> {
             unknown_receiver,
             flows_at,
             fills_at,
-        ] = self.mapping(node, keys)?;
+        ] = values;
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
         let flows_at = flows_at.ok_or_else(|| self.missing(node, "flows"))?;
         let name = self.function_name(function)?;
-        if self.is_user() {
-            let for_shipped = [
-                ("arguments", arguments),
-                ("unknown_receiver", unknown_receiver),
-                ("fills", fills_at),
-            ];
-            for (key, written) in for_shipped {
-                if let Some(written) = written {
-                    let message = format!("`{key}` is for the shipped files only");
-                    return Err(self.error(written, message));
-                }
-            }
-            if let Some(of_type) = of_type {
-                return Err(self.error(of_type, "`type` is not supported yet"));
-            }
-            if package.is_none() {
-                return Err(self.missing(node, "package"));
-            }
+        if self.is_user() && package.is_none() {
+            return Err(self.missing(node, "package"));
         }
         let arguments = arguments.map(|node| self.arguments(node));
         let fills = fills_at.map(|node| self.fills(node));
@@ -274,9 +269,15 @@ impl Reader<'_> {
         let is_address = name.contains(char::is_whitespace)
             || name.contains('@')
             || name.contains("://")
-            || self.author == Author::User(LanguageId::Python) && name.contains('/');
-        if is_address || name.starts_with(['.', '/']) || name.ends_with(['.', '/']) {
-            return Err(self.error(node, "expected the name of a package"));
+            || name.starts_with(['.', '/'])
+            || name.ends_with(['.', '/']);
+        let is_path = self.author == Author::User(LanguageId::Python) && name.contains('/');
+        if is_address || is_path {
+            let how = match is_address {
+                true => "",
+                false => " with dots, as `os.path`",
+            };
+            return Err(self.error(node, format!("expected the name of a package{how}")));
         }
         Ok(name)
     }
