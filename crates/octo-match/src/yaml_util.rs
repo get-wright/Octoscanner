@@ -1,116 +1,49 @@
+//! What only the reader of rule files needs of a YAML file.
+
+use octo_core::yaml::{SourceIndex, as_str};
 use octo_core::{ByteSpan, YamlLocation};
 use saphyr::{MarkedYaml, Scalar, YamlData};
-use saphyr_parser::{Marker, Span};
+use saphyr_parser::Span;
 
-/// Precomputed char-index to UTF-8 byte-offset table for a YAML source string.
-pub struct SourceIndex<'a> {
-    file: &'a str,
-    source: &'a str,
-    char_to_byte: Vec<usize>,
-}
+/// Computes an accurate YAML location for a byte span inside a parsed pattern scalar,
+/// accounting for plain, single-quoted, double-quoted (with escapes), and block scalars.
+pub fn location_in_scalar(
+    index: &SourceIndex<'_>,
+    scalar_span: Span,
+    scalar_text: &str,
+    inner_span: ByteSpan,
+) -> YamlLocation {
+    let raw_start = index.byte_offset(scalar_span.start.index()) as usize;
+    let raw_end = (index.byte_offset(scalar_span.end.index()) as usize)
+        .max(raw_start)
+        .min(index.source().len());
+    let raw_slice = &index.source()[raw_start..raw_end];
 
-impl<'a> SourceIndex<'a> {
-    pub fn new(file: &'a str, source: &'a str) -> Self {
-        let mut char_to_byte = Vec::with_capacity(source.chars().count() + 1);
-        for (byte_idx, _) in source.char_indices() {
-            char_to_byte.push(byte_idx);
-        }
-        char_to_byte.push(source.len());
-        Self {
-            file,
-            source,
-            char_to_byte,
-        }
-    }
+    let target_start = (inner_span.start as usize).min(scalar_text.len());
+    let target_end = (inner_span.end as usize)
+        .min(scalar_text.len())
+        .max(target_start);
 
-    pub fn byte_offset(&self, char_index: usize) -> u32 {
-        let idx = char_index.min(self.char_to_byte.len().saturating_sub(1));
-        self.char_to_byte[idx] as u32
-    }
-
-    pub fn location_from_span(&self, span: Span) -> YamlLocation {
-        let start = self.byte_offset(span.start.index());
-        let end = self.byte_offset(span.end.index()).max(start);
-        YamlLocation::new(
-            self.file,
-            span.start.line().max(1),
-            span.start.col() + 1,
-            ByteSpan::new(start, end),
-        )
-    }
-
-    pub fn location_from_marker(&self, marker: Marker) -> YamlLocation {
-        let byte = self.byte_offset(marker.index());
-        YamlLocation::new(
-            self.file,
-            marker.line().max(1),
-            marker.col() + 1,
-            ByteSpan::new(byte, byte),
-        )
-    }
-
-    fn location_at_abs_bytes(&self, abs_start: usize, abs_end: usize) -> YamlLocation {
-        let s = abs_start.min(self.source.len());
-        let e = abs_end.min(self.source.len()).max(s);
-        let prefix = &self.source[..s];
-        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-        let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
-        let column = prefix[line_start..].chars().count() + 1;
-        YamlLocation::new(self.file, line, column, ByteSpan::new(s as u32, e as u32))
-    }
-
-    /// Computes an accurate YAML location for a byte span inside a parsed pattern scalar,
-    /// accounting for plain, single-quoted, double-quoted (with escapes), and block scalars.
-    pub fn location_in_scalar(
-        &self,
-        scalar_span: Span,
-        scalar_text: &str,
-        inner_span: ByteSpan,
-    ) -> YamlLocation {
-        let raw_start = self.byte_offset(scalar_span.start.index()) as usize;
-        let raw_end = (self.byte_offset(scalar_span.end.index()) as usize)
-            .max(raw_start)
-            .min(self.source.len());
-        let raw_slice = &self.source[raw_start..raw_end];
-
-        let target_start = (inner_span.start as usize).min(scalar_text.len());
-        let target_end = (inner_span.end as usize)
-            .min(scalar_text.len())
-            .max(target_start);
-
-        if let Some(first) = raw_slice.as_bytes().first().copied() {
-            let map = match first {
-                b'"' => map_double_quoted_scalar(raw_slice),
-                b'\'' => map_single_quoted_scalar(raw_slice),
-                b'|' | b'>' => map_block_scalar(raw_slice, raw_start, self.source),
-                _ => map_plain_scalar(raw_slice),
-            };
-            if let Some((abs_s, abs_e)) =
-                lookup_raw_range(&map, raw_start, target_start, target_end)
-            {
-                return self.location_at_abs_bytes(abs_s, abs_e);
-            }
-        }
-
-        // Fallback: search for the offending slice inside the raw scalar bytes.
-        let needle = &scalar_text[target_start..target_end];
-        if !needle.is_empty()
-            && let Some(pos) = raw_slice.find(needle)
-        {
-            return self.location_at_abs_bytes(raw_start + pos, raw_start + pos + needle.len());
-        }
-        self.location_at_abs_bytes(raw_start, raw_end)
-    }
-
-    pub fn slice_span(&self, span: Span) -> Option<String> {
-        let start = self.byte_offset(span.start.index()) as usize;
-        let end = self.byte_offset(span.end.index()) as usize;
-        if start <= end && end <= self.source.len() {
-            Some(self.source[start..end].to_string())
-        } else {
-            None
+    if let Some(first) = raw_slice.as_bytes().first().copied() {
+        let map = match first {
+            b'"' => map_double_quoted_scalar(raw_slice),
+            b'\'' => map_single_quoted_scalar(raw_slice),
+            b'|' | b'>' => map_block_scalar(raw_slice, raw_start, index.source()),
+            _ => map_plain_scalar(raw_slice),
+        };
+        if let Some((abs_s, abs_e)) = lookup_raw_range(&map, raw_start, target_start, target_end) {
+            return index.location_at_abs_bytes(abs_s, abs_e);
         }
     }
+
+    // Fallback: search for the offending slice inside the raw scalar bytes.
+    let needle = &scalar_text[target_start..target_end];
+    if !needle.is_empty()
+        && let Some(pos) = raw_slice.find(needle)
+    {
+        return index.location_at_abs_bytes(raw_start + pos, raw_start + pos + needle.len());
+    }
+    index.location_at_abs_bytes(raw_start, raw_end)
 }
 
 /// Maps decoded byte offsets in a scalar to `(raw_start, raw_end)` relative to `raw_slice`.
@@ -330,13 +263,6 @@ fn map_block_scalar(raw: &str, raw_base: usize, full_source: &str) -> Vec<(usize
 
     map.push((raw.len(), raw.len()));
     map
-}
-
-pub fn as_str<'a>(node: &'a MarkedYaml<'a>) -> Option<&'a str> {
-    match &node.data {
-        YamlData::Value(Scalar::String(s)) => Some(s.as_ref()),
-        _ => None,
-    }
 }
 
 pub fn as_bool(node: &MarkedYaml<'_>) -> Option<bool> {

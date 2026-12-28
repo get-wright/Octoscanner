@@ -14,6 +14,7 @@ pub mod program;
 pub mod report;
 pub mod rule;
 pub mod span;
+pub mod yaml;
 
 pub use ast::{
     AstNode, AstNodeDetail, AstNodeKind, ClauseKind, ContainerKind, HoleKind, JumpKind,
@@ -32,9 +33,7 @@ pub use ir::{
     RvalKind, ScopeInfo, SecondNames, SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase,
     is_result_number, without_std_prefix,
 };
-pub use library::{
-    c_function_arguments, cpp_function_arguments, may_take, only_reads, passes_more,
-};
+pub use library::{Fill, Flow, LibraryModel, Place, Vocab, Write};
 pub use names::{FullName, ImportedNames, ImportedNamesBuilder, NameId, NameUse};
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,

@@ -427,6 +427,8 @@ name = "octo-core"
 version = "0.1.0"
 dependencies = [
  "rustc-hash",
+ "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "thiserror",
@@ -439,8 +441,11 @@ dependencies = [
  "octo-core",
  "rayon",
  "rustc-hash",
+ "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
+ "thiserror",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",

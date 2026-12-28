@@ -790,6 +790,7 @@ pub struct WorkspaceEngine {
     rule_meta_by_name: BTreeMap<String, CompiledRuleMeta>,
     library_models_py: LibraryModelCatalog,
     library_models_c: LibraryModelCatalog,
+    library_models_cpp: LibraryModelCatalog,
     library_models_go: LibraryModelCatalog,
     next_file_id: u32,
     path_to_id: BTreeMap<String, FileId>,
@@ -875,7 +876,8 @@ impl WorkspaceEngine {
             compiled,
             rule_meta_by_name,
             library_models_py: LibraryModelCatalog::default_python(),
-            library_models_c: LibraryModelCatalog::default_c(),
+            library_models_c: LibraryModelCatalog::of_functions(octo_lang::vocab::c()),
+            library_models_cpp: LibraryModelCatalog::of_functions(octo_lang::vocab::cpp()),
             library_models_go: LibraryModelCatalog::default_go(),
             next_file_id: 0,
             path_to_id: BTreeMap::new(),
@@ -4101,11 +4103,16 @@ impl WorkspaceEngine {
             .collect();
         let rule_meta_by_id: FxHashMap<RuleId, &CompiledRuleMeta> =
             self.rule_meta_by_name.values().map(|m| (m.id, m)).collect();
+        let library_models = if is_cpp {
+            &self.library_models_cpp
+        } else {
+            &self.library_models_c
+        };
         let outputs = solve_bound_rules(
             self.pool.as_ref(),
             &model,
             &bound_files,
-            &self.library_models_c,
+            library_models,
             taint_limits,
         );
         if outputs.iter().any(|o| o.lost_taint_skipped) {

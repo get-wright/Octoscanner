@@ -1,11 +1,11 @@
 //! How a call's arguments bind to what it calls, shared by the solver and the lost-taint pass so
 //! that they follow the same values.
 
-use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
+use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
-    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CallTarget, CapturedVar,
-    FunctionCfg, IlNodeId, Lval, ParamRef, Rval, RvalKind, SecondNames, SelfArg, SymbolId, VarBase,
-    c_function_arguments, passes_more,
+    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
+    IlNodeId, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind, SecondNames, SelfArg, SymbolId,
+    VarBase, Write,
 };
 use std::collections::BTreeMap;
 
@@ -187,7 +187,7 @@ pub(crate) struct LibraryCalls<'a> {
     pub(crate) cfg: &'a FunctionCfg,
 }
 
-impl LibraryCalls<'_> {
+impl<'a> LibraryCalls<'a> {
     /// Whether the call `instr` may go to a known function of the project. If it may mean one, but
     /// none that fits, it counts as a call to the library function.
     fn may_go_to_project(&self, instr: IlNodeId) -> bool {
@@ -196,24 +196,16 @@ impl LibraryCalls<'_> {
         site.is_some_and(|site| !site.resolution.targets().is_empty())
     }
 
-    /// The model of the library function that `call`, the instruction `instr`, names. A function of
-    /// the project that may be called instead can leave what the buffer held, or write to it.
-    pub(crate) fn model(&self, instr: IlNodeId, call: &CallInstr) -> Option<LibraryCallModel> {
+    /// The model that says what `call`, the instruction `instr`, does.
+    pub(crate) fn model(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         // A variable that has the name of a library function is not that function.
         if self.cfg.nesting.called.contains_key(&instr) {
             return None;
         }
-        let mut model = self.models.model_for(call)?;
         // With more arguments than the library function takes, it is another one. Fewer may be
         // all that is written: a macro of a header that was not found may stand for several.
-        if let CallTarget::Direct { name, .. } = &call.callee
-            && c_function_arguments(name)
-                .any(|takes| passes_more(&takes, call.args.len(), call.packs()))
-        {
-            return None;
-        }
-        model.replaces_buffer &= !self.may_go_to_project(instr);
-        Some(model)
+        let model = self.models.model_for(call)?;
+        (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
     /// The places that `call`, the instruction `instr`, may fill because it passes their address to
@@ -251,29 +243,46 @@ impl LibraryCalls<'_> {
         places.filter(|(_, place)| is_own(place)).collect()
     }
 
-    fn written_buffer(&self, model: LibraryCallModel, arg: &Rval) -> Option<WrittenBuffer> {
+    /// The buffer that a library function writes to if it gets `arg`.
+    fn written_buffer(&self, instr: IlNodeId, write: Write, arg: &Rval) -> Option<WrittenBuffer> {
         let lval =
             extract_buffer_lval(arg).filter(|lval| !matches!(lval.base, VarBase::Temp(_)))?;
         let is_whole = |id| self.cfg.whole_args.contains(&id);
-        let replaced = model.replaces_buffer && arg.origin_ast.is_some_and(is_whole);
+        // A function of the project that may be called instead can leave what the buffer held.
+        let replaced = write == Write::Replace
+            && arg.origin_ast.is_some_and(is_whole)
+            && !self.may_go_to_project(instr);
         Some(WrittenBuffer { lval, replaced })
     }
 
-    /// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`), under
-    /// each name that it has.
-    pub(crate) fn filled_first_argument(
+    /// The buffers that `model` says `call` writes its other arguments into (`strcpy(dst, src)`),
+    /// under each name that they have, and each with where the data comes from. A write of
+    /// arguments that the call does not pass is none.
+    pub(crate) fn written_arguments(
         &self,
         instr: IlNodeId,
-        model: LibraryCallModel,
+        model: &LibraryModel,
         call: &CallInstr,
-    ) -> Vec<WrittenBuffer> {
-        let is_filled = model.mutates_arg0_from_rest && call.args.len() >= 2;
-        let buffer = is_filled.then(|| self.written_buffer(model, &call.args[0]));
-        let Some(WrittenBuffer { lval, replaced }) = buffer.flatten() else {
-            return Vec::new();
+    ) -> Vec<(Place, WrittenBuffer)> {
+        let passes = |from: Place| match from {
+            Place::Receiver => call.receiver.is_some(),
+            _ => !from.args(&call.args).is_empty(),
         };
-        let names = with_second_names(lval, self.cfg.second_names.get(&instr));
-        names.map(|lval| WrittenBuffer { lval, replaced }).collect()
+        let mut written = Vec::new();
+        for flow in model.flows.iter().flatten() {
+            if !passes(flow.from) {
+                continue;
+            }
+            for arg in flow.to.args(&call.args) {
+                let Some(buffer) = self.written_buffer(instr, flow.write, arg) else {
+                    continue;
+                };
+                let WrittenBuffer { lval, replaced } = buffer;
+                let names = with_second_names(lval, self.cfg.second_names.get(&instr));
+                written.extend(names.map(|lval| (flow.from, WrittenBuffer { lval, replaced })));
+            }
+        }
+        written
     }
 
     /// The buffers that `call`, a taint source, fills (`fgets(buf, n, f)`). A rule that names a
@@ -286,18 +295,39 @@ impl LibraryCalls<'_> {
     ) -> impl Iterator<Item = WrittenBuffer> {
         let is_variable = self.cfg.nesting.called.contains_key(&instr);
         let model = self.models.function_named(call).filter(|_| !is_variable);
-        model.into_iter().flat_map(move |mut model| {
-            model.replaces_buffer &= !self.may_go_to_project(instr);
-            let filled = model.source_out_args.select(&call.args).iter();
-            filled.filter_map(move |arg| self.written_buffer(model, arg))
+        let fills = model.into_iter().flat_map(|model| &model.fills);
+        fills.flat_map(move |fill| {
+            let filled = fill.to.args(&call.args).iter();
+            filled.filter_map(move |arg| self.written_buffer(instr, fill.write, arg))
         })
+    }
+}
+
+/// What each value that a call passes holds.
+pub(crate) struct CallValues<'a, T> {
+    pub(crate) receiver: Option<&'a T>,
+    pub(crate) args: &'a [T],
+    pub(crate) kwargs: &'a [T],
+}
+
+impl<'a, T> CallValues<'a, T> {
+    /// The values passed at `place`. Keyword arguments have no position: they are passed after all
+    /// others, so a place that goes on to the last argument has them too.
+    pub(crate) fn at(&self, place: Place) -> impl Iterator<Item = &'a T> + use<'a, T> {
+        let receiver = self.receiver.filter(|_| place == Place::Receiver);
+        let keywords: &[T] = match place {
+            Place::ArgsFrom(_) => self.kwargs,
+            Place::Receiver | Place::Arg(_) | Place::Result => &[],
+        };
+        let args = place.args(self.args);
+        receiver.into_iter().chain(args).chain(keywords)
     }
 }
 
 /// Whether `model` says what `call` does. A method that is called without a receiver is another
 /// function.
-pub(crate) fn is_modeled(model: Option<LibraryCallModel>, call: &CallInstr) -> bool {
-    model.is_some_and(|model| !model.mutates_receiver || filled_receiver(model, call).is_some())
+pub(crate) fn is_modeled(model: Option<&LibraryModel>, call: &CallInstr) -> bool {
+    model.is_some_and(|model| !model.stores_in_receiver() || filled_receiver(model, call).is_some())
 }
 
 /// The variable a passed value names, directly or behind `&`.
@@ -309,10 +339,10 @@ pub(crate) fn passed_lval(rv: &Rval) -> Option<Lval> {
     }
 }
 
-/// The receiver a modeled method stores its arguments in (`got.append(x)`).
-pub(crate) fn filled_receiver(model: LibraryCallModel, call: &CallInstr) -> Option<Lval> {
+/// The variable that is the receiver `call` stores in.
+pub(crate) fn filled_receiver(model: &LibraryModel, call: &CallInstr) -> Option<Lval> {
     model
-        .mutates_receiver
+        .stores_in_receiver()
         .then(|| call.receiver.as_ref().and_then(passed_lval))?
         .filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
 }

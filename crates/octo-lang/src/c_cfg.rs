@@ -13,12 +13,13 @@ use crate::c_family::{
 use crate::c_lower::type_property_inputs;
 use crate::c_pointers::{Seen, keep_if_uncertain};
 use crate::chain::{indexes_on_the_way, not_followed, written_through};
+use crate::vocab;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
     FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
     LoopKind, Lval, LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
-    SymbolId, SymbolInfo, TempId, Terminator, VarBase, only_reads,
+    SymbolId, SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -1739,7 +1740,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if self.ast.node(callee_id).kind == AstNodeKind::Identifier
             && !self.is_variable(name)
             && !self.functions.contains(name)
-            && only_reads(name, kids.len() - 1)
+            && vocab::only_reads(name, kids.len() - 1)
         {
             self.seen.reading_calls.insert(instr_id);
         }

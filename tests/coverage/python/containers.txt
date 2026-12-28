@@ -24,6 +24,10 @@ def main():
     f = {}
     f.setdefault("a", []).append(src())
     sink(f["a"][0]) #~ report, gap #18
+    g = {"a": src()}
+    sink(g.setdefault("a", "x")) #~ report
+    h = {"a": "k"}
+    sink(h.setdefault("b", "x"))
 
 === dict-update-and-merge
 def main():

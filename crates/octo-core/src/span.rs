@@ -247,7 +247,7 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Actionable location inside a YAML rule file (1-based line and column).
+/// Actionable location inside a YAML file, of rules or of a vocab (1-based line and column).
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct YamlLocation {
     pub file: String,
