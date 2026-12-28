@@ -15,6 +15,7 @@ use crate::LoweredFile;
 use crate::ParseLimits;
 use crate::c_context::hide_class_macros;
 use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
+use crate::name_kinds::{Names, VALUE};
 use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use octo_core::{
@@ -443,6 +444,7 @@ struct Lowerer<'t, 'h, 's, 'l> {
     limits: &'l ParseLimits<'l>,
     module_spans: &'t [ByteSpan],
     incomplete: Vec<IncompleteSiteKey>,
+    names: Names,
     saw_syntax_error: bool,
     node_budget_exceeded: bool,
     cancelled: bool,
@@ -469,6 +471,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             limits,
             module_spans: &[],
             incomplete: Vec::new(),
+            names: Names::default(),
             saw_syntax_error: false,
             node_budget_exceeded: false,
             cancelled: false,
@@ -549,6 +552,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
+        node.is_value = self.names.of(span);
         self.nodes.push(node);
         id
     }
@@ -628,7 +632,11 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                 return self.lower_value(parts[0], parent, depth, out);
             }
             Some(value) => value,
-            None => return self.lower_current(&mut node.walk(), parent, depth, out),
+            None => {
+                // The grammar takes it for a type.
+                self.names.note(node, VALUE);
+                return self.lower_current(&mut node.walk(), parent, depth, out);
+            }
         };
         let span = node_span(node);
         if self.check_abort(span) || !self.has_node_budget(span) {
@@ -720,6 +728,8 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         if kind_str == "comment" || (!node.is_named() && !is_hole_token) {
             return;
         }
+        // Before the children, so that an outer node is noted first.
+        self.names.note_c(node, kind_str);
 
         // Check pattern hole substitution before ordinary identifier lowering.
         if let Some(hm) = self.hole_map
@@ -1115,6 +1125,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             AstNodeKind::Identifier | AstNodeKind::Literal | AstNodeKind::Operator
         ) {
             let id = self.push_node(ast_kind, span, Some(parent), detail);
+            self.nodes[id.0 as usize].is_value = self.names.of_leaf(span, kind_str);
             out.push(id);
             return;
         }
@@ -1211,7 +1222,9 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                     );
                     out.push(id);
                 } else {
+                    let outer = self.names.enter_c(node);
                     self.lower_current(cursor, parent, depth, out);
+                    self.names.scope = outer;
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -1264,6 +1277,8 @@ fn lower_tree(
     let root_span = node_span(root);
     let root_id = lowerer.push_node(AstNodeKind::Module, root_span, None, AstNodeDetail::None);
 
+    // The root is an error itself where the file as a whole could not be read.
+    lowerer.names.scope.lost = root.is_error();
     let mut cursor = root.walk();
     let mut kids = Vec::new();
     lowerer.lower_children(&mut cursor, root_id, 1, &mut kids);

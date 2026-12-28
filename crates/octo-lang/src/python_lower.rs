@@ -1,3 +1,4 @@
+use crate::name_kinds::Names;
 use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use crate::{IncludeFacts, LoweredFile, ParseLimits};
@@ -103,6 +104,7 @@ struct Lowerer<'h, 'l> {
     hole_map: Option<&'h FxHashMap<ByteSpan, (u32, HoleKind)>>,
     limits: &'l ParseLimits<'l>,
     incomplete: Vec<IncompleteSiteKey>,
+    names: Names,
     saw_syntax_error: bool,
     node_budget_exceeded: bool,
     cancelled: bool,
@@ -124,6 +126,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             hole_map,
             limits,
             incomplete: Vec::new(),
+            names: Names::default(),
             saw_syntax_error: false,
             node_budget_exceeded: false,
             cancelled: false,
@@ -195,6 +198,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
+        node.is_value = self.names.of(span);
         self.nodes.push(node);
         id
     }
@@ -294,6 +298,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         if matches!(kind_str, "comment" | "line_continuation") || !node.is_named() {
             return;
         }
+        self.names.note_python(node, kind_str);
 
         // Check pattern hole substitution before standard identifier lowering.
         if kind_str == "identifier"

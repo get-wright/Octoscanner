@@ -9,8 +9,9 @@ use crate::semantics::{
     Gap, Shape, Step, align, align_loose, details_agree, drop_shorter_sinks, has_statement_gap,
     hole_names, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
     is_placeholder, is_searched, keywords_allow, literal_nodes_match, match_span,
-    matched_declarator, metavariable_target, shorter_chains, sources_taken, statement_alternatives,
-    string_content_matches, wildcard_container_matches, written_around_children,
+    matched_declarator, may_start_at, metavariable_target, shorter_chains, sources_taken,
+    statement_alternatives, string_content_matches, wildcard_container_matches,
+    written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -335,7 +336,9 @@ impl<'a> RuleMatcher<'a> {
                     break;
                 }
                 let src_id = AstNodeId(idx as u32);
-                if !is_searched(self.ast, src_id) {
+                if !is_searched(self.ast, src_id)
+                    || !may_start_at(&pat.ast, pat_target, self.ast, src_id)
+                {
                     continue;
                 }
                 let envs = self.match_node(pat, pat_target, src_id, &empty_env);

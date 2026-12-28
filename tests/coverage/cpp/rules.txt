@@ -1252,3 +1252,265 @@ void f(int *t, int w) {
     sink(1, t[i] ? 1 : 2);
     sink(1, ({ t[i] || (w = 1); })); //~ report, gap no-issue: a statement expression is not followed to its value
 }
+
+=== rule-name-of-a-template
+--- rule
+pattern: load
+--- a.cc
+void f() {
+    auto x = load<int>(); //~ report
+    load<int>(); //~ report
+    loader<int>();
+}
+
+=== rule-name-where-it-is-a-value
+--- rule
+pattern: argv
+--- a.cc
+template <int N = argv> void t() {} //~ report
+void g(int x = argv) {} //~ report
+void g2(int x = (argv)) {} //~ report
+struct I { I() : x(argv) {} }; //~ report
+struct L { int argv = 1; }; //~ report
+struct M { int argv{1}; }; //~ report
+class N { int x = argv; }; //~ report
+struct P2 { void (*argv)(int) = nullptr; }; //~ report
+TEST_F(Suite, argv) {} //~ report
+void f() {
+    auto argv = 1; //~ report
+    int argv{1}; //~ report
+    Z argv(1); //~ report
+    Z argv(x); //~ report
+    int *argv{nullptr}; //~ report
+    Z argv{}; //~ report
+    Z z(argv); //~ report
+    auto y = argv<int>(); //~ report
+    auto [argv, b] = x; //~ report
+    auto &[c, argv] = x; //~ report
+    [x = argv]() {}; //~ report
+    [=]() { return argv; }; //~ report
+    for (auto argv : x) {} //~ report
+    for (int &argv : x) {} //~ report
+    for (x : argv) {} //~ report
+    if (auto argv = g(); argv) {} //~ report
+    delete argv; //~ report
+    new int[argv]; //~ report
+    new (argv) int; //~ report
+    throw argv; //~ report
+    x = argv(1); //~ report
+    while (T *argv = next()) {} //~ report
+    if (auto argv = g() - h) [[likely]] {} //~ report
+    switch (int argv = g()) {} //~ report
+    (x.*argv)(); //~ report
+    y = x->*argv; //~ report
+    static_assert(argv, "x"); //~ report
+    auto [c, d](argv); //~ report
+    new T *[argv]; //~ report
+    static_cast<int>(argv); //~ report
+    Widget w(a * argv); //~ report
+    Widget w2(a & argv); //~ report
+    T x [[maybe_unused]](argv); //~ report
+    foreach (const T &x2, argv) {} //~ report
+    // A name and `*`, `&` or `&&` can begin a product.
+    std::vector<int> x3(argv * dims[1]); //~ report
+    T x4(a * *argv); //~ report
+    T x5(a & argv[0]); //~ report
+    T x6(a && argv()); //~ report
+    T x7(a * argv[0], b); //~ report
+    T x8(a * f(argv)); //~ report
+    T x9(argv * sizeof(b)); //~ report
+    T x10(argv...); //~ report
+    T x11(ns::v * argv); //~ report
+    // `int(b)` can be a cast.
+    std::string x12(argv, size_t(n)); //~ report
+    T x13(b, int(argv)); //~ report
+    T x14(argv, unsigned(f(b[0])), 3); //~ report
+    // With a value: in a condition, with attributes, built by a constructor.
+    if (T *t = argv) {} //~ report
+    while (T t = argv) {} //~ report
+    switch (int t = argv) {} //~ report
+    int argv [[maybe_unused]] = 1; //~ report
+    int argv __attribute__((unused)) = 1; //~ report
+    int argv __asm__("x") = 1; //~ report
+    for (int argv [[maybe_unused]] : x) {} //~ report
+    int y(argv); //~ report
+    auto z2(argv); //~ report
+    T *p(argv); //~ report
+    T &r(argv); //~ report
+#ifdef X
+    T u(argv); //~ report
+#endif
+    switch (k) {
+    case 1:
+        T w(argv); //~ report
+        break;
+    }
+l:
+    T q(argv); //~ report
+    new T[argv][2]; //~ report
+    grid[argv, 0]; //~ report
+    x = ::argv; //~ report
+    x = ns::argv; //~ report
+    g(ns::argv); //~ report
+    x = /* c */ argv; //~ report
+    x = // c
+        argv; //~ report
+    x = \
+        argv; //~ report
+    goto *argv; //~ report
+    if (a)
+        g();
+#if Y
+    else if (b())
+        h();
+#endif
+    else
+        std::advance(first, argv); //~ report
+}
+
+=== rule-name-where-it-is-no-value
+--- rule
+pattern: argv
+--- a.cc
+// Namespaces and types.
+namespace argv { int x; }
+namespace b = argv;
+using argv = int;
+class argv {};
+class D1 : public argv {};
+class D2 : argv {};
+enum class argv { A };
+enum E { argv };
+enum F { aa, argv };
+union argv u;
+union argv { int a; };
+enum argv e;
+class argv *p;
+class argv;
+using argv::m;
+typename argv::x y;
+extern "C" { argv q; }
+template class argv<int>;
+using A = argv;
+struct F { friend class argv; };
+// Template parameters.
+template <class... argv> struct P {};
+template <class, class argv = int> struct Q {};
+template <typename T, typename argv> void t3() {}
+template void b<argv>::append(int);
+template <typename argv> void t1() {}
+template <class argv> struct S1 {};
+template <int argv> void t2() {}
+// Declared without a value.
+int *const argv2 = 0, *const argv;
+static const enum argv e2 = 0;
+struct G { int argv; G() : argv(1) {} };
+struct H { H() : argv{1} {} };
+struct L { static int argv; };
+// Functions, prototypes and parameters.
+struct V { virtual void argv() = 0; };
+struct W { W(T *argv) {} W(T *argv, int n) {} };
+W::W(T *argv) {}
+K::K(argv *p, int n) {}
+void g8(argv) {}
+Z t(argv);
+struct T2 { operator argv() const; };
+struct K { ~argv(); argv(); operator argv(); };
+void argv() {}
+void C::argv() {}
+void argv::m() {}
+void g1(int &argv) {}
+void g2(int argv = 1) {}
+void g3(int... argv) {}
+void g5() { for (argv x : y) {} }
+auto g4() -> argv;
+// A namespace in front of a name.
+argv::x y1;
+x::argv y2;
+int y3 = argv::x;
+int y4 = x::argv; //~ report
+void f() {
+    Z argv;
+    argv a(1);
+    T argv();
+    int argv(int);
+    void consume(T *argv, int);
+    T g9(argv, const T &b);
+    T g10(T argv);
+    [](int argv) {};
+    // Members.
+    x.argv();
+    x->argv();
+    x::argv(); //~ report
+    // Types.
+    x = (const argv *)y;
+    const argv &r = y;
+    x = sizeof(const argv);
+    new argv;
+    new argv();
+    new argv{1};
+    x = argv{1};
+    try {} catch (E argv) {}
+    try {} catch (argv &e) {}
+    // Labels.
+    goto argv;
+argv:
+    return;
+}
+
+=== rule-name-in-and-around-code-that-the-parser-cannot-place
+--- rule
+pattern: argv
+--- a.cc
+void f(void) {
+    g(1 2);
+    x.argv = 1;
+    int argv;
+}
+#ifdef X
+h(1 2);
+struct S { int argv; };
+typedef int argv;
+void k(int argv) {}
+#endif
+
+=== rule-name-in-an-error-between-declarations
+--- rule
+pattern: argv
+--- a.cc
+int q;
+) f(argv y); //~ report
+int r;
+
+=== rule-name-in-a-broken-condition-of-the-preprocessor
+--- rule
+pattern: argv
+--- a.cc
+#if X
+  g(a,
+#ifdef Y
+  argv //~ report
+#endif
+  );
+#endif
+
+=== rule-name-with-a-value-in-a-condition-as-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: argv
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void f(char **argv) {
+    if (char **t = argv) { sink(t); } //~ report
+    while (char **u = argv) { sink(u); } //~ report
+}
+
+=== rule-string-where-it-is-a-value
+--- rule
+pattern: '"a"'
+--- a.cc
+#include "a"
+std::string z{"a"}; //~ report
+struct S { S() : m("a") {} }; //~ report

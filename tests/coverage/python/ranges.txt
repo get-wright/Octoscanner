@@ -397,7 +397,7 @@ patterns:
       def $F(..., $P, ...):
           ...
 --- a.py
-def f(a, b): #~ clean, gap no-issue: a bare metavariable matches the name of a parameter
+def f(a, b):
     g(a) #~ report
     return b #~ report
 

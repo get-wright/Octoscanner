@@ -3,6 +3,7 @@
 //!
 //! All `tree-sitter` types and grammar node kinds stay strictly private here (ADR 0004).
 
+use crate::name_kinds::Names;
 use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use crate::{IncludeFacts, LoweredFile, ParseLimits};
@@ -117,6 +118,7 @@ struct Lowerer<'h, 'l> {
     hole_map: Option<&'h FxHashMap<ByteSpan, (u32, HoleKind)>>,
     limits: &'l ParseLimits<'l>,
     incomplete: Vec<IncompleteSiteKey>,
+    names: Names,
     saw_syntax_error: bool,
     node_budget_exceeded: bool,
     cancelled: bool,
@@ -140,6 +142,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             hole_map,
             limits,
             incomplete: Vec::new(),
+            names: Names::default(),
             saw_syntax_error: false,
             node_budget_exceeded: false,
             cancelled: false,
@@ -211,6 +214,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         let id = AstNodeId(self.nodes.len() as u32);
         let mut node = AstNode::new(kind, span, parent, 0, 0);
         node.detail = detail;
+        node.is_value = self.names.of(span);
         self.nodes.push(node);
         id
     }
@@ -252,7 +256,20 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         ));
     }
 
+    /// Lowers the node at `cursor`, and takes back what it says of the names in it.
     fn lower_current(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        parent: AstNodeId,
+        depth: u32,
+        out: &mut Vec<AstNodeId>,
+    ) {
+        let outer = self.names.scope;
+        self.lower_node(cursor, parent, depth, out);
+        self.names.scope = outer;
+    }
+
+    fn lower_node(
         &mut self,
         cursor: &mut TreeCursor<'_>,
         parent: AstNodeId,
@@ -314,6 +331,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         if kind_str == "comment" || kind_str == "empty_statement" || !node.is_named() {
             return;
         }
+        self.names.note_go(node, kind_str, self.source);
 
         // Check pattern hole substitution before standard identifier lowering.
         if matches!(
@@ -567,7 +585,11 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                     }
                     let field = cursor.field_name();
                     if field == Some("type") && cursor.node().kind() == "generic_type" {
+                        // `a[i.x](y)` is read as a conversion to a type with type arguments.
+                        let outer = self.names.scope;
+                        self.names.scope.types_are_values = true;
                         self.lower_children(cursor, id, depth + 1, &mut kids);
+                        self.names.scope = outer;
                     } else {
                         self.lower_current(cursor, id, depth + 1, &mut kids);
                     }
@@ -693,6 +715,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             }
             if matches!(ast_kind, AstNodeKind::Identifier | AstNodeKind::Literal) {
                 let id = self.push_node(ast_kind, span, Some(parent), detail);
+                self.nodes[id.0 as usize].is_value = self.names.of_leaf(span, kind_str);
                 out.push(id);
                 return;
             }

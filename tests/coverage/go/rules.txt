@@ -2570,3 +2570,421 @@ var a = load() //~ report, gap #210
 func f() {
 	sink(a)
 }
+
+=== rule-name-where-it-is-a-value
+--- rule
+pattern: argv
+--- a.go
+package p
+
+type T struct{ k, x int }
+
+func assigned() {
+	argv := 1       //~ report
+	argv = 2        //~ report
+	argv += 1       //~ report
+	argv++          //~ report
+	_ = argv + 1    //~ report
+	g(argv)         //~ report
+	_ = []int{argv} //~ report
+}
+
+func called(argv func()) {
+	argv() //~ report
+}
+
+func indexed(argv []int) {
+	_ = argv[0]  //~ report
+	_ = argv[1:] //~ report
+}
+
+func dereferenced(argv *int) {
+	_ = *argv //~ report
+}
+
+func selected(argv T) {
+	_ = argv.x //~ report
+}
+
+func sent(ch chan int, argv int) {
+	ch <- argv //~ report
+}
+
+func declared() {
+	var argv = 1 //~ report
+	_ = argv     //~ report
+}
+
+func constant() {
+	const argv = 1 //~ report
+}
+
+func switched(x any) {
+	switch argv := x.(type) { //~ report
+	default:
+		_ = argv //~ report
+	}
+}
+
+func cased(x, argv int) {
+	switch x {
+	case argv: //~ report
+	}
+}
+
+func ranged(x []int) {
+	for argv := range x { //~ report
+		_ = argv //~ report
+	}
+	var argv int
+	for _, argv = range x { //~ report
+	}
+	_ = argv //~ report
+}
+
+func looped(argv bool) {
+	for i := 0; argv; i++ { //~ report
+	}
+}
+
+func indexedTwice(m map[int]map[int]int, fs map[int]func(int), argv T) {
+	m[argv.x][argv.k] = 1 //~ report
+	fs[argv.x](1)         //~ report
+}
+
+func entries(argv int) {
+	_ = []int{1: argv} //~ report
+	_ = T{k: argv}     //~ report
+}
+
+func asserted(argv any) int {
+	return argv.(int) //~ report
+}
+
+func sized(x []int) {
+	const argv = 4         //~ report
+	var _ [argv]byte       //~ report
+	_ = U{argv}            //~ report
+	_ = []T{{argv, 1}}     //~ report
+}
+
+func indexedThrough(x U) {
+	argv[x.a][x.b] = 1 //~ report
+	_ = argv[x.a][x.b] //~ report
+}
+
+func indexedThree(x U) {
+	x.a[x.b][argv.x][x.c](1) //~ report
+	argv[int, string](1) //~ report
+}
+
+func copied(argv *int) {
+	_ = new(*argv) //~ report
+}
+
+func nested(argv int) {
+	_ = map[string]map[string]int{"a": {argv: 1}} //~ report
+	_ = []map[string]string{{argv: "1"}}          //~ report
+	_ = [][2]int{{argv: 1}}                       //~ report
+	_ = []*[2]int{{argv: 1}}                      //~ report
+}
+
+func keysOfAnotherPackage(argv string) {
+	_ = http.Header{argv: nil}    //~ report
+	_ = model.LabelSet{argv: "x"} //~ report
+	_ = &pkg.T[int]{argv: 1}      //~ report
+	_ = []*pkg.T{{argv: 1}}       //~ report
+}
+
+func behindAComment(argv int, fs []func(int)) {
+	var v = /* c */ argv //~ report
+	_ = T{k: /* c */ argv} //~ report
+	fs[*argv](1) //~ report
+}
+
+=== rule-name-in-the-argument-of-new
+--- rule
+pattern: argv
+--- a.go
+package p
+
+func f0() {
+	_ = new(f(argv)) //~ report
+}
+
+func f1() {
+	_ = new(string(argv)) //~ report
+}
+
+func f2() {
+	_ = new(argv + 1) //~ report
+}
+
+func f3() {
+	_ = new(&argv) //~ report
+}
+
+func f4() {
+	_ = new(argv[0]) //~ report
+}
+
+func f5() {
+	_ = new(argv()) //~ report
+}
+
+func f6() {
+	_ = new(argv) //~ report
+}
+
+func f7() {
+	_ = new(*argv) //~ report
+}
+
+func f9() {
+	_ = new(func() int { return argv }()) //~ report
+}
+
+=== rule-upper-case-key-of-another-package
+--- rule
+pattern: Argv
+--- a.go
+package p
+
+var a = T{Argv: 1}
+var b = pkg.T{Argv: 1}
+var c = []pkg.T{{Argv: 1}}
+var d = map[string]int{Argv: 1} //~ report
+
+=== rule-name-of-a-type
+--- rule
+pattern: argv
+--- a.go
+package p
+
+type argv struct{}
+
+type T3 struct{ x argv }
+type T5 = argv
+type T6 argv
+type T7 []argv
+type T8 map[argv]argv
+type I1 interface {
+	argv()
+}
+// Embedded types, constraints and type arguments.
+type T9 struct{ argv }
+type T10 struct {
+	argv `yaml:",inline"`
+}
+type I2 interface {
+	argv
+}
+func h[T argv]()  {}
+var z = G[argv]{}
+var y = []argv(nil)
+
+func f(x any) {
+	_ = x.(argv)
+	_ = x.(*argv)
+	_ = argv{}
+	_ = []argv{}
+	_ = map[argv]int{}
+	_ = make(chan argv)
+	var y argv
+	_ = y
+	_ = func() argv { return y }
+	switch x.(type) {
+	case argv:
+	}
+}
+
+func g() argv { return T5{} }
+
+=== rule-name-of-a-member
+--- rule
+pattern: argv
+--- a.go
+package argv
+
+type T1 struct{ argv int }
+type T2 struct{ a, argv int }
+type U struct{}
+
+func (U) argv() {}
+
+func f(x T1, u U, argv string) {
+	_ = x.argv
+	u.argv()
+	_ = T1{argv: 1}
+	_ = struct{ argv int }{1}
+	_ = []T1{{argv: 1}}
+	_ = []*T1{{argv: 1}}
+	_ = map[string]T1{"a": {argv: 1}}
+	_ = []struct{ argv int }{{argv: 1}}
+}
+
+func g(argv string) {
+	_ = map[string]int{argv: 1} //~ report
+}
+
+=== rule-name-that-is-declared-without-a-value
+--- rule
+pattern: argv
+--- a.go
+package p
+
+var argv, b int
+
+type T struct{}
+
+func (argv T) m()      {}
+func (t T) argv()      {}
+func g1(argv int)      {}
+func g2(argv, b int)   {}
+func g3(argv ...int)   {}
+func g4() (argv int)   { return }
+func g5[argv any]()    {}
+func g6(f func(argv int)) {}
+
+func f() {
+	var argv int
+	_ = func(argv int) {}
+	_ = argv //~ report
+	goto argv
+argv:
+	for {
+		break argv
+		continue argv
+	}
+}
+
+=== rule-name-of-a-function
+--- rule
+pattern: argv
+--- a.go
+package p
+
+func argv() {}
+
+=== rule-name-of-an-import
+--- rule
+pattern: argv
+--- a.go
+package argv
+
+import argv "strings"
+
+var _ = argv.ToUpper //~ report
+
+=== rule-name-that-a-declaration-gives-a-value
+--- rule
+pattern: argv
+--- a.go
+package p
+
+var argv = 1 //~ report
+
+var b, c = f(), 2
+
+func f() int {
+	var d, argv = 1, 2 //~ report
+	_ = d + argv       //~ report
+	return 0
+}
+
+func g() {
+	const argv = 1 //~ report
+}
+
+=== rule-string-where-it-is-a-value
+--- rule
+pattern: '"a"'
+--- a.go
+package p
+
+import _ "a"
+import z "a"
+import (
+	y "a"
+)
+
+var v = "a" //~ report
+
+type T struct {
+	x int "a" //~ report
+}
+
+func f(x map[string]int) string {
+	g("a", z.F, y.F)           //~ report
+	_ = x["a"]                 //~ report
+	_ = map[string]int{"a": 1} //~ report
+	return "a"                 //~ report
+}
+
+=== rule-metavariable-and-the-key-of-a-struct
+--- rule
+patterns:
+- pattern: $X
+- metavariable-regex:
+    metavariable: $X
+    regex: ^argv$
+--- a.go
+package p
+
+var a = T{argv: 1}
+var b = N{argv: 1}
+var c = []T{{argv: 1}}
+var d = map[string]int{argv: 1} //~ report
+
+func f[T argv]() {}
+
+=== rule-composite-key-is-a-value
+--- rule
+patterns:
+- pattern: $X
+- metavariable-regex:
+    metavariable: $X
+    regex: '^\{1\}$'
+--- a.go
+package p
+
+var m = map[K]int{
+	{1}: 2, //~ report
+}
+
+=== rule-type-braces-and-parameter-are-no-values
+--- rule
+patterns:
+- pattern: $X
+- metavariable-regex:
+    metavariable: $X
+    regex: '^(\[\]int|\{1\}|argv int)$'
+--- a.go
+package p
+
+func f(argv int) {
+	_ = []int{1}
+	_ = [][]int{{1}} //~ report
+}
+
+=== rule-name-within-a-type-expression
+--- rule
+pattern: argv
+--- a.go
+package p
+
+import "unsafe"
+
+var b [3]argv
+
+type S struct {
+	x argv.T
+	y []argv.T
+}
+
+func g[T any](p unsafe.Pointer) {}
+
+func h(p unsafe.Pointer) {
+	_ = (*struct{ argv int })(p)
+	g[struct{ argv, b int }](p)
+}
