@@ -848,12 +848,13 @@ fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
         return true;
     };
     if is_member_key(ast, id) || is_member_key(ast, parent) {
-        // Go's `"a": 1` is a map entry. The names in `T{a: 1}` and `.a = 1` are members.
+        // Go's `"a": 1` and `{1}: 2` are map entries. The names in `T{a: 1}` and `.a = 1` are members.
         let written = ast
             .child_ids(id)
             .first()
             .map_or(kind, |&c| ast.node(c).kind);
-        return ast.language == LanguageId::Go && written == Literal;
+        return ast.language == LanguageId::Go
+            && (written == Literal || detail_is(ast, id, ContainerKind::List));
     }
     let first = ast.child_ids(parent).first() == Some(&id);
     let declared = kind == Identifier || is_declarator(ast, id);

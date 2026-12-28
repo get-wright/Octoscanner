@@ -2823,3 +2823,17 @@ func f(x map[string]int) string {
 	_ = map[string]int{"a": 1} //~ report
 	return "a"                 //~ report
 }
+
+=== rule-composite-key-is-a-value
+--- rule
+patterns:
+- pattern: $X
+- metavariable-regex:
+    metavariable: $X
+    regex: '^\{1\}$'
+--- a.go
+package p
+
+var m = map[K]int{
+	{1}: 2, //~ report
+}
