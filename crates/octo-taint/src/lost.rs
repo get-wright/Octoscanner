@@ -335,7 +335,7 @@ impl<'a> LostTaintPass<'a> {
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
                     let library = LibraryCalls {
                         vocab: self.library_models,
-                        call_graph: &model.call_graph,
+                        model,
                         cfg,
                     };
                     let mut function = Function {
@@ -973,7 +973,8 @@ impl Function<'_> {
                             );
                         if let Some(code) = unresolved
                             && !on_literal
-                            && (result_model.is_none() || is_unfit)
+                            && (result_model.is_none_or(|model| !model.explains(self.cfg, call))
+                                || is_unfit)
                             && !is_covered()
                         {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);

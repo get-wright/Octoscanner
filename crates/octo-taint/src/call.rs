@@ -2,8 +2,8 @@
 //! that they follow the same values.
 
 use octo_core::{
-    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CallTarget, CapturedVar,
-    FunctionCfg, IlNodeId, ImportedReceiver, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind,
+    CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CallTarget, CapturedVar, FunctionCfg,
+    IlNodeId, ImportedReceiver, LibraryModel, Lval, ParamRef, Place, ProgramModel, Rval, RvalKind,
     SecondNames, SelfArg, SymbolId, VarBase, Vocab, Write,
 };
 use std::collections::BTreeMap;
@@ -182,7 +182,7 @@ fn with_second_names(place: Lval, names: Option<&SecondNames>) -> impl Iterator<
 /// the names of library functions, so the name of a call alone does not tell.
 pub(crate) struct LibraryCalls<'a> {
     pub(crate) vocab: &'a Vocab,
-    pub(crate) call_graph: &'a CallGraph,
+    pub(crate) model: &'a ProgramModel,
     pub(crate) cfg: &'a FunctionCfg,
 }
 
@@ -191,7 +191,7 @@ impl<'a> LibraryCalls<'a> {
     /// none that fits, it counts as a call to the library function.
     fn may_go_to_project(&self, instr: IlNodeId) -> bool {
         let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
-        let site = self.call_graph.site(&key);
+        let site = self.model.call_graph.site(&key);
         site.is_some_and(|site| !site.resolution.targets().is_empty())
     }
 
@@ -205,7 +205,7 @@ impl<'a> LibraryCalls<'a> {
         if self.cfg.nesting.called.contains_key(&instr) {
             return None;
         }
-        if let Some(model) = self.of_full_name(instr, call) {
+        if let Some(model) = self.described(instr, call) {
             return Some(model);
         }
         // A function in a module has nothing to do with the method of that name.
@@ -220,11 +220,14 @@ impl<'a> LibraryCalls<'a> {
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
-    /// The entry that is found by the full name of what `call` calls.
-    fn of_full_name(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
-        // Source in the scan wins over an entry, also where the call only may go to it.
-        let model = self.vocab.of_full_name(self.cfg, call);
-        model.filter(|_| !self.may_go_to_project(instr))
+    /// The entry of the library function that `call` surely calls, found by its full name.
+    fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
+        // Source in the scan wins over an entry: that of its package, and what the call may go to.
+        let (package, _) = self.cfg.full_name(call)?;
+        if self.model.own_packages.holds(package) || self.may_go_to_project(instr) {
+            return None;
+        }
+        self.vocab.of_full_name(self.cfg, call)
     }
 
     /// The model that says what `call` returns, out of `model`, the one that says what it does.
@@ -236,9 +239,10 @@ impl<'a> LibraryCalls<'a> {
         call: &CallInstr,
         model: Option<&'a LibraryModel>,
     ) -> Option<&'a LibraryModel> {
-        let is_guessed = self.cfg.imported_receivers.contains_key(&instr)
-            && self.of_full_name(instr, call).is_none();
-        model.filter(|_| !is_guessed)
+        match self.cfg.imported_receivers.get(&instr) {
+            None => model,
+            Some(_) => self.described(instr, call),
+        }
     }
 
     /// The entry for what `call` names: that of a method if it has a receiver, or else that of a
@@ -258,6 +262,7 @@ impl<'a> LibraryCalls<'a> {
     pub(crate) fn exposed_places(&self, instr: IlNodeId, call: &CallInstr) -> Vec<(usize, Lval)> {
         let cfg = self.cfg;
         let site = self
+            .model
             .call_graph
             .site(&CallSiteKey::new(cfg.file, cfg.callable, instr));
         let is_followed = site.is_some_and(|site| {
@@ -408,7 +413,10 @@ impl<'a, T> CallValues<'a, T> {
 
 /// Whether `model` says what `call` does, and the variable that it stores in is known.
 pub(crate) fn is_modeled(model: Option<&LibraryModel>, call: &CallInstr) -> bool {
-    model.is_some_and(|model| !model.stores_in_receiver() || filled_receiver(model, call).is_some())
+    model.is_some_and(|model| {
+        !model.is_about_result
+            && (!model.stores_in_receiver() || filled_receiver(model, call).is_some())
+    })
 }
 
 /// The variable a passed value names, directly or behind `&`.

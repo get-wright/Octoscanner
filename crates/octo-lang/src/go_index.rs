@@ -934,8 +934,9 @@ pub struct GoCallHint {
     /// When `callee_name` is `pkg.Func` or `recv.Method`, holds `(prefix, member)`.
     pub receiver_expr: Option<String>,
     pub member_name: Option<String>,
-    /// An entry of the vocab says what it does, so it is no call that could not be resolved.
-    pub is_described: bool,
+    /// The package of an entry of the vocab that says all the call does. See
+    /// [`Vocab::explaining_package`].
+    pub explained_by: Option<Box<str>>,
 }
 
 /// Callable summary extracted from one Go file.
@@ -1187,17 +1188,29 @@ fn file_imports(ast: &NormalizedAst) -> Vec<GoImport> {
     imports
 }
 
-/// The path of each package `ast` imports, by the name it is used under.
+/// The path of each package `ast` imports, by the name it is used under. A name that is written
+/// wins over one that is guessed from a path, and two guesses of one name say nothing.
 pub(crate) fn named_imports(ast: &NormalizedAst) -> FxHashMap<String, String> {
-    let named = file_imports(ast).into_iter().filter_map(|import| {
-        let name = match import.alias {
-            GoImportAlias::Named(name) => name,
-            GoImportAlias::Default => default_import_qualifier(&import.path),
-            GoImportAlias::Dot | GoImportAlias::Blank => return None,
-        };
-        Some((name, import.path))
-    });
-    named.collect()
+    let (mut written, mut guessed) = (FxHashMap::default(), FxHashMap::default());
+    for import in file_imports(ast) {
+        match import.alias {
+            GoImportAlias::Named(name) => {
+                written.insert(name, import.path);
+            }
+            GoImportAlias::Default => {
+                let name = default_import_qualifier(&import.path);
+                let path = (!guessed.contains_key(&name)).then_some(import.path);
+                guessed.insert(name, path);
+            }
+            GoImportAlias::Dot | GoImportAlias::Blank => {}
+        }
+    }
+    let guessed = guessed.into_iter();
+    let mut named: FxHashMap<_, _> = guessed
+        .filter_map(|(name, path)| Some((name, path?)))
+        .collect();
+    named.extend(written);
+    named
 }
 
 fn unquote_go_string(s: &str) -> String {
@@ -1908,7 +1921,7 @@ fn extract_go_cfg_calls(
                         is_fire_and_forget,
                         receiver_expr,
                         member_name,
-                        is_described: vocab.of_full_name(cfg, call).is_some(),
+                        explained_by: vocab.explaining_package(cfg, call),
                     });
                 }
                 CallTarget::Dynamic(_) => {
@@ -1928,7 +1941,7 @@ fn extract_go_cfg_calls(
                         is_fire_and_forget,
                         receiver_expr: None,
                         member_name: None,
-                        is_described: false,
+                        explained_by: None,
                     });
                 }
             }
@@ -2160,23 +2173,26 @@ pub fn build_go_program_model_from_summaries(
                 probe,
                 &mut probed_missing,
             ) {
-                ImportResolveResult::Local(target_dir) => match &imp.alias {
-                    GoImportAlias::Default => {
-                        let qual = pkg_names
-                            .get(&target_dir)
-                            .filter(|n| !n.is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| default_import_qualifier(&imp.path));
-                        env.named.insert(qual, target_dir);
+                ImportResolveResult::Local(target_dir) => {
+                    model.own_packages.0.insert(imp.path.clone());
+                    match &imp.alias {
+                        GoImportAlias::Default => {
+                            let qual = pkg_names
+                                .get(&target_dir)
+                                .filter(|n| !n.is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| default_import_qualifier(&imp.path));
+                            env.named.insert(qual, target_dir);
+                        }
+                        GoImportAlias::Named(a) => {
+                            env.named.insert(a.clone(), target_dir);
+                        }
+                        GoImportAlias::Dot => {
+                            env.dot.push(target_dir);
+                        }
+                        GoImportAlias::Blank => {}
                     }
-                    GoImportAlias::Named(a) => {
-                        env.named.insert(a.clone(), target_dir);
-                    }
-                    GoImportAlias::Dot => {
-                        env.dot.push(target_dir);
-                    }
-                    GoImportAlias::Blank => {}
-                },
+                }
                 ImportResolveResult::MissingLocal => match &imp.alias {
                     GoImportAlias::Default => {
                         env.missing_local_named
@@ -2307,8 +2323,10 @@ pub fn build_go_program_model_from_summaries(
             let (raw_resolution, receiver_binds_self, diag) =
                 resolver.resolve_call(s, f, &env, &var_types, call, full_name);
 
-            let is_explained =
-                call.is_described && matches!(raw_resolution, CallResolution::Unresolved(_));
+            let own = &model.own_packages;
+            let explained = call.explained_by.as_deref();
+            let is_explained = explained.is_some_and(|package| !own.holds(package))
+                && matches!(raw_resolution, CallResolution::Unresolved(_));
             if let Some(code) = diag.filter(|_| !is_explained) {
                 incomplete_set.insert(IncompleteSiteKey::new(
                     s.file_id,

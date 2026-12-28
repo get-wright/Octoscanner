@@ -376,3 +376,19 @@ fn chain_base(ast: &NormalizedAst, node: AstNodeId) -> Option<AstNodeId> {
         _ => None,
     }
 }
+
+/// Whether at most one of the values that a call passes is not written as a literal. What stands
+/// for `*xs`, `xs...` or the results of `f(g())` is written nowhere, so it counts beside what it
+/// comes with.
+pub(crate) fn passes_one_value_at_most(
+    ast: &NormalizedAst,
+    args: &[Rval],
+    kwargs: &[(String, Rval)],
+) -> bool {
+    let is_literal = |value: &&Rval| {
+        let node = value.origin_ast;
+        node.is_some_and(|node| ast.node(node).kind == AstNodeKind::Literal)
+    };
+    let values = args.iter().chain(kwargs.iter().map(|(_, value)| value));
+    values.filter(|value| !is_literal(value)).count() <= 1
+}

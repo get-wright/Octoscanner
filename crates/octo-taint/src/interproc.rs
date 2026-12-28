@@ -2291,6 +2291,8 @@ pub struct IncrementalRuleCache {
     prev_param_names: BTreeMap<(FileId, CallableId), Vec<String>>,
     prev_is_cyclic: BTreeMap<(FileId, CallableId), bool>,
     lost: LostTaintMemo,
+    /// The packages of entries that the scan held.
+    held_packages: BTreeSet<String>,
 }
 
 impl IncrementalRuleCache {
@@ -2781,6 +2783,17 @@ pub fn solve_taint_flows_incremental(
         changed_span_maps,
     } = *input;
     let mut stats = IncrementalSolveStats::default();
+
+    // A module that comes or goes may take the package of an entry into the scan, or out of it,
+    // and that changes what its calls do but not how they resolve.
+    let held = library_models.packages();
+    let held = held.filter(|package| model.own_packages.holds(package));
+    let held: BTreeSet<String> = held.map(String::from).collect();
+    if cache.initialized && cache.held_packages != held {
+        cache.forget_solve();
+        cache.lost = LostTaintMemo::default();
+    }
+    cache.held_packages = held;
 
     // Update cached source/sink presence for dirty files (or all files when uninitialized).
     let mut prebound_specs: BTreeMap<FuncId, BoundTaintSpecs> = BTreeMap::new();
@@ -3606,7 +3619,7 @@ fn analyze_function_summary(
         .collect();
     let library = LibraryCalls {
         vocab: library_models,
-        call_graph: &model.call_graph,
+        model,
         cfg,
     };
     let mut ctx = InterprocTransferCtx {
@@ -5254,6 +5267,7 @@ impl<'a> InterprocTransferCtx<'a> {
                 if dst.is_none()
                     && let Some(model) = call_model
                     && !model.stores_in_receiver()
+                    && !model.is_about_result
                 {
                     let mut given = arg_shapes;
                     for (position, value) in given.iter_mut().enumerate() {

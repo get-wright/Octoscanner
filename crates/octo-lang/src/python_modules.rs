@@ -4,7 +4,7 @@
 //! to the program and in the folders of its path, so the answer depends on who asks.
 
 use crate::python_index::path_to_module_name;
-use octo_core::FileId;
+use octo_core::{FileId, OwnPackages};
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 
@@ -61,6 +61,8 @@ pub(crate) struct PythonModules {
     roots: Vec<PythonRoot>,
     by_name: FxHashMap<String, Vec<Entry>>,
     places: FxHashMap<FileId, ModulePlace>,
+    /// The names that a file of the scan has under a root.
+    pub(crate) own: OwnPackages,
 }
 
 impl PythonModules {
@@ -126,6 +128,9 @@ impl PythonModules {
     fn insert(&mut self, name: &str, root: usize, file: Option<FileId>, is_package: bool) {
         if name.is_empty() && file.is_none() {
             return;
+        }
+        if file.is_some() {
+            self.own.0.insert(name.into());
         }
         let entry = Entry {
             root,

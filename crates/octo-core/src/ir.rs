@@ -400,6 +400,10 @@ pub struct FunctionCfg {
     /// `f(&p)` after `p := &x`. A function that [writes through both](Self::written_deeper) changes
     /// that.
     pub pointees: FxHashMap<IlNodeId, SecondNames>,
+    /// Of the calls that have a [full name](Self::full_name), by their callees, those known to
+    /// pass no second value that could be written to or handed to: at most one of what is
+    /// written there is no literal.
+    pub one_value_calls: rustc_hash::FxHashSet<AstNodeId>,
     /// Call arguments of Go that are an address, `&x`, or a pointer that surely has the address of
     /// something that this callable made. A call that cannot be followed may write there.
     pub address_args: FxHashSet<AstNodeId>,
@@ -425,9 +429,9 @@ pub struct FunctionCfg {
 }
 
 impl FunctionCfg {
-    /// The full name of the function of a package that `call` surely calls, as far as the file
+    /// The package and the name of the function that `call` surely calls, as far as the file
     /// tells.
-    pub fn full_name<'a>(&'a self, call: &'a CallInstr) -> Option<&'a str> {
+    pub fn full_name<'a>(&'a self, call: &'a CallInstr) -> Option<(&'a str, &'a str)> {
         let CallTarget::Direct {
             name, origin_ast, ..
         } = &call.callee
@@ -435,11 +439,12 @@ impl FunctionCfg {
             return None;
         };
         // The Go lowering writes the path of a package in quotes. No other name has any.
-        if name.starts_with('"') {
-            return Some(name);
-        }
-        let callee = (*origin_ast)?;
-        self.full_names.get(&callee).map(|name| &**name)
+        let name = match name.starts_with('"') {
+            true => name.as_str(),
+            false => self.full_names.get(&(*origin_ast)?)?,
+        };
+        let (package, function) = name.rsplit_once('.')?;
+        Some((package.trim_matches('"'), function))
     }
 }
 
@@ -757,6 +762,7 @@ impl FileCfgs {
             bytes = bytes.saturating_add(
                 (cfg.whole_args.capacity())
                     .saturating_add(cfg.address_args.capacity())
+                    .saturating_add(cfg.one_value_calls.capacity())
                     .saturating_add(cfg.changed_since_base.capacity())
                     .saturating_add(cfg.staged.capacity())
                     .saturating_add(cfg.imported_receivers.capacity())

@@ -118,6 +118,11 @@ impl Meaning {
         !self.own && self.imports.iter().all(|import| import.path.is_empty())
     }
 
+    /// Whether one import binds the name, and nothing else may.
+    pub(crate) fn is_one_import(&self) -> bool {
+        !self.own && matches!(&self.imports[..], [import] if !import.is_star())
+    }
+
     fn is_explicit(&self) -> bool {
         self.own || self.imports.iter().any(|import| !import.is_star())
     }

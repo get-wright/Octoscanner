@@ -1075,7 +1075,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         include: config.scan.include.clone(),
         exclude: config.scan.exclude.clone(),
         include_tests: config.scan.include_tests,
-        vocabs,
+        vocabs: Arc::new(vocabs),
         strict_complete: config.scan.strict_complete,
         report_lost_taint: config.scan.report_lost_taint,
         jobs: config.scan.jobs,

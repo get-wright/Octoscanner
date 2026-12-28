@@ -221,6 +221,20 @@ pub struct ProgramModel {
     pub resolved_roots: Vec<String>,
     /// Site-deduplicated completeness diagnostics produced during indexing.
     pub incomplete: Vec<IncompleteSiteKey>,
+    pub own_packages: OwnPackages,
+}
+
+/// The packages and modules that the scan holds. An entry of a vocab for one of them does not
+/// count: their source says what they do.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OwnPackages(pub BTreeSet<String>);
+
+impl OwnPackages {
+    /// Whether the scan holds `package`, or a module that it is in.
+    pub fn holds(&self, package: &str) -> bool {
+        let mut around = package.match_indices('.').map(|(at, _)| &package[..at]);
+        self.0.contains(package) || around.any(|outer| self.0.contains(outer))
+    }
 }
 
 impl ProgramModel {

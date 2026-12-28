@@ -1,7 +1,7 @@
 //! Python `FileSymbols` side-table overlay and `NormalizedAst -> FunctionCfg` lowering
 //! (Public IR Seam #2 per ADR 0004).
 
-use crate::chain::{names_in, subtree, unfollowed_index};
+use crate::chain::{names_in, passes_one_value_at_most, subtree, unfollowed_index};
 use crate::python_index::imported_names;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -11,7 +11,7 @@ use octo_core::{
     Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator,
     UNPACKED_ARGS_MARKER, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 
 struct LoweringCtx<'a> {
@@ -681,6 +681,8 @@ struct CfgBuilder<'a, 'r> {
     indexes: FxHashMap<AstNodeId, Vec<Rval>>,
     /// What becomes [`FunctionCfg::full_names`].
     full_names: BTreeMap<AstNodeId, Box<str>>,
+    /// What becomes [`FunctionCfg::one_value_calls`].
+    one_value_calls: FxHashSet<AstNodeId>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -728,6 +730,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             imported_receivers: Default::default(),
             indexes: Default::default(),
             full_names: Default::default(),
+            one_value_calls: Default::default(),
         }
     }
 
@@ -914,6 +917,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
             full_names: self.full_names,
+            one_value_calls: self.one_value_calls,
             chain_bases: Default::default(),
             indexes: self.indexes,
             staged: Default::default(),
@@ -2371,6 +2375,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
         if let Some(name) = surely_imported(self.ast, callee_node) {
             self.full_names.insert(callee_node, name.into());
+            if passes_one_value_at_most(self.ast, &args, &kwargs) {
+                self.one_value_calls.insert(callee_node);
+            }
         }
 
         let t = self.fresh_temp();
@@ -2455,10 +2462,9 @@ fn surely_imported(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
         let object = surely_imported(ast, object)?;
         return Some(format!("{object}.{}", ast.node_text(attribute)));
     }
-    let mut names = ast.names.of(callee);
-    let name = names.next().filter(|name| name.certain && !name.or_own)?;
-    let is_the_only_one = names.next().is_none();
-    is_the_only_one.then(|| ast.names.text(name.name))
+    let name = ast.names.of(callee).next();
+    let name = name.filter(|_| ast.names.is_sure(callee))?;
+    Some(ast.names.text(name.name))
 }
 
 fn dotted_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {

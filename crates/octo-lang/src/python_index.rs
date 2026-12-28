@@ -328,8 +328,9 @@ pub struct PyCallHint {
     pub receiver_is_self_attr: Option<String>,
     pub receiver_dotted: Option<Arc<DottedName>>,
     pub method_name: Option<String>,
-    /// An entry of the vocab says what it does, so it is no call that could not be resolved.
-    pub is_described: bool,
+    /// The package of an entry of the vocab that says all the call does. See
+    /// [`Vocab::explaining_package`].
+    pub explained_by: Option<Box<str>>,
 }
 
 /// Normalizes a path string to forward slashes without leading `./` or trailing `/`.
@@ -1282,7 +1283,7 @@ fn extract_cfg_facts(
                         receiver_is_self_attr: recv_self_attr,
                         receiver_dotted,
                         method_name,
-                        is_described: names.vocab.of_full_name(cfg, call).is_some(),
+                        explained_by: names.vocab.explaining_package(cfg, call),
                     });
                 }
                 IlInstrKind::Assign { dst, src } => {
@@ -1971,6 +1972,8 @@ fn build_program_model_with_state_inner(
         python_roots,
     );
 
+    model.own_packages = modules.own.clone();
+
     // 3. Assign global FuncIds and ClassIds deterministically (sorted by path, CallableId).
 
     let mut classes: Vec<GlobalClassInfo> = Vec::new();
@@ -2628,6 +2631,13 @@ fn add_targets(
 }
 
 fn report(call: &PyCallHint, code: IncompleteCode, resolver: &mut PyResolver<'_>) {
+    // A call that an entry of the vocab explains is no call that could not be resolved.
+    let own = &resolver.modules.own;
+    let explained = call.explained_by.as_deref();
+    let is_explained = explained.is_some_and(|package| !own.holds(package));
+    if is_explained && code != IncompleteCode::PolymorphicTargetBudgetExceeded {
+        return;
+    }
     let site = IncompleteSiteKey::new(call.origin.file, call.origin.range, code, None);
     resolver.incomplete.insert(site);
 }
@@ -2722,7 +2732,7 @@ fn resolve_call_site(
         return match lead.origin {
             // ADR 0002: explicitly imported symbol that failed to resolve emits PrecisionTierGap
             // (skip known Python builtins and unimported external helpers).
-            Origin::Import if !is_builtin && !name.contains('.') && !call.is_described => {
+            Origin::Import if !is_builtin && !name.contains('.') => {
                 lost_call(call, unsupported, resolver)
             }
             // A builtin's behaviour is known: it resolves to no project code, not to a lost call.

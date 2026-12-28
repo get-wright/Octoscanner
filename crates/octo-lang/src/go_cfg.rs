@@ -9,7 +9,7 @@
 //! before return/exit), `AmbiguousCallOrCast`, and `Opaque` nodes (emitting
 //! `PrecisionTierGap` on unmodeled concurrency/closure constructs).
 
-use crate::chain::{names_in, subtree, unfollowed_index};
+use crate::chain::{names_in, passes_one_value_at_most, subtree, unfollowed_index};
 use crate::go_lower::is_other_or_punctuated_type;
 use crate::go_pointers::{Pointee, Pointers, PointsTo};
 use crate::nesting::owner;
@@ -698,6 +698,8 @@ struct CfgBuilder<'a, 'r> {
     address_args: FxHashSet<AstNodeId>,
     /// What becomes [`FunctionCfg::full_names`].
     full_names: BTreeMap<AstNodeId, Box<str>>,
+    /// What becomes [`FunctionCfg::one_value_calls`].
+    one_value_calls: FxHashSet<AstNodeId>,
     /// The variables that the function literals so far use.
     captured: BTreeSet<SymbolId>,
     /// What each captured pointer may point to in every literal so far that uses it.
@@ -775,6 +777,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             pointees: FxHashMap::default(),
             address_args: FxHashSet::default(),
             full_names: BTreeMap::new(),
+            one_value_calls: FxHashSet::default(),
             captured: BTreeSet::new(),
             targets_in_literals: BTreeMap::new(),
             assigned_in_literals: BTreeMap::new(),
@@ -1319,6 +1322,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
             full_names: self.full_names,
+            one_value_calls: self.one_value_calls,
             chain_bases: self.addresses,
             indexes: self.indexes,
             staged: self.staged,
@@ -3144,11 +3148,27 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         self.address_args.insert(arg_node);
                     }
                     args.push(self.lower_expr(arg_node, false));
+                    let node = self.ast.node(arg_node);
                     let splat = AstNodeDetail::Container(ContainerKind::ListSplat);
-                    if self.ast.node(arg_node).detail == splat {
+                    // `f(g())` passes every result of `g`, so a lone call may stand for several.
+                    let is_lone_call = kids.len() == 2
+                        && matches!(
+                            node.kind,
+                            AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast
+                        );
+                    if node.detail == splat || is_lone_call {
                         let marker = Rval::new(None, origin, RvalKind::Literal);
                         kwargs.push((PACK_MARKER.to_string(), marker));
                     }
+                }
+                if let CallTarget::Direct {
+                    name, origin_ast, ..
+                } = &callee
+                    && let Some(node) = *origin_ast
+                    && (name.starts_with('"') || self.full_names.contains_key(&node))
+                    && passes_one_value_at_most(self.ast, &args, &kwargs)
+                {
+                    self.one_value_calls.insert(node);
                 }
                 let tmp = self.fresh_temp();
                 let dst_lval = Lval::temp(tmp, Some(id), origin);

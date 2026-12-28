@@ -1,8 +1,8 @@
 //! Reads vocab files, which say what library functions do (ADR 0006), and holds those that are
-//! built in. A file of a user can say less than a shipped one: see [`read_user`].
+//! built in. A file of a user can say less than a shipped one: see [`Author::User`].
 
 use octo_core::yaml::{SourceIndex, as_str};
-use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write, YamlLocation};
+use octo_core::{Fill, Flow, LanguageId, LibraryModel, Place, Vocab, Write, YamlLocation};
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use saphyr_parser::Marker;
 use std::ops::RangeInclusive;
@@ -12,8 +12,8 @@ use thiserror::Error;
 /// The format of the files that are read.
 const VERSION: i64 = 1;
 
-const METHOD_OF_A_KNOWN_TYPE: &str =
-    "a method without `unknown_receiver: true` is not supported yet";
+/// The keys of an entry that only a shipped file has.
+const FOR_SHIPPED: [&str; 4] = ["type", "arguments", "unknown_receiver", "fills"];
 
 static PYTHON: LazyLock<Vocab> = LazyLock::new(|| {
     let source = include_str!("../vocab/python/builtins.yaml");
@@ -80,7 +80,7 @@ pub(crate) fn only_reads(name: &str, written: usize) -> bool {
 /// `vocab` and the entries of a shipped file.
 fn shipped(mut vocab: Vocab, path: &str, source: &str) -> Vocab {
     // A test reads them, so a mistake in one does not reach a user.
-    read(&mut vocab, path, source).expect("a shipped vocab file");
+    read(Author::Shipped, &mut vocab, path, source).expect("a shipped vocab file");
     vocab
 }
 
@@ -92,26 +92,17 @@ pub struct VocabError {
     pub message: String,
 }
 
-/// Adds the entries of the vocab file `file`, whose text is `source`, to `vocab`. A function or
-/// method that has an entry there already is a mistake, like anything that is not understood.
-pub fn read(vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
-    read_by(Author::Shipped, vocab, file, source)
-}
-
-/// Like [`read`] for a file of a user. It describes functions of packages, and passes on only to
-/// their results.
-pub fn read_user(vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
-    read_by(Author::User, vocab, file, source)
-}
-
 /// Whose file is read.
 #[derive(Copy, Clone, Eq, PartialEq)]
-enum Author {
+pub enum Author {
     Shipped,
-    User,
+    /// A user describes functions of packages of one language, and says what their results get.
+    User(LanguageId),
 }
 
-fn read_by(author: Author, vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
+/// Adds the entries of the vocab file `file`, whose text is `source`, to `vocab`. A function or
+/// method that has an entry there already is a mistake, like anything that is not understood.
+pub fn read(author: Author, vocab: &mut Vocab, file: &str, source: &str) -> Result<(), VocabError> {
     let reader = Reader {
         author,
         index: SourceIndex::new(file, source),
@@ -120,11 +111,13 @@ fn read_by(author: Author, vocab: &mut Vocab, file: &str, source: &str) -> Resul
         let at = *error.marker();
         reader.error_at(at, format!("not valid YAML: {}", error.info()))
     })?;
-    let [root] = &documents[..] else {
-        return Err(match documents.get(1) {
-            Some(second) => reader.error(second, "a vocab file is one YAML document"),
-            None => reader.error_at(Marker::new(0, 1, 0), "the vocab file is empty"),
-        });
+    if let Some(second) = documents.get(1) {
+        return Err(reader.error(second, "a vocab file is one YAML document"));
+    }
+    // `---` alone is a document with nothing in it.
+    let has_content = |root: &&MarkedYaml<'_>| !matches!(root.data, YamlData::Value(Scalar::Null));
+    let Some(root) = documents.first().filter(has_content) else {
+        return Err(reader.error_at(Marker::new(0, 1, 0), "the vocab file is empty"));
     };
     let [version, models] = reader.mapping(root, ["version", "models"])?;
     let version = version.ok_or_else(|| reader.missing(root, "version"))?;
@@ -144,6 +137,10 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn is_user(&self) -> bool {
+        matches!(self.author, Author::User(_))
+    }
+
     fn error_at(&self, at: Marker, message: impl Into<String>) -> VocabError {
         VocabError {
             location: self.index.location_from_marker(at),
@@ -172,7 +169,12 @@ impl Reader<'_> {
             let known = as_str(key).and_then(|name| keys.iter().position(|key| *key == name));
             let Some(position) = known else {
                 let written = self.index.slice_span(key.span).unwrap_or_default();
-                return Err(self.error(key, format!("unknown key `{written}`")));
+                let offered = keys.iter();
+                let offered = offered.filter(|key| !self.is_user() || !FOR_SHIPPED.contains(key));
+                let offered: Vec<String> = offered.map(|key| format!("`{key}`")).collect();
+                let offered = offered.join(", ");
+                let message = format!("unknown key `{written}`: the keys are {offered}");
+                return Err(self.error(key, message));
             };
             values[position] = Some(value);
         }
@@ -212,18 +214,33 @@ impl Reader<'_> {
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
         let flows_at = flows_at.ok_or_else(|| self.missing(node, "flows"))?;
         let name = self.function_name(function)?;
+        if self.is_user() {
+            let for_shipped = [
+                ("arguments", arguments),
+                ("unknown_receiver", unknown_receiver),
+                ("fills", fills_at),
+            ];
+            for (key, written) in for_shipped {
+                if let Some(written) = written {
+                    let message = format!("`{key}` is for the shipped files only");
+                    return Err(self.error(written, message));
+                }
+            }
+            if let Some(of_type) = of_type {
+                return Err(self.error(of_type, "`type` is not supported yet"));
+            }
+            if package.is_none() {
+                return Err(self.missing(node, "package"));
+            }
+        }
         let arguments = arguments.map(|node| self.arguments(node));
         let fills = fills_at.map(|node| self.fills(node));
         let model = LibraryModel {
             arguments: arguments.transpose()?.unwrap_or_default(),
             flows: self.flows(flows_at)?,
             fills: fills.transpose()?.unwrap_or_default(),
+            is_about_result: self.is_user(),
         };
-        if self.author == Author::User {
-            let not_for_users = [("unknown_receiver", unknown_receiver), ("fills", fills_at)];
-            self.check_shipped_only(not_for_users, &model, flows_at)?;
-            self.check_supported_for_users(node, package, of_type, &model, flows_at)?;
-        }
         match (of_type, unknown_receiver) {
             (Some(of_type), _) => {
                 self.check_method(package, of_type, unknown_receiver)?;
@@ -237,70 +254,29 @@ impl Reader<'_> {
         }
     }
 
-    /// Refuses what only a shipped file may say. `keys` are those that no file of a user has.
-    fn check_shipped_only(
-        &self,
-        keys: [(&str, Option<&MarkedYaml<'_>>); 2],
-        model: &LibraryModel,
-        flows_at: &MarkedYaml<'_>,
-    ) -> Result<(), VocabError> {
-        for (key, node) in keys {
-            if let Some(node) = node {
-                let message = format!("`{key}` is for the shipped files only");
-                return Err(self.error(node, message));
-            }
-        }
-        if model.flows.is_none() {
-            let message = "`flows: unknown` is for the shipped files only";
-            return Err(self.error(flows_at, message));
-        }
-        Ok(())
-    }
-
-    /// Refuses what the file of a user cannot say yet, and places that the function of its entry
-    /// does not have.
-    fn check_supported_for_users(
-        &self,
-        entry: &MarkedYaml<'_>,
-        package: Option<&MarkedYaml<'_>>,
-        of_type: Option<&MarkedYaml<'_>>,
-        model: &LibraryModel,
-        flows_at: &MarkedYaml<'_>,
-    ) -> Result<(), VocabError> {
-        if let Some(of_type) = of_type {
-            return Err(self.error(of_type, "`type` is not supported yet"));
-        }
-        if package.is_none() {
-            return Err(self.missing(entry, "package"));
-        }
-        let most = model.arguments.iter().map(|takes| *takes.end()).max();
-        let written = self.list(flows_at)?;
-        for (flow, written) in model.flows.iter().flatten().zip(written) {
-            let [from, to, _] = self.mapping(written, ["from", "to", "write"])?;
-            if let Some(to) = to.filter(|_| flow.to != Place::Result) {
-                let message = "a flow to anything but `result` is not supported yet";
-                return Err(self.error(to, message));
-            }
-            let (Place::Arg(first) | Place::ArgsFrom(first)) = flow.from else {
-                continue;
-            };
-            if let Some(from) = from.filter(|_| most.is_some_and(|most| first >= most)) {
-                let written = as_str(from).unwrap_or_default();
-                let message = format!("the function has no argument at `{written}`");
-                return Err(self.error(from, message));
-            }
-        }
-        Ok(())
-    }
-
     /// The `function` of an entry: the name alone.
     fn function_name<'n>(&self, node: &'n MarkedYaml<'n>) -> Result<&'n str, VocabError> {
         let name = as_str(node)
             .filter(|name| !name.is_empty())
             .ok_or_else(|| self.error(node, "expected the name of a function"))?;
-        if name.contains(['.', ':', '"']) {
-            let message = "`function` is one name, without a package or a type";
+        let is_part = |part: char| part.is_alphanumeric() || part == '_';
+        if !name.chars().all(is_part) || name.starts_with(|first: char| first.is_ascii_digit()) {
+            let message = "`function` is a name of letters, digits and `_`, without a package \
+                           or a type";
             return Err(self.error(node, message));
+        }
+        Ok(name)
+    }
+
+    /// The `package` of an entry: what an import names, not where it is fetched from.
+    fn package_name<'n>(&self, node: &'n MarkedYaml<'n>) -> Result<&'n str, VocabError> {
+        let name = self.name_of(node, "a package")?;
+        let is_address = name.contains(char::is_whitespace)
+            || name.contains('@')
+            || name.contains("://")
+            || self.author == Author::User(LanguageId::Python) && name.contains('/');
+        if is_address || name.starts_with(['.', '/']) || name.ends_with(['.', '/']) {
+            return Err(self.error(node, "expected the name of a package"));
         }
         Ok(name)
     }
@@ -324,7 +300,7 @@ impl Reader<'_> {
             let message = "`receiver` is for a method, which has a `type`";
             return Err(self.error(function, message));
         }
-        let package = package.map(|node| self.name_of(node, "a package"));
+        let package = package.map(|node| self.package_name(node));
         let (is_new, full_name) = match package.transpose()? {
             Some(package) => {
                 let is_new = vocab.add_in_package(package, name, model);
@@ -353,7 +329,8 @@ impl Reader<'_> {
         self.name_of(of_type, "a type")?;
         let says = unknown_receiver.unwrap_or(of_type);
         if !matches!(says.data, YamlData::Value(Scalar::Boolean(true))) {
-            return Err(self.error(says, METHOD_OF_A_KNOWN_TYPE));
+            let message = "a method without `unknown_receiver: true` is not supported yet";
+            return Err(self.error(says, message));
         }
         Ok(())
     }
@@ -390,22 +367,34 @@ impl Reader<'_> {
                 let flows = items.iter().map(|item| self.flow(item));
                 flows.collect::<Result<_, _>>().map(Some)
             }
-            _ if as_str(node) == Some("unknown") => Ok(None),
+            _ if as_str(node) == Some("unknown") && !self.is_user() => Ok(None),
+            _ if as_str(node) == Some("unknown") => {
+                Err(self.error(node, "`flows: unknown` is for the shipped files only"))
+            }
+            _ if self.is_user() => Err(self.error(node, "`flows` must be a list")),
             _ => Err(self.error(node, "`flows` must be a list or `unknown`")),
         }
     }
 
     fn flow(&self, node: &MarkedYaml<'_>) -> Result<Flow, VocabError> {
-        let [from, to, write] = self.mapping(node, ["from", "to", "write"])?;
+        let [from, to, write_at] = self.mapping(node, ["from", "to", "write"])?;
         let from = from.ok_or_else(|| self.missing(node, "from"))?;
         let to = to.ok_or_else(|| self.missing(node, "to"))?;
         let flow = Flow {
             from: self.place(from)?,
             to: self.place(to)?,
-            write: self.write(write)?,
+            write: self.write(write_at)?,
         };
         if flow.from == Place::Result {
             return Err(self.error(from, "no data comes from `result`"));
+        }
+        if self.is_user() && flow.to != Place::Result {
+            let message = "a flow to anything but `result` is not supported yet";
+            return Err(self.error(to, message));
+        }
+        let replaces = write_at.filter(|_| flow.write == Write::Replace);
+        if let Some(write_at) = replaces.filter(|_| flow.to == Place::Result) {
+            return Err(self.error(write_at, "`write: replace` cannot write to `result`"));
         }
         Ok(flow)
     }
@@ -430,9 +419,15 @@ impl Reader<'_> {
 
     fn place(&self, node: &MarkedYaml<'_>) -> Result<Place, VocabError> {
         let written = as_str(node).unwrap_or_default();
-        place(written).ok_or_else(|| {
+        // A user describes no methods yet, so no place of theirs is a receiver.
+        let known = place(written).filter(|&place| !self.is_user() || place != Place::Receiver);
+        known.ok_or_else(|| {
             let written = self.index.slice_span(node.span).unwrap_or_default();
-            self.error(node, format!("unknown place `{written}`"))
+            let receiver = if self.is_user() { "" } else { "`receiver`, " };
+            let message = format!(
+                "unknown place `{written}`: a place is {receiver}`argN`, `argN..` or `result`"
+            );
+            self.error(node, message)
         })
     }
 

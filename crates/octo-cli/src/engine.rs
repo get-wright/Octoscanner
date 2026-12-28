@@ -434,7 +434,7 @@ pub struct EngineConfig {
     pub include_tests: bool,
     /// What is known of library functions, the entries of `--vocab` among them. It does not
     /// change while the engine lives.
-    pub vocabs: Vocabs,
+    pub vocabs: Arc<Vocabs>,
     pub strict_complete: bool,
     /// Run the lost-taint pass, as `strict_complete` also does.
     pub report_lost_taint: bool,
@@ -468,7 +468,7 @@ impl Default for EngineConfig {
             include: Vec::new(),
             exclude: Vec::new(),
             include_tests: false,
-            vocabs: Vocabs::default(),
+            vocabs: Arc::default(),
             strict_complete: false,
             report_lost_taint: false,
             jobs: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
@@ -3767,11 +3767,11 @@ impl WorkspaceEngine {
     ) {
         // Set aside while loading files borrows the engine.
         let model = std::mem::take(&mut self.program_model);
-        let vocab = self.config.vocabs.python.clone();
+        let vocabs = Arc::clone(&self.config.vocabs);
         let mut passes: Vec<(RuleId, LostTaintPass<'_>)> = solved
             .iter_mut()
             .map(|(_, rule_id, cache, ..)| {
-                let pass = cache.lost_taint_pass(&model, &vocab, *limits, dirty_files);
+                let pass = cache.lost_taint_pass(&model, &vocabs.python, *limits, dirty_files);
                 (*rule_id, pass)
             })
             .collect();

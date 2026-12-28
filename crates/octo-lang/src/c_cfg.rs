@@ -714,6 +714,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: self.indirect_call_targets,
             full_names: Default::default(),
+            one_value_calls: Default::default(),
             chain_bases: Default::default(),
             indexes: self.indexes,
             staged: Default::default(),

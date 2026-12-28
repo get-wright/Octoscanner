@@ -2,7 +2,7 @@
 //! arguments such a call can have. A function of another number of arguments that has the name of
 //! one of them is not that function. The entries come from vocab files (ADR 0006).
 
-use crate::{CallInstr, FunctionCfg, without_std_prefix};
+use crate::{CallInstr, CallTarget, FunctionCfg, without_std_prefix};
 use rustc_hash::FxHashMap;
 use std::ops::RangeInclusive;
 
@@ -75,6 +75,9 @@ pub struct LibraryModel {
     /// does is not said: that is guessed as for any other call.
     pub flows: Option<Vec<Flow>>,
     pub fills: Vec<Fill>,
+    /// Nothing is said of what the function does with its arguments beside the result, which is
+    /// guessed as without the entry. So are the entries of users.
+    pub is_about_result: bool,
 }
 
 impl LibraryModel {
@@ -89,6 +92,18 @@ impl LibraryModel {
     pub fn may_take(&self, written: usize, packs: usize) -> bool {
         let may = |takes| may_take(takes, written, packs);
         self.arguments.is_empty() || self.arguments.iter().any(may)
+    }
+
+    /// Whether the entry says all that `call` of `cfg` does, so that nothing is left to note. One
+    /// about the result only does so for [a call with one value](FunctionCfg::one_value_calls).
+    pub fn explains(&self, cfg: &FunctionCfg, call: &CallInstr) -> bool {
+        let has_one_value = match call.callee {
+            CallTarget::Direct { origin_ast, .. } => {
+                origin_ast.is_some_and(|callee| cfg.one_value_calls.contains(&callee))
+            }
+            _ => false,
+        };
+        !self.is_about_result || has_one_value
     }
 
     /// The flows whose data goes to `place`.
@@ -153,20 +168,32 @@ impl Vocab {
         self.functions.get(without_std_prefix(name))
     }
 
-    /// The entry of a function of a package by its full name, as `os.path.join`, or with the
-    /// package in quotes, as a Go call has it.
-    pub fn in_package(&self, full_name: &str) -> Option<&LibraryModel> {
-        let (package, function) = full_name.rsplit_once('.')?;
-        self.packages.get(package.trim_matches('"'))?.get(function)
+    /// The entry of the function `name` of `package`.
+    pub fn in_package(&self, package: &str, name: &str) -> Option<&LibraryModel> {
+        self.packages.get(package)?.get(name)
+    }
+
+    /// The packages that have entries.
+    pub fn packages(&self) -> impl Iterator<Item = &str> {
+        self.packages.keys().map(String::as_str)
     }
 
     /// The entry that says what `call` of `cfg` does, found by the full name of what it calls. It
     /// is surely meant, so it counts whatever it says, unless its flows are unknown.
     pub fn of_full_name(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<&LibraryModel> {
-        let model = self.in_package(cfg.full_name(call)?)?;
+        let (package, function) = cfg.full_name(call)?;
+        let model = self.in_package(package, function)?;
         // With more arguments than the function takes, it is another one.
         let fits = !model.passes_more(call.args.len(), call.packs());
         (model.flows.is_some() && fits).then_some(model)
+    }
+
+    /// The package of the entry that says all `call` of `cfg` does: unless the scan holds it, the
+    /// call is not one that could not be resolved.
+    pub fn explaining_package(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<Box<str>> {
+        let model = self.of_full_name(cfg, call)?;
+        let (package, _) = cfg.full_name(call).filter(|_| model.explains(cfg, call))?;
+        Some(package.into())
     }
 
     /// The entry for a method called `name`, whatever the type of the object is.
