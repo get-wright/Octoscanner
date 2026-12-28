@@ -832,3 +832,81 @@ int main() {
     f(0);
     f(15);
 }
+
+=== returned-value-of-an-uncertain-write
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+pattern-sanitizers:
+  - pattern: '*$P = "ok"'
+    exact: true
+--- a.c
+static char *cleaned(int c) {
+    char *x = src(), *y = "k";
+    char **p = &y;
+    if (c) p = &x;
+    return (*p = "ok");
+}
+static char *tainted(int c) {
+    char *x = "k", *y = "k";
+    char **p = &y;
+    if (c) p = &x;
+    return (*p = src());
+}
+int main() {
+    sink(cleaned(0));
+    sink(cleaned(1));
+    sink(tainted(1)); //~ report
+}
+
+=== value-of-an-uncertain-write-in-a-condition
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - patterns:
+      - pattern-inside: 'if ($X) { ... }'
+      - focus-metavariable: $X
+  - patterns:
+      - pattern-inside: 'switch ($X) { ... }'
+      - focus-metavariable: $X
+--- a.c
+void f(int c) {
+    char *x = src(), *y = "k";
+    char **p = &y;
+    if (c) p = &x;
+    if ((*p = "ok")) { puts("a"); }
+    int n = atoi(src()), m = 0;
+    int *q = &m;
+    if (c) q = &n;
+    switch ((*q = 1)) { case 1: puts("a"); break; }
+    if ((*p = src())) { puts("a"); } //~ report
+}
+
+=== write-through-one-of-two-pointers-to-pointers
+static void f(int c) {
+    char *x = "k", *y = "k", *z = "k";
+    char **p = &x, **q = &y;
+    char ***pp = &q;
+    if (c) pp = &p;
+    *pp = &z;
+    *q = src();
+    sink(z); //~ report
+}
+static void g(int c) {
+    char *x = "k", *y = "k", *z = "k";
+    char **p = &x, **q = &y;
+    char ***pp = &p;
+    if (c) pp = &q;
+    *pp = &z;
+    *p = src();
+    sink(z); //~ report
+}
+int main() {
+    f(0);
+    g(0);
+}

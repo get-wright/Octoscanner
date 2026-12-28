@@ -5,7 +5,7 @@ use crate::c_family::{is_declaration, is_unary, without_casts};
 use crate::chain::subtree;
 use octo_core::{
     AstNodeId, AstNodeKind, BasicBlock, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, Lval,
-    LvalOffset, NormalizedAst, Rval, RvalKind, SymbolId, VarBase,
+    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, SymbolId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,27 +62,50 @@ pub(crate) fn keep_if_uncertain(
             function.follow(instr, &mut pointers);
         }
     }
+    // The `new` that each block leaves for its terminator, by that block.
+    let mut left = FxHashMap::default();
     for block in &mut cfg.blocks {
-        keep_old_values(block, &kept, &seen.writes, next_id, new_variable);
+        let values = keep_old_values(block, &kept, &seen.writes, next_id, new_variable);
+        if !values.is_empty() {
+            left.insert(block.id, values);
+        }
+    }
+    // Nothing reads them after that, so the blocks that come next start by clearing them.
+    let mut cleared: FxHashMap<_, Vec<_>> = FxHashMap::default();
+    for (from, to, _) in &cfg.edges {
+        if let Some(values) = left.get(from) {
+            cleared.entry(*to).or_default().extend(values);
+        }
+    }
+    for block in &mut cfg.blocks {
+        if let Some(values) = cleared.remove(&block.id) {
+            let clear = |new: &Lval| assign(new.clone(), RvalKind::Literal, new.origin, next_id);
+            block.instrs.splice(0..0, values.into_iter().map(clear));
+        }
     }
 }
 
 /// Turns each write `x = v` in `kept` into `new = v`, followed by `x = x|new` for each of its places.
 /// A sure one of `writes` whose value is read stays, followed by `new = x`: something else may be
-/// written to `x` before that. So the value of each of these assignments is `new`.
+/// written to `x` before that. So the value of each of these assignments is `new`. Returns each
+/// `new` that the terminator reads.
 fn keep_old_values(
     block: &mut BasicBlock,
     kept: &FxHashMap<IlNodeId, Vec<Lval>>,
     writes: &FollowedWrites,
     next_id: &mut u32,
     new_variable: &mut impl FnMut() -> SymbolId,
-) {
-    // The instruction that reads each value last.
+) -> Vec<Lval> {
+    // The instruction that reads each value last. The terminator comes after all of them.
     let mut last_read = FxHashMap::default();
     for (at, instr) in block.instrs.iter().enumerate() {
         instr
             .kind
             .for_each_read(&mut |value, _| last_read.extend(value.origin_ast.map(|id| (id, at))));
+    }
+    let end = block.instrs.len();
+    if let Some(value) = terminator_value(&mut block.terminator) {
+        value.for_each_var(&mut |value, _| last_read.extend(value.origin_ast.map(|id| (id, end))));
     }
     // The `new` of each write that nothing reads after an instruction, by that instruction.
     let mut done: FxHashMap<usize, Vec<Lval>> = FxHashMap::default();
@@ -114,7 +137,9 @@ fn keep_old_values(
         for value in values {
             for_each_variable(value, &mut read_new);
         }
-        let is_sure_and_read = |id| writes.contains_key(&instr.id) && last_read.contains_key(&id);
+        // With nothing between it and the terminator, a sure write is still what `x` holds there.
+        let is_sure_and_read =
+            |id| at + 1 < end && writes.contains_key(&instr.id) && last_read.contains_key(&id);
         if let (IlInstrKind::Assign { dst, .. }, Some(id)) = (&mut instr.kind, instr.origin_ast)
             && (kept.contains_key(&instr.id) || is_sure_and_read(id))
         {
@@ -136,17 +161,43 @@ fn keep_old_values(
         let nothing = done.remove(&at).into_iter().flatten();
         after.extend(nothing.map(|new| (new, RvalKind::Literal)));
         for (dst, value) in after {
-            let src = Rval::new(None, origin, value);
-            block.instrs.push(IlInstr {
-                id: IlNodeId(*next_id),
-                origin_ast: None,
-                origin,
-                is_statement_step: false,
-                is_synthetic: true,
-                kind: IlInstrKind::Assign { dst, src },
-            });
-            *next_id += 1;
+            block.instrs.push(assign(dst, value, origin, next_id));
         }
+    }
+    if let Some(value) = terminator_value(&mut block.terminator) {
+        for_each_variable(value, &mut |value| {
+            if let Some((_, new)) = value.origin_ast.and_then(|id| written.get(&id)) {
+                value.kind = RvalKind::Var(new.clone());
+            }
+        });
+    }
+    done.remove(&end).unwrap_or_default()
+}
+
+/// An assignment that is not in the source.
+fn assign(dst: Lval, value: RvalKind, origin: OriginSpan, next_id: &mut u32) -> IlInstr {
+    let id = IlNodeId(*next_id);
+    *next_id += 1;
+    IlInstr {
+        id,
+        origin_ast: None,
+        origin,
+        is_statement_step: false,
+        is_synthetic: true,
+        kind: IlInstrKind::Assign {
+            dst,
+            src: Rval::new(None, origin, value),
+        },
+    }
+}
+
+/// The value that a block returns, throws or branches on.
+fn terminator_value(terminator: &mut Terminator) -> Option<&mut Rval> {
+    match terminator {
+        Terminator::Branch { cond: value, .. }
+        | Terminator::Return(Some(value))
+        | Terminator::Throw(Some(value)) => Some(value),
+        _ => None,
     }
 }
 
@@ -334,6 +385,15 @@ impl<'a> Function<'a> {
             let is_assigned = *pointer == dst.base && dst.offsets.is_empty();
             !is_assigned && !target.is_moved_with(dst)
         });
+        // An unsure write may also move each other pointer that it may reach.
+        if may_go_elsewhere && let Some(through) = through {
+            for other in pointers.other_places(through, dst) {
+                if other.offsets.is_empty() && self.pointers.contains(&other.base) {
+                    let places = pointers.may.entry(other.base).or_default();
+                    add_places(places, may_of_src.iter().cloned());
+                }
+            }
+        }
         if dst.offsets.is_empty() && self.pointers.contains(&dst.base) {
             let places = pointers.may.entry(dst.base).or_default();
             // A write that may miss the pointer leaves it where it may have pointed.
