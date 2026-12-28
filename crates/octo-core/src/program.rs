@@ -5,6 +5,7 @@ use crate::completeness::{IncompleteCode, IncompleteSiteKey};
 use crate::ids::{CallableId, FileId, FuncId, IlNodeId};
 use crate::span::OriginSpan;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Abstract file-existence probe injected into `ProgramIndex` so incremental watch
 /// mode and tests can record `probed_missing_paths` without coupling to OS I/O.
@@ -221,7 +222,7 @@ pub struct ProgramModel {
     pub resolved_roots: Vec<String>,
     /// Site-deduplicated completeness diagnostics produced during indexing.
     pub incomplete: Vec<IncompleteSiteKey>,
-    pub own_packages: OwnPackages,
+    pub own_packages: Arc<OwnPackages>,
 }
 
 /// The packages and modules that the scan holds. An entry of a vocab for one of them does not

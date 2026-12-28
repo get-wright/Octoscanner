@@ -25,6 +25,7 @@ use octo_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 // =============================================================================
 // Target configuration & build constraints
@@ -2174,7 +2175,8 @@ pub fn build_go_program_model_from_summaries(
                 &mut probed_missing,
             ) {
                 ImportResolveResult::Local(target_dir) => {
-                    model.own_packages.names.insert(imp.path.clone());
+                    let own = Arc::make_mut(&mut model.own_packages);
+                    own.names.insert(imp.path.clone());
                     match &imp.alias {
                         GoImportAlias::Default => {
                             let qual = pkg_names
