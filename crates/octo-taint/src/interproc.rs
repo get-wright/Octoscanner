@@ -4193,7 +4193,8 @@ impl<'a> InterprocTransferCtx<'a> {
 
     /// Notes that unknown code gets `given` and may keep it.
     fn note_handed_over(&mut self, given: &SymShape) {
-        let given = given.flatten_all(self.depth_exceeded);
+        // Only which parameters it holds counts, and no limit on their paths changes that.
+        let given = given.flatten_all(&mut false);
         let params = given.origins.keys().filter_map(|origin| match origin {
             SymOrigin::Param { param, .. } => Some(*param),
             SymOrigin::Source { .. } => None,

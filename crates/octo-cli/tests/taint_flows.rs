@@ -448,6 +448,31 @@ def g():
     );
 }
 
+/// Which parameters unknown code gets is all that counts, however many of their fields it gets.
+#[test]
+fn many_fields_handed_to_unknown_code_exceed_no_limit() {
+    let copies: String = (0..30)
+        .map(|i| format!("    box.f{i} = p.f{i}\n"))
+        .collect();
+    let code = format!(
+        "\
+def g(p, box):
+    sink(src())
+    keep(p, box)
+
+def keep(p, box):
+{copies}    unknown.keep(box)
+"
+    );
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", &code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[2]));
+    assert_eq!(out.gap_count("SHAPE_DEPTH_BUDGET_EXCEEDED"), 0);
+}
+
 #[test]
 fn go_writes_through_pointers_and_named_results_reach_the_caller() {
     let code = "\
