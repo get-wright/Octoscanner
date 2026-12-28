@@ -175,21 +175,34 @@ impl Reader<'_> {
             fills: fills.transpose()?.unwrap_or_default(),
         };
         match unknown_receiver {
-            Some(node) => self.add_method(vocab, (function, name), node, model),
-            None if model.uses_receiver() => Err(self.error(function, METHOD_OF_A_KNOWN_TYPE)),
-            None if !vocab.add_function(name, model) => {
-                let message = format!("the function `{name}` has an entry already");
-                Err(self.error(function, message))
-            }
-            None => Ok(()),
+            Some(node) => self.add_method(vocab, function, name, node, model),
+            None => self.add_function(vocab, function, name, model),
         }
+    }
+
+    fn add_function(
+        &self,
+        vocab: &mut Vocab,
+        function: &MarkedYaml<'_>,
+        name: &str,
+        model: LibraryModel,
+    ) -> Result<(), VocabError> {
+        if model.uses_receiver() {
+            return Err(self.error(function, METHOD_OF_A_KNOWN_TYPE));
+        }
+        if !vocab.add_function(name, model) {
+            let message = format!("the function `{name}` has an entry already");
+            return Err(self.error(function, message));
+        }
+        Ok(())
     }
 
     /// Adds the entry of a method that has `unknown_receiver`.
     fn add_method(
         &self,
         vocab: &mut Vocab,
-        (function, name): (&MarkedYaml<'_>, &str),
+        function: &MarkedYaml<'_>,
+        name: &str,
         unknown_receiver: &MarkedYaml<'_>,
         model: LibraryModel,
     ) -> Result<(), VocabError> {
