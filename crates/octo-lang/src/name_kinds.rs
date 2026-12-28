@@ -60,8 +60,12 @@ impl Names {
         // Where the parser is lost, a name alone is not known to be a type, and `this->a(x);`
         // among the members of a class can come out as a prototype.
         if node.is_error() || node.has_error() && node.kind().starts_with("preproc_") {
-            for name in named_children(node).filter(|c| c.kind() == "type_identifier") {
-                self.note(name, NameKind::Plain);
+            for part in named_children(node) {
+                if matches!(part.kind(), "type_identifier" | "parameter_declaration")
+                    || part.kind() == "function_declarator" && node.is_error()
+                {
+                    self.note_read(part);
+                }
             }
         }
         // So may be what a declaration without a type passes: it can be a call.

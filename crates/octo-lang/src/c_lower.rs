@@ -674,6 +674,11 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             return;
         }
 
+        // Before the errors below: an outer node is noted first and knows more.
+        let mut names = std::mem::take(&mut self.names);
+        names.note_c(node, |param| self.may_be_value(param, depth));
+        self.names = names;
+
         if node.is_missing() {
             if !self.has_node_budget(span) {
                 return;
@@ -720,9 +725,6 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         }
 
         let kind_str = node.kind();
-        let mut names = std::mem::take(&mut self.names);
-        names.note_c(node, |param| self.may_be_value(param, depth));
-        self.names = names;
 
         // Skip comments and unnamed punctuation tokens (preserving key C++ specifier tokens via parent).
         // A rule's `...` can stand where the grammar reads an unnamed variadic token.
@@ -1277,6 +1279,8 @@ fn lower_tree(
     let root_span = node_span(root);
     let root_id = lowerer.push_node(AstNodeKind::Module, root_span, None, AstNodeDetail::None);
 
+    // The root is an error itself where the file as a whole could not be read.
+    lowerer.names.note_c(root, |_| false);
     let mut cursor = root.walk();
     let mut kids = Vec::new();
     lowerer.lower_children(&mut cursor, root_id, 1, &mut kids);

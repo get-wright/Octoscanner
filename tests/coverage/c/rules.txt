@@ -1169,6 +1169,17 @@ void h(void) {
     }
 }
 
+=== rule-name-in-a-file-the-parser-cannot-read
+--- rule
+pattern: argv
+--- a.c
+		end(h)
+		begin(j)
+			argv++; //~ report
+		end(j)
+	check(argv, 20, "m"); //~ report
+}
+
 === rule-name-where-it-is-no-value
 --- rule
 pattern: argv
