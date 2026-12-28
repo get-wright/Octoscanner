@@ -264,9 +264,13 @@ impl<'a> LibraryCalls<'a> {
         model: &LibraryModel,
         call: &CallInstr,
     ) -> Vec<(Place, WrittenBuffer)> {
+        let passes = |from: Place| match from {
+            Place::Receiver => call.receiver.is_some(),
+            _ => (0..call.args.len()).any(|position| from.has_arg(position)),
+        };
         let mut written = Vec::new();
         for flow in model.flows.iter().flatten() {
-            if !(0..call.args.len()).any(|position| flow.from.has_arg(position)) {
+            if !passes(flow.from) {
                 continue;
             }
             let args = call.args.iter().enumerate();
@@ -329,6 +333,12 @@ impl<'a, T> CallValues<'a, T> {
 pub(crate) fn flows_to(model: &LibraryModel, place: Place) -> impl Iterator<Item = &Flow> {
     let flows = model.flows.iter().flatten();
     flows.filter(move |flow| flow.to == place)
+}
+
+/// Whether `model` says that what is passed at `position` is written into an argument.
+pub(crate) fn writes_from(model: &LibraryModel, position: usize) -> bool {
+    let mut flows = model.flows.iter().flatten();
+    flows.any(|flow| flow.to != Place::Result && flow.from.has_arg(position))
 }
 
 /// Whether `model` says what `call` does. A method that is called without a receiver is another

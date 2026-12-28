@@ -9,7 +9,7 @@
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::call::{
     Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, filled_receiver, flows_to,
-    is_modeled, passed_lval, stores_in_receiver,
+    is_modeled, passed_lval, stores_in_receiver, writes_from,
 };
 use crate::env::{Change, Env, Value};
 use crate::groups::call_groups;
@@ -25,7 +25,7 @@ use crate::solver::{Stop, TaintLimits, TaintTraceStep};
 use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
-    FileCfgs, FileId, Flow, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
+    FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
     IncompleteCode, IncompleteSiteKey, LibraryModel, Lval, LvalOffset, ParamRef, Place,
     ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, SelfArgs, SymbolId, TempId, Terminator,
     TraceStepKind, VarBase, Write, is_result_number,
@@ -5257,15 +5257,13 @@ impl<'a> InterprocTransferCtx<'a> {
                     && !stores_in_receiver(model)
                 {
                     let mut given = arg_shapes;
-                    let written = |flow: &&Flow| flow.to != Place::Result;
                     for (position, value) in given.iter_mut().enumerate() {
-                        let mut flows = model.flows.iter().flatten().filter(written);
-                        if !flows.any(|flow| flow.from.has_arg(position)) {
+                        if !writes_from(model, position) {
                             *value = SymShape::bot();
                         }
                     }
                     let values = CallValues {
-                        receiver: None,
+                        receiver: recv_shape.as_ref(),
                         args: &given,
                         kwargs: &kwarg_shapes,
                     };
