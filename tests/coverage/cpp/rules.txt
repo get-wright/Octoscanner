@@ -1321,6 +1321,10 @@ void f() {
     T x9(argv * sizeof(b)); //~ report
     T x10(argv...); //~ report
     T x11(ns::v * argv); //~ report
+    // `int(b)` can be a cast.
+    std::string x12(argv, size_t(n)); //~ report
+    T x13(b, int(argv)); //~ report
+    T x14(argv, unsigned(f(b[0])), 3); //~ report
     // With a value: in a condition, with attributes, built by a constructor.
     if (T *t = argv) {} //~ report
     while (T t = argv) {} //~ report

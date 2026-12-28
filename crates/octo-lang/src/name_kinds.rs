@@ -375,15 +375,16 @@ fn possible_arguments(declarator: Node<'_>) -> Option<(Vec<Node<'_>>, bool)> {
 
 /// Whether `parameter` in `T x(parameter);` can only declare: its type is no plain name, it has a
 /// qualifier such as `const`, or a name follows the type. Anything else can be an expression, as
-/// `a * b[0]` can.
+/// `a * b[0]` and the cast `int(a)` can.
 fn only_declares(parameter: Node<'_>) -> bool {
     let names = ["type_identifier", "qualified_identifier", "template_type"];
     let products = ["pointer_declarator", "reference_declarator"];
     let ty = parameter.child_by_field_name("type");
-    !ty.is_some_and(|ty| names.contains(&ty.kind()))
+    let declarator = parameter.child_by_field_name("declarator");
+    let is_cast = declarator.is_some_and(|d| d.kind() == "abstract_function_declarator");
+    !(is_cast || ty.is_some_and(|ty| names.contains(&ty.kind())))
         || named_children(parameter).any(|part| part.kind() == "type_qualifier")
-        || parameter
-            .child_by_field_name("declarator")
+        || declarator
             .filter(|declarator| !products.contains(&declarator.kind()))
             .is_some_and(|d| declarator_parts(d).any(|part| part.kind() == "identifier"))
 }
