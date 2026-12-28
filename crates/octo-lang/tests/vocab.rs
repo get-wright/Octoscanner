@@ -300,6 +300,11 @@ fn the_shipped_files_load() {
     assert!(c.function("strcpy").is_some());
     assert!(c.function("move").is_none());
     assert!(cpp.function("strcpy").is_some() && cpp.function("move").is_some());
+    assert!(c.method("c_str").is_none());
+    assert!(
+        cpp.method("c_str")
+            .is_some_and(|method| method.flows.is_none())
+    );
     // That a function only reads is not written down: it follows from its flows.
     let only_reads = |name| c.function(name).is_some_and(LibraryModel::only_reads);
     assert!(only_reads("strlen") && only_reads("abort"));

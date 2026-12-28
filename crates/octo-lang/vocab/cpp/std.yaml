@@ -1,5 +1,5 @@
-# The functions that only C++ has, in `std`. C++ code also has those of `vocab/c`, and the format is
-# explained at the top of `vocab/c/libc.yaml`.
+# The functions and methods that only C++ has, in `std`. C++ code also has the functions of
+# `vocab/c`, and the format is explained at the top of `vocab/c/libc.yaml`.
 version: 1
 models:
   # `std::move` passes on one value, or moves a range, with or without an execution policy. It
@@ -12,3 +12,14 @@ models:
   - {function: make_pair, arguments: 2, flows: unknown}
   - {function: make_unique, arguments: 0.., flows: unknown}
   - {function: make_shared, arguments: 0.., flows: unknown}
+
+  # Methods of `std` types of which nothing says yet what they do (#287). Each name holds for every
+  # type of `std`, as long as methods are not told apart by type.
+  - {function: 'std::string::c_str', unknown_receiver: true, flows: unknown}
+  - {function: 'std::string::data', unknown_receiver: true, flows: unknown}
+  - {function: 'std::string::size', unknown_receiver: true, flows: unknown}
+  - {function: 'std::string::length', unknown_receiver: true, flows: unknown}
+  - {function: 'std::string::empty', unknown_receiver: true, flows: unknown}
+  - {function: 'std::string::begin', unknown_receiver: true, flows: unknown}
+  - {function: 'std::string::end', unknown_receiver: true, flows: unknown}
+  - {function: 'std::string::substr', unknown_receiver: true, flows: unknown}
