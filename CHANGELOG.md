@@ -32,7 +32,7 @@ The first release.
 - **C++ classes** are the weakest part, among them calls of virtual methods (#38) and inherited
   fields (#33).
 - **`watch`** is slow on large Go, C and C++ projects: with taint rules and 12 cores, about 5 seconds
-  after an edit in Prometheus and 13 in Redis (#135).
+  after an edit in Prometheus and 12 in Redis (#135).
 
 The known gaps are listed under #20. The exact forms that a pattern may have are in the
 [contract for rules](docs/research/rule-compatibility-contract.md), and the
