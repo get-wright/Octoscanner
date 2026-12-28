@@ -1946,3 +1946,46 @@ fn watch_equals_a_scan_after_an_edit_changes_what_a_vocab_entry_describes() {
         }
     }
 }
+
+/// A module of the project with the name of the package of an entry takes its place. `watch`
+/// sees one that comes or goes, also if no call leads to another function for it.
+#[test]
+fn watch_equals_a_scan_after_the_module_of_a_vocab_entry_comes_or_goes() {
+    let dir = TempDir::new("vocab_module");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"rules:
+  - id: flow
+    languages: [python]
+    severity: ERROR
+    message: flow
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink($X)
+"#,
+    );
+    dir.write(
+        "vocab/python/a.yaml",
+        "version: 1\nmodels:\n  - {package: customlib, function: count, flows: []}\n",
+    );
+    let using = "from customlib import count\n\ndef f(x):\n    return count(x)\n\nsink(f(src()))\n";
+    let app = dir.write("src/app.py", using);
+    let src = app.parent().unwrap();
+    let module = src.join("customlib.py");
+    let vocab = dir.path().join("vocab");
+    for flags in [&[][..], &["--report-lost-taint"]] {
+        let args = [flags, &["--vocab", vocab.to_str().unwrap()]].concat();
+        let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
+        assert_eq!(finding_count(&first), 0, "{first}");
+        fs::write(&module, "count = make()\n").unwrap();
+        let (_, cold) = cold_scan_json(&rules, src, &args);
+        assert_eq!(finding_count(&cold), 1, "{cold}");
+        watch.expect("the new module", &cold);
+        fs::remove_file(&module).unwrap();
+        let (_, cold) = cold_scan_json(&rules, src, &args);
+        assert_eq!(finding_count(&cold), 0, "{cold}");
+        watch.expect("the module that is gone", &cold);
+    }
+}

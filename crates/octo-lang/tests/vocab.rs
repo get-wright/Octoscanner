@@ -1,11 +1,11 @@
 //! The reader of vocab files, and the shipped ones.
 
 use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write};
-use octo_lang::vocab::{self, VocabError};
+use octo_lang::vocab::{self, Author, VocabError};
 
 fn read(source: &str) -> Result<Vocab, VocabError> {
     let mut entries = Vocab::default();
-    vocab::read(&mut entries, "v.yaml", source)?;
+    vocab::read(Author::Shipped, &mut entries, "v.yaml", source)?;
     Ok(entries)
 }
 
@@ -37,6 +37,7 @@ models:
             flow(Place::ArgsFrom(0), Place::Result, Write::Part),
         ]),
         fills: Vec::new(),
+        is_about_result: false,
     };
     assert_eq!(entries.function("std::sprintf"), Some(&sprintf));
     let fgets = entries.function("::fgets").unwrap();
@@ -77,15 +78,17 @@ models:
 ",
     )
     .unwrap();
-    for name in [
-        "os.path.join",
-        "gopkg.in/yaml.v3.Unmarshal",
-        "\"gopkg.in/yaml.v3\".Unmarshal",
-    ] {
-        assert!(entries.in_package(name).is_some(), "{name}");
+    for (package, name) in [("os.path", "join"), ("gopkg.in/yaml.v3", "Unmarshal")] {
+        assert!(
+            entries.in_package(package, name).is_some(),
+            "{package} {name}"
+        );
     }
-    for name in ["join", "path.join", "os.path", "yaml.Unmarshal"] {
-        assert!(entries.in_package(name).is_none(), "{name}");
+    for (package, name) in [("path", "join"), ("os", "path"), ("yaml", "Unmarshal")] {
+        assert!(
+            entries.in_package(package, name).is_none(),
+            "{package} {name}"
+        );
     }
     assert!(entries.function("Unmarshal").is_none() && entries.function("os.path.join").is_none());
 }
@@ -108,7 +111,7 @@ models:
     .unwrap();
     assert!(entries.method("append").unwrap().stores_in_receiver());
     assert!(entries.method("substr").is_some());
-    assert!(entries.in_package("list.append").is_none() && entries.function("substr").is_none());
+    assert!(entries.in_package("list", "append").is_none() && entries.function("substr").is_none());
     assert!(!entries.function("append").unwrap().stores_in_receiver());
 }
 
@@ -192,17 +195,17 @@ fn a_mistake_is_reported_with_its_place() {
         (
             model("    flows: []\n  - function: std::g\n    flows: []\n"),
             "5:15",
-            "`function` is one name, without a package or a type",
+            "`function` is a name of letters, digits and `_`",
         ),
         (
             model("    flows: []\n  - function: os.getenv\n    flows: []\n"),
             "5:15",
-            "`function` is one name, without a package or a type",
+            "`function` is a name of letters, digits and `_`",
         ),
         (
             model("    flows: []\n  - function: '\"os\"'\n    flows: []\n"),
             "5:15",
-            "`function` is one name, without a package or a type",
+            "`function` is a name of letters, digits and `_`",
         ),
         (
             model("    package: \"\"\n    flows: []\n"),
@@ -342,7 +345,7 @@ models:
 fn a_function_of_an_earlier_file_cannot_have_a_second_entry() {
     let entry = "version: 1\nmodels:\n  - {function: f, flows: []}\n";
     let mut entries = read(entry).unwrap();
-    let error = vocab::read(&mut entries, "w.yaml", entry).unwrap_err();
+    let error = vocab::read(Author::Shipped, &mut entries, "w.yaml", entry).unwrap_err();
     assert_eq!(
         error.to_string(),
         "w.yaml:3:16: the function `f` has an entry already"
@@ -388,7 +391,7 @@ fn the_shipped_files_of_python_and_go_load() {
     assert!(python.function("append").is_none() && python.method("len").is_none());
     assert!(go.function("len").is_some_and(|len| len.flows.is_none()));
     assert!(
-        go.in_package("\"unsafe\".Sizeof")
+        go.in_package("unsafe", "Sizeof")
             .is_some_and(LibraryModel::only_reads)
     );
     assert!(go.function("Sizeof").is_none());

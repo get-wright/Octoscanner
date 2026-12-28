@@ -159,11 +159,11 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             "version: 1\nsources: []\n".to_string(),
-            "2:1: unknown key `sources`",
+            "2:1: unknown key `sources`: the keys are `version`, `models`",
         ),
         (
             models("  - {package: p, function: f, flows: [], sanitizer: true}\n"),
-            "3:42: unknown key `sanitizer`",
+            "3:42: unknown key `sanitizer`: the keys are `package`, `function`, `flows`",
         ),
         (
             models("  - {package: p, function: f}\n"),
@@ -175,11 +175,11 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             models("  - {package: p, function: f, flows: [{from: arg0, to: out}]}\n"),
-            "3:56: unknown place `out`",
+            "3:56: unknown place `out`: a place is `argN`, `argN..` or `result`",
         ),
         (
             models("  - {package: p, function: f, flows: [{from: receiver, to: result}]}\n"),
-            "3:28: `receiver` is for a method",
+            "3:46: unknown place `receiver`: a place is `argN`, `argN..` or `result`",
         ),
         (
             models("  - {package: p, function: f, flows: [{from: arg0, to: arg1}]}\n"),
@@ -202,19 +202,60 @@ fn a_mistake_in_a_file_ends_the_scan() {
             "3:12: `type` is not supported yet",
         ),
         (
-            models(
-                "  - package: p\n    function: f\n    arguments: 1\n    flows:\n      \
-                 - {from: arg5, to: result}\n",
-            ),
-            "7:16: the function has no argument at `arg5`",
+            models("  - {package: p, function: f, arguments: 1, flows: []}\n"),
+            "3:42: `arguments` is for the shipped files only",
         ),
         (
             models(
-                "  - {package: p, function: f, arguments: 0..2, flows: [{from: arg2.., to: \
-                 result}]}\n",
+                "  - {package: p, function: f, flows: [{from: arg0, to: result, write: replace}]}\n",
             ),
-            "3:63: the function has no argument at `arg2..`",
+            "3:71: `write: replace` cannot write to `result`",
         ),
+        (
+            models("  - {package: p, function: \"f()\", flows: []}\n"),
+            "3:28: `function` is a name of letters, digits and `_`",
+        ),
+        (
+            models("  - {package: p, function: \"f \", flows: []}\n"),
+            "3:28: `function` is a name of letters, digits and `_`",
+        ),
+        (
+            models("  - {package: p, function: \"*\", flows: []}\n"),
+            "3:28: `function` is a name of letters, digits and `_`",
+        ),
+        (
+            models("  - {package: p, function: f-all, flows: []}\n"),
+            "3:28: `function` is a name of letters, digits and `_`",
+        ),
+        (
+            models("  - {package: p, function: 1f, flows: []}\n"),
+            "3:28: `function` is a name of letters, digits and `_`",
+        ),
+        (
+            models("  - {package: \"a b\", function: f, flows: []}\n"),
+            "3:15: expected the name of a package",
+        ),
+        (
+            models("  - {package: .a, function: f, flows: []}\n"),
+            "3:15: expected the name of a package",
+        ),
+        (
+            models("  - {package: a., function: f, flows: []}\n"),
+            "3:15: expected the name of a package",
+        ),
+        (
+            models("  - {package: a/, function: f, flows: []}\n"),
+            "3:15: expected the name of a package",
+        ),
+        (
+            models("  - {package: \"a@v2\", function: f, flows: []}\n"),
+            "3:15: expected the name of a package",
+        ),
+        (
+            models("  - {package: \"https://a\", function: f, flows: []}\n"),
+            "3:15: expected the name of a package",
+        ),
+        ("---\n".to_string(), "1:1: the vocab file is empty"),
         (
             models(&format!("{good}{good}")),
             "4:28: the function `p.f` has an entry already",
@@ -263,7 +304,18 @@ fn a_folder_that_cannot_be_a_vocab_ends_the_scan() {
     assert_refused(
         &other("vocab/a.yml"),
         &["vocab"],
-        "vocab/a.yml`: a vocab file belongs in `python/` or `go/`",
+        "vocab/a.yml` must be in the folder `python` or `go` of the folder given with `--vocab`",
+    );
+    assert_refused(
+        &[good],
+        &["vocab/python"],
+        "vocab/python/a.yaml` must be in the folder `python` or `go`",
+    );
+    let slash = models("  - {package: a/b, function: f, flows: []}\n");
+    assert_refused(
+        &[("vocab/python/a.yaml", &slash)],
+        &["vocab"],
+        "3:15: expected the name of a package",
     );
     assert_refused(
         &[good],
@@ -282,13 +334,14 @@ fn a_folder_that_cannot_be_a_vocab_ends_the_scan() {
     );
 }
 
-/// What is no vocab file is left alone, as is a hidden folder, such as `.git`.
+/// What is no vocab file is left alone, as is all that is hidden at the top, such as `.git`.
 #[test]
 fn other_files_in_a_vocab_folder_are_ignored() {
     let project = Project::new();
     project.write("src/a.py", "x = 1\n");
     project.write("vocab/README.md", "none");
     project.write("vocab/.git/config.yaml", "none");
+    project.write("vocab/.pre-commit-config.yaml", "none");
     let entry = models("  - {package: p, function: f, flows: []}\n");
     project.write("vocab/go/more/a.yml", &entry);
     let out = project.run(&["scan", "--rules", "rules.yaml", "--vocab", "vocab", "src"]);
@@ -424,18 +477,18 @@ func main() {
     assert_described("go", entries, &[GO_MOD, ("main.go", main)]);
 }
 
-/// Without an entry a function is taken to fill what it gets the address of. One that says what the
-/// guess says of the result is believed, and fills nothing.
+/// An entry is about the result. What a function gets the address of is filled as without it.
 #[test]
-fn a_go_entry_that_says_the_same_as_the_guess_is_believed() {
-    let entries = "  - {package: p, function: Load, flows: [{from: arg0.., to: result}]}\n";
+fn a_go_entry_leaves_what_is_filled_to_the_guess() {
+    let entries = "  - {package: p, function: Unmarshal, flows: []}\n";
     let main = "package app
 import \"p\"
+type T struct{ Name string }
 func main() {
-	var out string
-	p.Load(src(), &out)
-	sink(out)
-	sink(p.Load(src(), &out)) // still
+	var c T
+	err := p.Unmarshal(src(), &c)
+	sink(c.Name) // still
+	sink(err)
 }
 ";
     assert_described("go", entries, &[GO_MOD, ("main.go", main)]);
@@ -769,8 +822,9 @@ def main():
         "package app
 import . \"example.com/customlib\"
 func main() {
-	Count(src())
-	sink(Count(src()))
+	x := src()
+	Count(x)
+	sink(Count(x))
 }
 ",
     );
@@ -784,20 +838,131 @@ func main() {
     assert_eq!(project.notes(&["--vocab", "vocab"]), left);
 }
 
-/// A call that has more arguments than the entry says is one of another function.
-#[test]
-fn a_call_with_more_arguments_than_the_entry_says_keeps_its_note() {
+impl Project {
+    /// The lines of `src/` with an incomplete place, as `file:line`.
+    fn noted(&self, args: &[&str]) -> BTreeSet<String> {
+        let mut all = vec!["scan", "--rules", "rules.yaml", "--format", "json", "src"];
+        all.extend(args);
+        let report: serde_json::Value = serde_json::from_slice(&self.run(&all).stdout).unwrap();
+        let notes = report["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter();
+        let line = |note: &serde_json::Value| {
+            let file = note["file"].as_str().unwrap();
+            let start = note["start_byte"].as_u64()? as usize;
+            let text = fs::read_to_string(self.root.join("src").join(file)).ok()?;
+            (start > 0).then(|| format!("{file}:{}", text[..start].matches('\n').count() + 1))
+        };
+        notes.filter_map(line).collect()
+    }
+}
+
+/// Scans `file` with the entries for `language` and each of `runs`. Without them every line that
+/// ends in `noted` or `explained` has a note, with them only those that end in `noted`.
+fn assert_noted(
+    language: &str,
+    models_yaml: &str,
+    path: &str,
+    text: &str,
+    runs: &[&[&str]],
+) -> Project {
     let project = Project::new();
-    let entry = "  - {package: customlib, function: count, arguments: 1, flows: []}\n";
-    project.write("vocab/python/a.yaml", &models(entry));
-    project.write(
-        "src/a.py",
-        "from customlib import count\n\ncount(src())\ncount(src(), 1)\nsink(count(src(), 1))\n",
-    );
-    let left = BTreeSet::from(["a.py: count(src(), 1)".to_string()]);
-    assert_eq!(project.notes(&["--vocab", "vocab"]), left);
-    let found = BTreeSet::from(["a.py:5".to_string()]);
-    assert_eq!(project.reported(&["vocab"]), found);
+    project.write(&format!("vocab/{language}/a.yaml"), &models(models_yaml));
+    project.write("src/go.mod", GO_MOD.1);
+    project.write(&format!("src/{path}"), text);
+    let lines = |end: &str| {
+        let lines = text.lines().enumerate();
+        let lines = lines.filter(|(_, line)| line.ends_with(end));
+        lines
+            .map(|(number, _)| format!("{path}:{}", number + 1))
+            .collect::<BTreeSet<_>>()
+    };
+    let (noted, explained) = (lines("noted"), lines("explained"));
+    let both: BTreeSet<String> = noted.union(&explained).cloned().collect();
+    for &flags in runs {
+        assert_eq!(project.noted(flags), both, "{flags:?}");
+        let described = [flags, &["--vocab", "vocab"]].concat();
+        assert_eq!(project.noted(&described), noted, "{flags:?}");
+    }
+    project
+}
+
+/// With a second argument that is not written out, data could be written to it or handed to it,
+/// which no entry says yet: the note stays.
+#[test]
+fn a_python_call_keeps_its_note_if_two_arguments_are_not_literals() {
+    let entries = "  - {package: customlib, function: count, flows: []}
+  - {package: customlib, function: apply, flows: []}
+  - {package: customlib, function: decode, flows: []}
+";
+    let text = "import customlib
+from customlib import apply, count
+
+def cb(x):
+    sink(x)
+
+def one(x):
+    count(x)  # explained
+    count(src())  # explained
+    count(x, \"a\")  # explained
+    count(\"a\", \"b\")  # explained
+    customlib.count(x)  # explained
+
+def two(base, obj, x, xs, kw):
+    apply(cb, src())  # noted
+    customlib.apply(lambda y: sink(y), src())  # noted
+    customlib.decode(src(), obj)  # noted
+    count(base, src())  # noted
+    count(x, key=base)  # noted
+    count(*xs)  # noted
+    count(**kw)  # noted
+";
+    let runs: &[&[&str]] = &[&[], &["--report-lost-taint"]];
+    assert_noted("python", entries, "a.py", text, runs);
+}
+
+/// In Go a call as the only argument may pass several results.
+#[test]
+fn a_go_call_keeps_its_note_if_it_may_pass_two_values_that_are_not_literals() {
+    let entries = "  - {package: example.com/customlib, function: Count, flows: []}
+  - {package: example.com/customlib, function: Apply, flows: []}
+  - {package: example.com/customlib, function: Decode, flows: []}
+";
+    let text = "package app
+import \"example.com/customlib\"
+type T struct{ Name string }
+func cb(x string) { sink(x) }
+func pair() (func(string), string) { return cb, src() }
+func main() {
+	one(src())
+	two(src(), src(), &T{}, []string{src()})
+}
+func one(x string) {
+	customlib.Count(x) // explained
+	customlib.Count(x, \"a\") // explained
+	go customlib.Count(x) // noted
+	defer customlib.Count(x) // noted
+}
+func two(x string, base string, p *T, xs []string) {
+	customlib.Count(src()) // noted
+	sink(customlib.Count(src())) // noted
+	customlib.Apply(pair()) // noted
+	customlib.Apply(cb, src()) // noted
+	customlib.Apply(func(y string) { sink(y) }, src()) // noted
+	customlib.Decode(src(), p) // noted
+	var c T
+	customlib.Decode(src(), &c) // noted
+	customlib.Count(base, x) // noted
+	customlib.Count(xs...) // noted
+}
+";
+    let project = assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
+    // Without it, only the `go` statement is noted, with and without the entries.
+    assert_eq!(project.noted(&[]), project.noted(&["--vocab", "vocab"]));
+    // The result follows the entry all the same.
+    let reported = project.reported(&["vocab"]);
+    assert!(!reported.contains("a.go:18"), "{reported:?}");
 }
 
 /// An entry that says no more than the guess keeps the finding and still explains the call.
@@ -840,4 +1005,203 @@ sink(customlib)
 ";
     let files = [("module.py", module), ("imported.py", imported)];
     assert_described("python", entries, &files);
+}
+
+/// Where the module of an entry is in the scan, its source says what it does, whatever it holds.
+#[test]
+fn a_python_module_of_the_project_wins_over_an_entry() {
+    let entries = "  - {package: customlib, function: count, flows: []}
+  - {package: customlib.sub, function: count, flows: []}
+";
+    let using = "import customlib
+import customlib.sub
+from customlib import count
+
+sink(customlib.count(src()))  # still
+sink(customlib.sub.count(src()))  # still
+sink(count(src()))  # still
+";
+    let made = "count = make()\n";
+    let modules: [&[(&str, &str)]; 5] = [
+        &[("customlib.py", made)],
+        &[("customlib.py", "class count(str):\n    pass\n")],
+        &[(
+            "customlib.py",
+            "def __getattr__(name):\n    return make(name)\n",
+        )],
+        &[("customlib/__init__.py", "from fakelib import count\n")],
+        &[("src/customlib/__init__.py", made)],
+    ];
+    for module in modules {
+        let files = [module, &[("a.py", using)]].concat();
+        assert_described("python", entries, &files);
+    }
+    // A module with a name that is like that of the entry is another one.
+    let using = "from customlib import count\n\nsink(count(src()))\n";
+    let other = ("mycustomlib/customlib_too.py", made);
+    assert_described("python", entries, &[other, ("a.py", using)]);
+}
+
+/// The same for the packages of Go.
+#[test]
+fn a_go_package_of_the_project_wins_over_an_entry() {
+    let entries = "  - {package: example.com/app/vars, function: Count, flows: []}
+  - {package: example.com/app/types, function: Count, flows: []}
+  - {package: example.com/app/tags, function: Count, flows: []}
+";
+    let using = "package app
+import (
+	\"example.com/app/tags\"
+	\"example.com/app/types\"
+	\"example.com/app/vars\"
+)
+func using() {
+	sink(vars.Count(src())) // still
+	sink(types.Count(src())) // still
+	sink(tags.Count(src())) // still
+}
+";
+    let dot = "package app
+import . \"example.com/app/vars\"
+func dot() {
+	sink(Count(src())) // still
+}
+";
+    let files = [
+        GO_MOD,
+        ("using.go", using),
+        ("dot.go", dot),
+        ("vars/v.go", "package vars\nvar Count = mk()\n"),
+        ("types/t.go", "package types\ntype Count string\n"),
+        ("tags/a.go", "package tags\n"),
+        (
+            "tags/b.go",
+            "//go:build plan9\n\npackage tags\nfunc Count(x string) string { return x }\n",
+        ),
+    ];
+    assert_described("go", entries, &files);
+}
+
+/// A `vendor/` folder is not scanned, so what is in it is code outside the scan.
+#[test]
+fn a_go_entry_holds_for_a_package_in_vendor() {
+    let entries = "  - {package: example.com/vendored, function: Count, flows: []}\n";
+    let using = "package app
+import \"example.com/vendored\"
+func using() {
+	sink(vendored.Count(src()))
+}
+";
+    let vendored = "package vendored\nfunc Count(x string) string { return x }\n";
+    let files = [
+        GO_MOD,
+        ("using.go", using),
+        ("vendor/example.com/vendored/v.go", vendored),
+    ];
+    assert_described("go", entries, &files);
+}
+
+/// A name that something else may bind, in any state it can have where it is used, is not surely
+/// the described function.
+#[test]
+fn a_python_entry_needs_a_name_that_nothing_else_may_bind() {
+    let entries = "  - {package: customlib, function: count, flows: []}\n";
+    let star_after = "from customlib import count
+from otherlib import *
+
+sink(count(src()))  # still
+";
+    let late_module = "class P:
+    def count(self, x):
+        return x
+
+c = P()
+
+def f():
+    sink(c.count(src()))  # still
+
+f()
+import customlib as c
+f()
+";
+    let late_name = "from fakelib import count
+
+def f():
+    sink(count(src()))  # still
+
+f()
+from customlib import count
+f()
+";
+    let star_before = "from otherlib import *
+from customlib import count
+
+sink(count(src()))
+";
+    let files = [
+        ("star_after.py", star_after),
+        ("late_module.py", late_module),
+        ("late_name.py", late_name),
+        ("star_before.py", star_before),
+    ];
+    assert_described("python", entries, &files);
+}
+
+/// `f(g())` passes every result of `g`, so a call as the only argument may be at any position.
+#[test]
+fn a_go_entry_takes_a_lone_call_for_all_arguments_from_there() {
+    let entries = "  - {package: p, function: Second, flows: [{from: arg1, to: result}]}
+  - {package: p, function: Rest, flows: [{from: arg1.., to: result}]}
+";
+    let main = "package app
+import \"p\"
+func pair() (string, string) { return \"k\", src() }
+func main() {
+	sink(p.Second(pair())) // still
+	sink(p.Rest(pair())) // still
+	sink(p.Second(src(), 1))
+}
+";
+    assert_described("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// A name that an import writes wins over one that is guessed from a path, and two guesses of one
+/// name say nothing.
+#[test]
+fn a_go_entry_needs_a_name_that_one_import_surely_has() {
+    let entries = "  - {package: example.com/customlib, function: Count, flows: []}\n";
+    let using = |imports: &str| {
+        format!(
+            "package app\nimport (\n{imports})\nfunc f() {{\n\tsink(customlib.Count(src())) // still\n}}\n"
+        )
+    };
+    let written = using("\tcustomlib \"example.com/other\"\n\t\"example.com/customlib\"\n");
+    let written_last = using("\t\"example.com/customlib\"\n\tcustomlib \"example.com/other\"\n");
+    let guessed = using("\t\"example.com/go-customlib\"\n\t\"example.com/customlib\"\n");
+    let guessed_last = using("\t\"example.com/customlib\"\n\t\"example.com/go-customlib\"\n");
+    let files = [
+        GO_MOD,
+        ("written.go", &written),
+        ("written_last.go", &written_last),
+        ("guessed.go", &guessed),
+        ("guessed_last.go", &guessed_last),
+    ];
+    assert_described("go", entries, &files);
+}
+
+/// The language is that of the folder, also for a file that is in both.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_linked_in_both_folders_counts_for_both() {
+    let project = Project::new();
+    let entry = models("  - {package: p, function: Count, flows: []}\n");
+    project.write("vocab/python/a.yaml", &entry);
+    fs::create_dir_all(project.root.join("vocab/go")).unwrap();
+    let link = project.root.join("vocab/go/a.yaml");
+    std::os::unix::fs::symlink("../python/a.yaml", link).unwrap();
+    project.write("src/a.py", "from p import Count\n\nsink(Count(src()))\n");
+    let main = "package app\nimport \"p\"\nfunc main() {\n\tsink(p.Count(src()))\n}\n";
+    project.write("src/a.go", main);
+    assert_eq!(project.reported(&[]).len(), 2);
+    assert_eq!(project.reported(&["vocab"]), BTreeSet::new());
 }
