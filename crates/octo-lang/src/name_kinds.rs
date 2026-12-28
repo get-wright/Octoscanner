@@ -113,8 +113,13 @@ impl Names {
             }
             "preproc_include" => self.note_field(node, "path", NameKind::Place),
             "using_declaration" => self.note_all(node, NameKind::Place),
-            // `[a]` and `[&a]`; in `[a = b]` the initializer is a node of its own.
-            "lambda_capture_specifier" => {
+            // `[a]` and `[&a]`; in `[a = b]` the initializer is a node of its own. A lost parser
+            // sees captures in `new T *[n]` as well.
+            "lambda_capture_specifier"
+                if node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "lambda_expression") =>
+            {
                 for capture in named_children(node) {
                     if matches!(capture.kind(), "identifier" | "parameter_pack_expansion") {
                         self.note(capture, NameKind::Declared);
@@ -218,26 +223,35 @@ impl Names {
                 }
             }
             "literal_value" => self.note_keys(node, NameKind::Member),
-            // The grammar reads `a[i.x][j]` and `f[*p](x)` as types with type arguments. Where it
-            // could be an index, what is in the brackets and in front of them are values.
+            // The grammar reads `f[T](x)` and `a[i.x][j]` as types with type arguments.
             "type_conversion_expression" | "type_instantiation_expression" => {
                 if let Some(ty) = node.child_by_field_name("type")
                     && ty.kind() == "generic_type"
-                    && ty
-                        .child_by_field_name("type_arguments")
-                        .is_some_and(|arguments| arguments.named_child_count() == 1)
+                    && let Some(base) = ty.child_by_field_name("type")
+                    && let Some(arguments) = ty.child_by_field_name("type_arguments")
                 {
-                    let mut rest = vec![ty];
-                    while let Some(part) = rest.pop() {
-                        match part.kind() {
-                            "type_identifier" => self.note(part, NameKind::Plain),
-                            "package_identifier" => self.note(part, NameKind::Plain),
-                            _ => rest.extend(named_children(part)),
+                    self.note_read(base);
+                    // One argument can be an index, and so can what follows it.
+                    if arguments.named_child_count() == 1 {
+                        let operand = node.child_by_field_name("operand");
+                        for part in named_children(node).filter(|&c| Some(c) != operand) {
+                            self.note_read(part);
                         }
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Notes that the grammar's types and packages in `node` can be values.
+    fn note_read(&mut self, node: Node<'_>) {
+        let mut rest = vec![node];
+        while let Some(node) = rest.pop() {
+            if matches!(node.kind(), "type_identifier" | "package_identifier") {
+                self.note(node, NameKind::Plain);
+            }
+            rest.extend(named_children(node));
         }
     }
 
@@ -462,7 +476,8 @@ fn possible_arguments<'t>(
             .or_else(|| named_children(declarator).next())?;
     }
     let name = declarator.child_by_field_name("declarator")?;
-    if declarator.kind() != "function_declarator" || name.kind() != "identifier" {
+    let is_name = matches!(name.kind(), "identifier" | "structured_binding_declarator");
+    if declarator.kind() != "function_declarator" || !is_name {
         return None;
     }
     let list = declarator.child_by_field_name("parameters")?;

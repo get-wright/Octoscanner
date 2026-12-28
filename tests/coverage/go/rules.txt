@@ -2673,6 +2673,11 @@ func indexedThrough(x U) {
 	_ = argv[x.a][x.b] //~ report
 }
 
+func indexedThree(x U) {
+	x.a[x.b][argv.x][x.c](1) //~ report
+	argv[int, string](1) //~ report
+}
+
 === rule-name-of-a-type
 --- rule
 pattern: argv
