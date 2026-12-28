@@ -10,7 +10,8 @@ use octo_core::{
     IncompleteCode, IncompleteSiteKey, IndirectArgConstraint, IndirectSinkHint, LanguageId,
     NormalizedAst, RawSpecMatch, RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bound sink requirement attached to one [`IlNodeId`] or [`BasicBlockId`] terminator.
@@ -218,6 +219,80 @@ pub(crate) fn ast_span_of(
     origin_range
 }
 
+/// The instructions or the reads of a function. A match looks for its own by node or by place, and
+/// a file can have thousands of matches, so both are indexed when a match first asks.
+struct Sites<T> {
+    all: Vec<T>,
+    by_node: OnceCell<FxHashMap<AstNodeId, Vec<usize>>>,
+    by_start: OnceCell<Vec<usize>>,
+}
+
+trait Site {
+    fn node(&self) -> Option<AstNodeId>;
+    fn span(&self) -> ByteSpan;
+}
+
+impl<T: Site> Sites<T> {
+    fn new(all: Vec<T>) -> Self {
+        Self {
+            all,
+            by_node: OnceCell::new(),
+            by_start: OnceCell::new(),
+        }
+    }
+
+    /// Those of `node`, in the order of `all`.
+    fn of(&self, node: AstNodeId) -> impl Iterator<Item = &T> {
+        let by_node = self.by_node.get_or_init(|| {
+            let mut by_node = FxHashMap::<AstNodeId, Vec<usize>>::default();
+            for (at, site) in self.all.iter().enumerate() {
+                if let Some(node) = site.node() {
+                    by_node.entry(node).or_default().push(at);
+                }
+            }
+            by_node
+        });
+        let found = by_node.get(&node).into_iter().flatten();
+        found.map(|&at| &self.all[at])
+    }
+
+    /// Those that lie in `span`, in the order of `all`.
+    fn inside(&self, span: ByteSpan) -> impl Iterator<Item = &T> {
+        let start = |at: &usize| self.all[*at].span().start;
+        let by_start = self.by_start.get_or_init(|| {
+            let mut by_start: Vec<usize> = (0..self.all.len()).collect();
+            by_start.sort_by_key(start);
+            by_start
+        });
+        let from = by_start.partition_point(|at| start(at) < span.start);
+        let starting = by_start[from..].iter().copied();
+        let mut found: Vec<usize> = starting
+            .take_while(|at| start(at) <= span.end)
+            .filter(|&at| self.all[at].span().end <= span.end)
+            .collect();
+        found.sort_unstable();
+        found.into_iter().map(|at| &self.all[at])
+    }
+}
+
+impl Site for InstrSite {
+    fn node(&self) -> Option<AstNodeId> {
+        self.origin_ast
+    }
+    fn span(&self) -> ByteSpan {
+        self.span
+    }
+}
+
+impl Site for RvalSite {
+    fn node(&self) -> Option<AstNodeId> {
+        self.origin_ast
+    }
+    fn span(&self) -> ByteSpan {
+        self.span
+    }
+}
+
 struct InstrSite {
     block: BasicBlockId,
     id: IlNodeId,
@@ -358,7 +433,7 @@ pub fn bind_taint_specs_resolved(
 fn collect_sites(
     cfg: &FunctionCfg,
     ast: Option<&NormalizedAst>,
-) -> (Vec<InstrSite>, Vec<RvalSite>) {
+) -> (Sites<InstrSite>, Sites<RvalSite>) {
     let mut sites: Vec<InstrSite> = Vec::new();
     let mut rval_sites: Vec<RvalSite> = Vec::new();
 
@@ -427,7 +502,7 @@ fn collect_sites(
         }
     }
     mark_tests(cfg, ast, &mut rval_sites);
-    (sites, rval_sites)
+    (Sites::new(sites), Sites::new(rval_sites))
 }
 
 /// Sets [`RvalSite::test`]. The test of a branch that an instruction also reads is a value, as the
@@ -535,31 +610,27 @@ fn bind_taint_specs_inner(
                     }
                 } else {
                     if resolve_origins {
-                        for rs in &rval_sites {
-                            if span_contains(target_span, rs.span) {
-                                bound
-                                    .rval_sources
-                                    .entry(RvalKey {
-                                        origin_ast: rs.origin_ast,
-                                        span: rs.origin_range,
-                                    })
-                                    .or_default()
-                                    .push(BoundSource {
-                                        file: src_file,
-                                        span: src_span,
-                                    });
-                            }
+                        for rs in rval_sites.inside(target_span) {
+                            bound
+                                .rval_sources
+                                .entry(RvalKey {
+                                    origin_ast: rs.origin_ast,
+                                    span: rs.origin_range,
+                                })
+                                .or_default()
+                                .push(BoundSource {
+                                    file: src_file,
+                                    span: src_span,
+                                });
                         }
                     } else {
                         bound.nonexact_source_spans.push(target_span);
                     }
-                    for site in &sites {
-                        if span_contains(target_span, site.span) {
-                            bound.sources.entry(site.id).or_default().push(BoundSource {
-                                file: src_file,
-                                span: src_span,
-                            });
-                        }
+                    for site in sites.inside(target_span) {
+                        bound.sources.entry(site.id).or_default().push(BoundSource {
+                            file: src_file,
+                            span: src_span,
+                        });
                     }
                 }
             }
@@ -582,22 +653,18 @@ fn bind_taint_specs_inner(
                     }
                 } else {
                     if resolve_origins {
-                        for rs in &rval_sites {
-                            if span_contains(target_span, rs.span) {
-                                bound.rval_sanitizers.insert(RvalKey {
-                                    origin_ast: rs.origin_ast,
-                                    span: rs.origin_range,
-                                });
-                            }
+                        for rs in rval_sites.inside(target_span) {
+                            bound.rval_sanitizers.insert(RvalKey {
+                                origin_ast: rs.origin_ast,
+                                span: rs.origin_range,
+                            });
                         }
                     } else {
                         bound.nonexact_sanitizer_spans.push(target_span);
                     }
-                    for site in &sites {
-                        if span_contains(target_span, site.span) {
-                            bound.sanitizers.insert(site.id);
-                            bound.nonexact_sanitized_instrs.insert(site.id);
-                        }
+                    for site in sites.inside(target_span) {
+                        bound.sanitizers.insert(site.id);
+                        bound.nonexact_sanitized_instrs.insert(site.id);
                     }
                 }
             }
@@ -635,7 +702,7 @@ fn bind_taint_specs_inner(
         ast,
         specs,
         rule_id,
-        &rval_sites,
+        &rval_sites.all,
         &resolve_span,
         resolve_origins,
         &mut bound,
@@ -739,8 +806,8 @@ struct SinkPlaces {
 fn sink_places(
     cfg: &FunctionCfg,
     ast: Option<&NormalizedAst>,
-    sites: &[InstrSite],
-    rval_sites: &[RvalSite],
+    sites: &Sites<InstrSite>,
+    rval_sites: &Sites<RvalSite>,
     specs: &[RawSpecMatch],
     spec: &RawSpecMatch,
 ) -> SinkPlaces {
@@ -758,11 +825,9 @@ fn sink_places(
     let values = focused_values(cfg, ast, rval_sites, focus, spec.exact);
     let mut checked: Vec<_> = values.iter().map(|v| value_check(v, focus)).collect();
     // What an expression that is not followed, as `co_await a`, is made of is in its instruction.
-    let is_unfollowed = sites
-        .iter()
-        .any(|site| site.is_opaque && site.origin_ast == Some(focus.node));
+    let is_unfollowed = sites.of(focus.node).any(|site| site.is_opaque);
     if checked.is_empty() || is_unfollowed {
-        let opaque = sites.iter().filter(|site| site.is_opaque);
+        let opaque = sites.all.iter().filter(|site| site.is_opaque);
         let opaque: BTreeSet<IlNodeId> = opaque.map(|site| site.id).collect();
         let is_opaque =
             |owner: &&RvalOwner| matches!(owner, RvalOwner::Instr(id) if opaque.contains(id));
@@ -790,7 +855,7 @@ fn value_check(value: &RvalSite, focus: FocusTarget) -> (RvalOwner, Option<Focus
 
 /// An element is not tainted by its index, but a sink that is a value sees the indexes in it.
 fn checked_indexes(
-    rval_sites: &[RvalSite],
+    rval_sites: &Sites<RvalSite>,
     specs: &[RawSpecMatch],
     rule_id: RuleId,
     focus: FocusTarget,
@@ -811,12 +876,9 @@ fn checked_indexes(
     let is_in_test = |test: Option<ByteSpan>| {
         test.is_some_and(|test| test != focus.span && span_contains(focus.span, test))
     };
-    let indexes = rval_sites.iter().filter(|value| {
-        value.is_index
-            && span_contains(focus.span, value.span)
-            && !is_in_test(value.test)
-            && !is_clean(value.span)
-    });
+    let indexes = rval_sites
+        .inside(focus.span)
+        .filter(|value| value.is_index && !is_in_test(value.test) && !is_clean(value.span));
     indexes.map(|v| value_check(v, focus)).collect()
 }
 
@@ -825,15 +887,13 @@ fn checked_indexes(
 /// instruction that reads it. A match that is computed, which means that it has an instruction of its
 /// own, such as a call, is left to stand for that instruction.
 fn value_only(
-    sites: &[InstrSite],
-    rval_sites: &[RvalSite],
+    sites: &Sites<InstrSite>,
+    rval_sites: &Sites<RvalSite>,
     spec: &RawSpecMatch,
 ) -> Option<FocusTarget> {
     let (node, span) = (spec.ast_node, spec.match_span);
-    let is_read = rval_sites
-        .iter()
-        .any(|value| value.origin_ast == Some(node));
-    let is_computed = sites.iter().any(|site| site.origin_ast == Some(node));
+    let is_read = rval_sites.of(node).next().is_some();
+    let is_computed = sites.of(node).next().is_some();
     (is_read && !is_computed).then_some(FocusTarget { node, span })
 }
 
@@ -841,8 +901,8 @@ fn value_only(
 fn matched_by_sink(
     cfg: &FunctionCfg,
     ast: Option<&NormalizedAst>,
-    sites: &[InstrSite],
-    rval_sites: &[RvalSite],
+    sites: &Sites<InstrSite>,
+    rval_sites: &Sites<RvalSite>,
     spec: &RawSpecMatch,
 ) -> Vec<RvalOwner> {
     // Of a match that reaches around the function, only the focus says what is meant in it.
@@ -861,18 +921,13 @@ fn matched_by_sink(
             return Vec::new();
         };
         // The value is read once in every copy of a `finally`.
-        let is_same = |other: &&RvalSite| {
-            std::ptr::eq(*other, value)
-                || (other.origin_ast.is_some() && other.origin_ast == value.origin_ast)
+        return match value.origin_ast {
+            Some(node) => rval_sites.of(node).map(|site| site.owner).collect(),
+            None => vec![value.owner],
         };
-        let same = rval_sites.iter().filter(is_same);
-        return same.map(|site| site.owner).collect();
     }
     let is_inside = |part| span_contains(span, part);
-    let instrs = sites
-        .iter()
-        .filter(|site| is_inside(site.span))
-        .map(|site| RvalOwner::Instr(site.id));
+    let instrs = sites.inside(span).map(|site| RvalOwner::Instr(site.id));
     // `return ...` and `raise ...` wrap the expression of a terminator.
     let terminators = cfg.blocks.iter().filter_map(|bb| match &bb.terminator {
         Terminator::Return(Some(rv))
@@ -891,22 +946,24 @@ fn matched_by_sink(
 fn focused_values<'a>(
     cfg: &FunctionCfg,
     ast: Option<&NormalizedAst>,
-    rval_sites: &'a [RvalSite],
+    rval_sites: &'a Sites<RvalSite>,
     focus: FocusTarget,
     exact: bool,
 ) -> Vec<&'a RvalSite> {
     let is_inside = |span| span_contains(focus.span, span);
-    let select = |is_read: &dyn Fn(&RvalSite) -> bool| -> Vec<&'a RvalSite> {
-        rval_sites.iter().filter(|value| is_read(value)).collect()
-    };
-    let named = select(&|value| {
-        value.origin_ast == Some(focus.node) || (!exact && !value.in_index && is_inside(value.span))
-    });
+    let mut named: Vec<&RvalSite> = rval_sites.of(focus.node).collect();
+    if !exact {
+        let others = rval_sites.inside(focus.span);
+        named.extend(others.filter(|v| !v.in_index && v.origin_ast != Some(focus.node)));
+        // Back in the order in which the function reads them.
+        named.sort_unstable_by_key(|&value| std::ptr::from_ref(value));
+    }
     if !named.is_empty() {
         return named;
     }
     // `x` in `x.name` is only read as a part of that.
-    let read_through = select(&|value| chain_of(cfg, value).any(|part| part == focus.node));
+    let is_part = |value: &&RvalSite| chain_of(cfg, value).any(|part| part == focus.node);
+    let read_through: Vec<_> = rval_sites.all.iter().filter(is_part).collect();
     if !read_through.is_empty() {
         return read_through;
     }
@@ -917,12 +974,12 @@ fn focused_values<'a>(
         .filter(|instr| is_inside(ast_span_of(ast, instr.origin_ast, instr.origin.range)))
         .map(|instr| instr.id)
         .collect();
-    let parts = select(&|value| {
+    let is_taken = |value: &&RvalSite| {
         !value.in_index
-            && is_inside(value.span)
             && !value.callee.is_some_and(is_inside)
             && !matches!(value.owner, RvalOwner::Instr(id) if inner.contains(&id))
-    });
+    };
+    let parts: Vec<_> = rval_sites.inside(focus.span).filter(is_taken).collect();
     let largest = parts.iter().map(|part| part.span.len()).max();
     let is_largest = |part: &&RvalSite| Some(part.span.len()) == largest;
     parts.into_iter().filter(is_largest).collect()
@@ -970,12 +1027,9 @@ pub fn unanalyzed_matches_by_role(
             continue;
         }
         let (instrs, rvals) = collect_sites(cfg, Some(ast));
-        let mut sites: Vec<(Option<AstNodeId>, ByteSpan)> = Vec::new();
-        sites.extend(instrs.iter().map(|s| (s.origin_ast, s.span)));
-        let read = rvals.iter().filter(|s| !s.in_index);
-        sites.extend(read.map(|s| (s.origin_ast, s.span)));
         // A source also binds to what is read through it.
         let bases: FxHashSet<AstNodeId> = rvals
+            .all
             .iter()
             .filter(|s| s.is_var && !s.in_index)
             .flat_map(|s| chain_of(cfg, s))
@@ -988,8 +1042,12 @@ pub fn unanalyzed_matches_by_role(
                 let is_checked = !places.checked.is_empty();
                 is_checked || (!has_value(ast, node) && !places.matched.is_empty())
             } else {
-                let is_part = |&(id, part)| id == Some(node) || span_contains(span, part);
-                bases.contains(&node) || sites.iter().any(is_part)
+                let is_read = |value: &RvalSite| !value.in_index;
+                bases.contains(&node)
+                    || instrs.of(node).next().is_some()
+                    || instrs.inside(span).next().is_some()
+                    || rvals.of(node).any(is_read)
+                    || rvals.inside(span).any(is_read)
             };
             !(is_inside(spec) && is_bound)
         });
@@ -1185,21 +1243,23 @@ fn bind_chain_bases(
 /// Code that is reached in several ways, such as a `finally`, is in several blocks, and then the
 /// instruction is selected in each of them.
 fn select_exact_instrs(
-    sites: &[InstrSite],
+    sites: &Sites<InstrSite>,
     target_ast: AstNodeId,
     target_span: ByteSpan,
 ) -> Vec<IlNodeId> {
-    let same_node = sites.iter().find(|s| s.origin_ast == Some(target_ast));
+    let same_node = sites.of(target_ast).next();
     let selected = same_node.or_else(|| {
-        let inside = sites.iter().filter(|s| span_contains(target_span, s.span));
+        let inside = sites.inside(target_span);
         inside.max_by_key(|s| (s.span.len(), s.id.0))
     });
     let Some(selected) = selected else {
         return Vec::new();
     };
-    let copies = sites.iter().filter(|s| {
-        s.block != selected.block && s.origin_ast.is_some() && s.origin_ast == selected.origin_ast
-    });
+    let same = selected
+        .origin_ast
+        .into_iter()
+        .flat_map(|node| sites.of(node));
+    let copies = same.filter(|s| s.block != selected.block);
     std::iter::once(selected)
         .chain(copies)
         .map(|s| s.id)
@@ -1208,17 +1268,16 @@ fn select_exact_instrs(
 
 /// Selects the matching non-synthetic `Rval` site for an `exact: true` non-call spec.
 fn select_exact_rval(
-    sites: &[RvalSite],
+    sites: &Sites<RvalSite>,
     target_ast: AstNodeId,
     target_span: ByteSpan,
 ) -> Option<&RvalSite> {
-    if let Some(site) = sites.iter().find(|s| s.origin_ast == Some(target_ast)) {
+    if let Some(site) = sites.of(target_ast).next() {
         return Some(site);
     }
     sites
-        .iter()
+        .inside(target_span)
         // An index inside the match is not the match.
         .filter(|s| !s.in_index || s.span == target_span)
-        .filter(|s| span_contains(target_span, s.span))
         .max_by_key(|s| s.span.len())
 }
