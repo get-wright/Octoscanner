@@ -10,6 +10,7 @@
 use crate::bind::BoundTaintSpecs;
 use crate::call::{Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver};
 use crate::env::{Change, Env, Value};
+use crate::groups::call_groups;
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
@@ -509,54 +510,14 @@ pub fn callee_first_file_batches(
         }
     }
 
-    // Tarjan without recursion, since a chain of files can be as long as the project. It emits
-    // a component after every component it calls.
     let calls: Vec<Vec<usize>> = calls.into_iter().map(|c| c.into_iter().collect()).collect();
-    let mut order = vec![usize::MAX; files.len()];
-    let mut low = vec![0; files.len()];
-    let mut on_stack = vec![false; files.len()];
-    let mut stack = Vec::new();
-    let mut next = 0;
+    let callee = |file: usize, at: usize| calls[file].get(at).copied();
     let mut batches = Vec::new();
     let mut batch: Vec<FileId> = Vec::new();
-    for root in 0..files.len() {
-        if order[root] != usize::MAX {
-            continue;
-        }
-        let mut frames = vec![(root, 0)];
-        while let Some(&mut (v, ref mut child)) = frames.last_mut() {
-            if *child == 0 && order[v] == usize::MAX {
-                order[v] = next;
-                low[v] = next;
-                next += 1;
-                stack.push(v);
-                on_stack[v] = true;
-            }
-            if let Some(&w) = calls[v].get(*child) {
-                *child += 1;
-                if order[w] == usize::MAX {
-                    frames.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(order[w]);
-                }
-                continue;
-            }
-            frames.pop();
-            if let Some(&(parent, _)) = frames.last() {
-                low[parent] = low[parent].min(low[v]);
-            }
-            if low[v] == order[v] {
-                while let Some(w) = stack.pop() {
-                    on_stack[w] = false;
-                    batch.push(files[w]);
-                    if w == v {
-                        break;
-                    }
-                }
-                if batch.len() >= min_files {
-                    batches.push(std::mem::take(&mut batch));
-                }
-            }
+    for group in call_groups(files.len(), 0..files.len(), callee) {
+        batch.extend(group.into_iter().map(|at| files[at]));
+        if batch.len() >= min_files {
+            batches.push(std::mem::take(&mut batch));
         }
     }
     if !batch.is_empty() {

@@ -2975,13 +2975,14 @@ fn an_edited_pointer_matches_cold_scan() {
 #[test]
 fn an_edited_function_with_a_library_name_matches_cold_scan() {
     let main = "void f() {\n    char b[9];\n    strcpy(b, src());\n    sink(b);\n}\n";
-    let own = "char *strcpy(char *a, char *b) { return a; }";
+    let own = "char *strcpy(char *a, char *b) { sink(b); return a; }";
     let hidden = "static char *strcpy(char *a, char *b) { return a; }";
     let unfit = "void strcpy(int a, int b) {}";
     // Either function may be meant.
     let converting = "void strcpy(const std::string &a, const std::string &b) {}";
     let edits = [
-        (own, 0, 0),
+        // Defined in another file: the call may mean either, so both sinks report.
+        (own, 2, 0),
         (hidden, 1, 0),
         (unfit, 1, 1),
         (converting, 1, 0),
@@ -3019,6 +3020,23 @@ fn an_edited_function_with_a_library_name_matches_cold_scan() {
                 &["--report-lost-taint"],
             );
         }
+        // Defined in the file of the call: that one alone, which does nothing.
+        adapter.write(&own_file, "");
+        adapter.write(&main_file, format!("{hidden}\n{main}"));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(
+            result.report.findings.len(),
+            0,
+            "{language}: in the same file"
+        );
+        assert_matches_cold(
+            hidden,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
     }
 }
 

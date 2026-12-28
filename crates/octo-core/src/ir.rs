@@ -201,6 +201,10 @@ pub enum RvalKind {
 /// unpacked expressions stay in [`CallInstr::args`].
 pub const UNPACKED_ARGS_MARKER: &str = "*";
 
+/// Like [`UNPACKED_ARGS_MARKER`], for a C++ pack, `xs...`: one for each in the call. It only says
+/// that the number of arguments is not the number written.
+pub const PACK_MARKER: &str = "...";
+
 /// Call target inside [`CallInstr`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CallTarget {
@@ -270,6 +274,14 @@ pub struct CallInstr {
     pub receiver: Option<Rval>,
     pub args: Vec<Rval>,
     pub kwargs: Vec<(String, Rval)>,
+}
+
+impl CallInstr {
+    /// How many of the arguments are a C++ pack, `xs...`.
+    pub fn packs(&self) -> usize {
+        let marks = self.kwargs.iter().filter(|(name, _)| name == PACK_MARKER);
+        marks.count()
+    }
 }
 
 /// Linearized 3-address instruction payload.

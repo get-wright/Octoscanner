@@ -1742,31 +1742,6 @@ fn watch_reports_malformed_go_metadata_like_scan() {
     watch.expect("fixed go.mod", &cold);
 }
 
-/// The solver goes one call deeper for each function of a chain, on whatever thread it runs.
-#[test]
-fn a_long_chain_of_calls_fits_on_the_stack_of_a_worker() {
-    const CALLS: usize = 6_000;
-    let dir = TempDir::new("long_chain");
-    let rules = dir.write(
-        "rules.yaml",
-        "rules:\n  - {id: r, languages: [go], mode: taint, message: m, severity: ERROR, \
-         pattern-sources: [{pattern: src()}], pattern-sinks: [{pattern: sink(...)}]}\n",
-    );
-    let mut code = String::from("package p\nfunc start() {\n\tf0(src())\n}\n");
-    for i in 0..CALLS {
-        code += &format!("func f{i}(p string) {{\n\tf{}(p)\n}}\n", i + 1);
-    }
-    code += &format!("func f{CALLS}(p string) {{\n\tsink(p)\n}}\n");
-    dir.write("src/a.go", &code);
-    let src = dir.path().join("src");
-    // What is checked is the stack, so a slow machine must not reach the limit on time.
-    let options = ["--jobs", "2", "--file-timeout", "600"];
-    let (_, cold) = cold_scan_json(&rules, &src, &options);
-    assert_eq!(finding_count(&cold), 1);
-    let (_watch, initial) = Watch::spawn(&rules, &src, &options, &[]);
-    assert_eq!(initial["findings"], cold["findings"]);
-}
-
 /// A header beside the including file takes precedence over the `-I` one already resolved,
 /// whatever its extension or ignore status.
 fn assert_a_shadowing_header_matches_cold(label: &str, gitignore: &str, include: &str) {
@@ -1830,4 +1805,71 @@ fn watch_says_that_fixes_are_not_applied_once_a_rule_has_one() {
     recv_json_matching(&watch.stdout, Duration::from_secs(8), "fix", |v| {
         v["header"] == cold["header"] && v["findings"] == cold["findings"]
     });
+}
+
+/// Go functions in several files, each returning what the next one returns, so that `sink` in front
+/// of the first gets `src()` from the last. The function `CUT` can stop calling the next one.
+struct ChainOfCalls;
+
+impl ChainOfCalls {
+    /// Enough that a walk of the calls which called itself for each one runs out of stack.
+    const LENGTH: usize = 24_000;
+    const PER_FILE: usize = 2_000;
+    const CUT: usize = Self::LENGTH / 2;
+
+    fn file(file: usize, is_cut: bool) -> (String, String) {
+        let mut code = String::from("package a\n");
+        for i in file * Self::PER_FILE..(file + 1) * Self::PER_FILE {
+            let returned = if i + 1 == Self::LENGTH {
+                "src()".to_string()
+            } else if is_cut && i == Self::CUT {
+                "\"\"".to_string()
+            } else {
+                format!("f{}()", i + 1)
+            };
+            code += &format!("func f{i}() string {{ return {returned} }}\n");
+        }
+        if file == 0 {
+            code += "func main() { sink(f0()) }\n";
+        }
+        (format!("src/m{file}.go"), code)
+    }
+}
+
+/// A scan and a watch follow a chain as long as the project, and see one call of it go and come
+/// back. The walks of calls and of base classes have tests of their own, on a small stack.
+#[test]
+fn a_chain_of_calls_as_long_as_the_project_is_followed() {
+    let dir = TempDir::new("long_chain");
+    let rules = dir.write(
+        "rules.yaml",
+        "rules:\n  - {id: r, languages: [go], mode: taint, message: m, severity: ERROR, \
+         pattern-sources: [{pattern: src()}], pattern-sinks: [{pattern: sink(...)}]}\n",
+    );
+    for file in 0..ChainOfCalls::LENGTH / ChainOfCalls::PER_FILE {
+        let (name, code) = ChainOfCalls::file(file, false);
+        dir.write(&name, &code);
+    }
+    let src = dir.path().join("src");
+    // What is checked is the stack, so a slow machine must not reach the limit on time.
+    let options = ["--jobs", "2", "--file-timeout", "600"];
+    let (_, whole) = cold_scan_json(&rules, &src, &options);
+    assert_eq!(finding_count(&whole), 1);
+    let (watch, initial) = Watch::spawn(&rules, &src, &options, &[]);
+    assert_eq!(initial["findings"], whole["findings"]);
+
+    let next_cycle = |label: &str, expected: &Value| {
+        recv_json_matching(&watch.stdout, Duration::from_secs(120), label, |v| {
+            v["findings"] == expected["findings"] && v["completeness"] == expected["completeness"]
+        });
+    };
+    let (name, code) = ChainOfCalls::file(ChainOfCalls::CUT / ChainOfCalls::PER_FILE, true);
+    dir.write(&name, &code);
+    let (_, cut) = cold_scan_json(&rules, &src, &options);
+    assert_eq!(finding_count(&cut), 0);
+    next_cycle("one call cut", &cut);
+
+    let (name, code) = ChainOfCalls::file(ChainOfCalls::CUT / ChainOfCalls::PER_FILE, false);
+    dir.write(&name, &code);
+    next_cycle("the call restored", &initial);
 }

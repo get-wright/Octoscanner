@@ -344,7 +344,7 @@ void plain(int n) {
     char *p = src();
     strlen(p);
     sprintf(p, "x");
-    sink(p - 3); //~ report, gap #147
+    sink(p - 3); //~ report
     char *q = src();
     strcpy(q, n);
     sink(q - n); //~ report
@@ -353,7 +353,7 @@ void global(int n) {
     char *p = src();
     ::strlen(p);
     sprintf(p, "x");
-    sink(p - 3); //~ report, gap #147
+    sink(p - 3); //~ report
     char *q = src();
     ::strcpy(q, n);
     sink(q - n); //~ report
@@ -362,14 +362,266 @@ void parameter(void (*printf)(char *&)) {
     char *p = src();
     printf(p);
     std::sprintf(p, "x");
-    sink(p - 3); //~ report, gap #147
+    sink(p - 3); //~ report
 }
 void variable() {
     void (*printf)(char *&) = advance;
     char *p = src();
     printf(p);
     sprintf(p, "x");
-    sink(p - 3); //~ report, gap #147
+    sink(p - 3); //~ report
+}
+
+=== rule-taint-library-function-with-a-stub-in-another-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+void f() {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+void g() {
+    char b[64];
+    ::strcpy(b, src());
+    sink(b); //~ report
+}
+void h() {
+    char b[64];
+    std::strcpy(b, src());
+    sink(b); //~ report
+}
+--- tests/stub.cc
+extern "C" char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-function-that-the-file-or-its-header-defines
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include "copy.h"
+char *strcat(char *to, const char *from) { return to; }
+void f() {
+    char b[64] = "";
+    strcpy(b, src());
+    ::strcpy(b, src());
+    strcat(b, src());
+    ::strcat(b, src());
+    sink(b);
+}
+--- copy.h
+inline char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-name-with-another-number-of-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+namespace n {
+    char *strcpy(char *to, const char *from, int k = 0);
+    using ::strcpy;
+}
+namespace o { char *strdup(const char *s, int a, int b) { return 0; } }
+namespace m { using ::strdup; using o::strdup; }
+void f() {
+    char b[64] = "";
+    n::strcpy(b, src(), 1);
+    sink(b);
+    sink(m::strdup(src(), 3, 4));
+}
+
+=== rule-taint-function-that-takes-a-class-of-the-project
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include "token.h"
+void f(Token t) {
+    t.s = src();
+    sink(to_string(t));
+}
+void g() {
+    Color c = (Color)(long)src();
+    sink(to_string(c)); //~ clean, gap no-issue: an own function with a library name that takes an enum, in another file
+}
+--- token.h
+struct Token { char *s; };
+enum class Color { red };
+const char *to_string(const Token &t);
+const char *to_string(Color c);
+--- token.cc
+#include "token.h"
+const char *to_string(const Token &t) { return "a"; }
+const char *to_string(Color c) { return "b"; }
+
+=== rule-taint-function-that-a-using-declaration-brings
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+namespace n { char *strcpy(char *to, const char *from); }
+using n::strcpy;
+void f() {
+    char b[64] = "";
+    strcpy(b, src());
+    sink(b);
+}
+--- n.cc
+namespace n { char *strcpy(char *to, const char *from) { return to; } }
+
+=== rule-taint-own-function-that-a-using-passes-on-beside-a-library-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+namespace n { using ::strcpy; }
+char *strcpy(char *to, const char *from) { return to; }
+void f() {
+    char b[64] = "";
+    n::strcpy(b, src());
+    sink(b); //~ clean, gap no-issue: a `using` of a library name beside an own function with as many parameters
+}
+
+=== rule-taint-variable-of-a-named-function-type-with-a-library-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+typedef void (*mover)(char *&);
+void f(mover printf) {
+    char *p = src();
+    printf(p);
+    sprintf(p, "x");
+    sink(p - 5); //~ report, gap no-issue: a variable of a named function type with a library name
+}
+
+=== rule-taint-library-call-that-expands-a-pack
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <cstring>
+template <class... E> void f(E... extra) {
+    char a[64] = "", b[64] = "";
+    std::strcpy(a, src(), extra...);
+    sink(a); //~ report
+    ::strcpy(b, src(), extra...);
+    sink(b); //~ report
+}
+template <class... A> void g(A... rest) {
+    char c[64] = "";
+    ::memcpy(c, rest...);
+    sink(c); //~ report
+}
+void h() { f(); g(src(), 4); }
+--- tests/stub.cc
+extern "C" char *strcpy(char *to, const char *from) { return to; }
+extern "C" void *memcpy(void *to, const void *from, unsigned long n) { return to; }
+
+=== rule-taint-function-with-a-class-parameter-that-gets-no-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void f(char *b) {
+    const char *s = src();
+    strcpy(b, s);
+    sink(b); //~ report
+}
+--- stub.cc
+struct Options { int k; };
+char *strcpy(char *to, const char *from, Options o = Options()) { return to; }
+
+=== rule-taint-move-with-two-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+int move(int, int);
+void f() {
+    sink(::move(src(), 1));
+}
+--- own.cc
+int move(int a, int b) { return 0; }
+
+=== rule-taint-move-of-a-range-beside-an-own-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+#include <algorithm>
+using namespace std;
+void f() {
+    char *in[2] = { (char *)src(), 0 };
+    char *out[2];
+    sink(move(in, in + 2, out)); //~ report
+}
+--- own.cc
+void *move(void *a, void *b, void *c) { return 0; }
+
+=== rule-taint-variable-with-the-name-of-a-library-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void advance(char *&p) { p += 3; }
+void (*puts)(char *&) = advance;
+void global() {
+    char *p = src();
+    puts(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report
+}
+void by_value(void (*printf)(char *)) {
+    char *p = src();
+    printf(p);
+    std::sprintf(p, "x");
+    sink(p);
+}
+void spelled() {
+    char b[64];
+    ::sprintf(b, "%s", src());
+    ::sprintf(b, "x");
+    sink(b);
 }
 
 === rule-taint-source-fills-its-argument

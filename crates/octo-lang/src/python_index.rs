@@ -24,6 +24,7 @@ use octo_core::{
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -913,7 +914,9 @@ impl<'a> CalleeNames<'a> {
         };
         origin_ast.is_some_and(|callee| {
             let first = self.first(callee);
-            self.meanings.imports.contains_key(&first) || self.meanings.values.contains_key(&first)
+            self.meanings.imports.contains_key(&first)
+                || self.meanings.values.contains_key(&first)
+                || self.meanings.older.contains_key(&first)
         })
     }
 
@@ -954,13 +957,25 @@ impl<'a> CalleeNames<'a> {
                 values: Vec::new(),
                 object: None,
                 wrapper: None,
+                older: None,
             };
         };
         let mut name = self.without_values(first, text);
+        name.older = self.older_name(first, text).map(Arc::new);
         if let Some(held) = self.meanings.values.get(&first) {
             (name.values, name.is_own) = self.values(held, attributes_of(text));
         }
         name
+    }
+
+    /// The name `text`, which starts at `first`, by what it also was when the module loaded, if
+    /// that is anything that can be called.
+    fn older_name(&self, first: AstNodeId, text: &str) -> Option<DottedName> {
+        let older = self.meanings.older.get(&first)?;
+        let mut name = self.without_values(first, text);
+        name.meaning.clone_from(&older.meaning);
+        (name.values, name.is_own) = self.values(&older.held, attributes_of(text));
+        (name.is_own || !name.values.is_empty() || name.meaning.is_some()).then_some(name)
     }
 
     /// The name `text`, which starts at `first`, without what assignments say about it.
@@ -976,6 +991,7 @@ impl<'a> CalleeNames<'a> {
             values: Vec::new(),
             object: self.symbols.symbol_for_node(first),
             wrapper: None,
+            older: None,
         }
     }
 
@@ -1074,6 +1090,7 @@ impl<'a> CalleeNames<'a> {
                 values,
                 object: None,
                 wrapper: None,
+                older: None,
             };
             (name.text.clone(), name)
         });
@@ -1578,6 +1595,8 @@ fn resolve_file_calls_with_resolver(
         let nested_map = file_func_nested.get(&caller_fid);
 
         // Compute flow-insensitive local receiver class sets (bounded fixed-point for copies).
+        // Those a variable may also be of by older values of names: for [`add_older`] only.
+        let mut older_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
         let captured = f.captures.iter();
         let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = captured
             .filter_map(|&var| Some((var, classes_in_file.get(&var)?.clone())))
@@ -1609,6 +1628,11 @@ fn resolve_file_calls_with_resolver(
                         steps: MAX_CLASS_STEPS,
                     };
                     let leads = objects.leads(s.file_id, callee_name, resolver);
+                    if let Some(older) = &callee_name.older {
+                        for class in classes_of(&objects.leads(s.file_id, older, resolver)) {
+                            older_classes.entry(*var).or_default().insert(class);
+                        }
+                    }
                     let found: Vec<ClassId> = classes_of(&leads).collect();
                     if found.is_empty() || found.len() < leads.len() {
                         guessed_vars.insert(*var);
@@ -1658,12 +1682,30 @@ fn resolve_file_calls_with_resolver(
             },
             guessed_vars: &guessed_vars,
         };
+        let mut all_classes = Cow::Borrowed(&var_classes);
+        for (&var, classes) in &older_classes {
+            all_classes.to_mut().entry(var).or_default().extend(classes);
+        }
+        let older_ctx = CallResolveCtx {
+            objects: Objects {
+                var_classes: &all_classes,
+                ..call_ctx.objects
+            },
+            ..call_ctx
+        };
         let mut inner: BTreeMap<CallSiteKey, CallSiteMeta> =
             inner_call_sites(local_to_func, (s.file_id, f.callable), &f.inner_calls).collect();
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let inner = inner.remove(&site_key).map(|site| site.resolution);
-            let (resolution, self_args) = resolve_call(&call_ctx, call, inner, resolver);
+            let mut resolved = resolve_call(&call_ctx, call, inner, resolver);
+            let of_older = |var| older_classes.contains_key(&var);
+            let of_older = call.receiver_var.is_some_and(of_older);
+            if let Some(older) = older_call(call).or_else(|| of_older.then(|| call.clone())) {
+                let older = resolve_call(&older_ctx, &older, None, resolver);
+                resolved = add_older(&call_ctx, call, resolved, older, resolver);
+            }
+            let (resolution, self_args) = resolved;
             out_sites.push((
                 site_key,
                 CallSiteMeta {
@@ -1989,9 +2031,8 @@ fn build_program_model_with_state_inner(
     let mut method_orders: FxHashMap<ClassId, MethodOrders> = FxHashMap::default();
     for (ci, cls) in classes.iter().enumerate() {
         let cid = ClassId(ci);
-        let mut visiting = FxHashSet::default();
-        let orders = find_method_orders(cid, &classes, &mut method_orders, &mut visiting);
-        if !orders.is_complete {
+        find_method_orders(cid, &classes, &mut method_orders);
+        if !method_orders[&cid].is_complete {
             resolver.incomplete.insert(IncompleteSiteKey::new(
                 cls.file,
                 cls.origin.range,
@@ -2465,6 +2506,54 @@ fn join_resolutions(
     (resolution, self_args.into())
 }
 
+/// The call by what its names also were when the module loaded, if they were anything else.
+fn older_call(call: &PyCallHint) -> Option<PyCallHint> {
+    let older = |name: &Option<Arc<DottedName>>| name.as_ref()?.older.clone();
+    let (callee, receiver) = (older(&call.callee_name), older(&call.receiver_dotted));
+    (callee.is_some() || receiver.is_some()).then(|| PyCallHint {
+        callee_name: callee.or_else(|| call.callee_name.clone()),
+        receiver_dotted: receiver.or_else(|| call.receiver_dotted.clone()),
+        ..call.clone()
+    })
+}
+
+/// A function of a module may run while the module loads, before a statement replaces what it
+/// uses: `older` is what a call may then run. It only adds to `now`, what the call runs by the
+/// names at the end. The targets of `now` stay and come first, which the limit on targets so keeps,
+/// those of `older` follow, and a call that may run something unknown still may.
+fn add_older(
+    ctx: &CallResolveCtx<'_>,
+    call: &PyCallHint,
+    (now, now_args): (CallResolution, SelfArgs),
+    (older, older_args): (CallResolution, SelfArgs),
+    resolver: &mut PyResolver<'_>,
+) -> (CallResolution, SelfArgs) {
+    let kept = now.targets().iter().enumerate();
+    let kept = kept.map(|(at, &target)| (target, now_args.of(at)));
+    let mut targets: Vec<(FuncId, SelfArg)> = kept.collect();
+    let kept = targets.len();
+    let new = older.targets().iter().enumerate();
+    let new = new.map(|(at, &target)| (target, older_args.of(at)));
+    // A function may be there twice, with something else as `self`.
+    let new: Vec<_> = new.filter(|target| !targets.contains(target)).collect();
+    if new.is_empty() {
+        return (now, now_args);
+    }
+    targets.extend(new);
+    if targets.len() > ctx.objects.max_poly {
+        targets.truncate(ctx.objects.max_poly.max(kept));
+        let code = IncompleteCode::PolymorphicTargetBudgetExceeded;
+        report(call, code, resolver);
+    }
+    // It is surely project code only if both are.
+    let (mut resolution, _) = join_resolutions(false, &[(now, now_args), (older, older_args)]);
+    let (targets, self_args): (Vec<FuncId>, Vec<SelfArg>) = targets.into_iter().unzip();
+    if let Some(all) = resolution.targets_mut() {
+        *all = targets;
+    }
+    (resolution, self_args.into())
+}
+
 fn report(call: &PyCallHint, code: IncompleteCode, resolver: &mut PyResolver<'_>) {
     let site = IncompleteSiteKey::new(call.origin.file, call.origin.range, code, None);
     resolver.incomplete.insert(site);
@@ -2711,30 +2800,59 @@ struct MethodOrders {
 
 const MAX_METHOD_ORDERS: usize = 16;
 
+/// Puts the method orders of `class` and of the classes above it into `memo`, a class after the
+/// classes above it. The way up is kept in a list and not on the stack of the thread, since a
+/// chain of base classes can be as long as the project.
 fn find_method_orders(
     class: ClassId,
     classes: &[GlobalClassInfo],
     memo: &mut FxHashMap<ClassId, MethodOrders>,
-    visiting: &mut FxHashSet<ClassId>,
+) {
+    if memo.contains_key(&class) {
+        return;
+    }
+    let mut way = vec![class];
+    let mut on_way = FxHashSet::from_iter([class]);
+    while let Some(&class) = way.last() {
+        let mut bases = classes[class.0].resolved_bases.iter().flatten().copied();
+        match bases.find(|base| !memo.contains_key(base) && !on_way.contains(base)) {
+            Some(base) => {
+                on_way.insert(base);
+                way.push(base);
+            }
+            None => {
+                let found = method_orders_of(class, classes, memo);
+                memo.insert(class, found);
+                on_way.remove(&class);
+                way.pop();
+            }
+        }
+    }
+}
+
+/// The method orders of a class from those of its base classes. A base class without them is one
+/// that `class` is itself above.
+fn method_orders_of(
+    class: ClassId,
+    classes: &[GlobalClassInfo],
+    memo: &FxHashMap<ClassId, MethodOrders>,
 ) -> MethodOrders {
-    if let Some(known) = memo.get(&class) {
-        return known.clone();
-    }
-    if !visiting.insert(class) {
-        return MethodOrders {
-            orders: vec![vec![class]],
-            is_complete: false,
-        };
-    }
     let mut is_complete = true;
     // For each choice of base classes, the order of each.
     let mut choices: Vec<Vec<Vec<ClassId>>> = vec![Vec::new()];
     for base in &classes[class.0].resolved_bases {
         let mut of_base = Vec::new();
         for &class in base {
-            let found = find_method_orders(class, classes, memo, visiting);
-            is_complete &= found.is_complete;
-            of_base.extend(found.orders);
+            match memo.get(&class) {
+                Some(found) => {
+                    is_complete &= found.is_complete;
+                    of_base.extend(found.orders.iter().cloned());
+                }
+                None => {
+                    is_complete = false;
+                    of_base.push(vec![class]);
+                }
+            }
         }
         let (count, all) = (choices.len(), choices.len() * of_base.len());
         // If there are too many, each order at least once.
@@ -2764,17 +2882,19 @@ fn find_method_orders(
     if orders.is_empty() {
         orders.push(vec![class]);
     }
-    let found = MethodOrders {
+    MethodOrders {
         orders,
         is_complete,
-    };
-    visiting.remove(&class);
-    memo.insert(class, found.clone());
-    found
+    }
 }
 
 /// The order of the classes behind some base classes, each given with its own order.
-fn merge_c3(bases: Vec<Vec<ClassId>>) -> Option<Vec<ClassId>> {
+fn merge_c3(mut bases: Vec<Vec<ClassId>>) -> Option<Vec<ClassId>> {
+    // The order of one base class is the answer as it is. Merging it takes its length squared,
+    // for each class of a long chain.
+    if bases.len() == 1 {
+        return bases.pop();
+    }
     let direct = bases.iter().map(|order| order[0]).collect();
     let mut orders = bases;
     orders.push(direct);
@@ -3050,8 +3170,28 @@ mod tests {
         };
         let classes: Vec<_> = bases.iter().map(class).collect();
         let last = ClassId(classes.len() - 1);
-        let (mut memo, mut visiting) = (FxHashMap::default(), FxHashSet::default());
-        find_method_orders(last, &classes, &mut memo, &mut visiting)
+        let mut memo = FxHashMap::default();
+        find_method_orders(last, &classes, &mut memo);
+        memo.remove(&last).unwrap()
+    }
+
+    #[test]
+    fn a_very_long_chain_of_base_classes_is_ordered_without_recursion() {
+        const CLASSES: usize = 2_000;
+        // Far less stack than a walk would need that called itself for each class.
+        const STACK: usize = 64 << 10;
+        let above: Vec<[usize; 1]> = (0..CLASSES - 1).map(|class| [class]).collect();
+        let bases: Vec<[&[usize]; 1]> = above.iter().map(|base| [&base[..]]).collect();
+        let mut classes: Vec<&[&[usize]]> = vec![&[]];
+        classes.extend(bases.iter().map(|base| &base[..]));
+        let found = std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let walk = thread.spawn_scoped(scope, || orders_of_last(&classes));
+            walk.unwrap().join().unwrap()
+        });
+        let up: Vec<_> = (0..CLASSES).rev().map(ClassId).collect();
+        assert_eq!(found.orders, [up]);
+        assert!(found.is_complete);
     }
 
     #[test]

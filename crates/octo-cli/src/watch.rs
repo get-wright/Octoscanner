@@ -6,12 +6,12 @@ use crate::engine::{
     WorkspaceEngine, WorkspaceSource,
 };
 use crate::ignore_files::IgnoreRules;
+use crate::output::{OutputWriteError, write_report};
 use crate::scan::{
-    DiscoveryError, DiscoveryOptions, OutputFormat, OutputWriteError, ScanConfig,
-    ValidatedScanConfig, check_go_metadata, discover_checked_targets, discover_targets,
-    install_cancel_handler, language_for_path, normalize_slashes, read_bounded_utf8,
-    resolve_explicit_python_roots, validate_scan_config, warn_of_unused_ignore_files,
-    write_output_atomic,
+    DiscoveryError, DiscoveryOptions, OutputFormat, ScanConfig, ValidatedScanConfig,
+    check_go_metadata, discover_checked_targets, discover_targets, install_cancel_handler,
+    language_for_path, normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots,
+    validate_scan_config, warn_of_unused_ignore_files,
 };
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher, path_is_missing};
 use globset::GlobSet;
@@ -28,7 +28,6 @@ use octo_match::RuleSource;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -514,7 +513,7 @@ impl WatchClassifier {
         if name == out_name {
             return true;
         }
-        // Ignore atomic temp files created by `scan::write_output_atomic`.
+        // Ignore atomic temp files created by `output::write_report`.
         let prefix = format!(".{out_name}.octoscanner-");
         name.starts_with(&prefix) && name.ends_with(".tmp")
     }
@@ -722,57 +721,35 @@ fn emit_cycle_output(
         return Err(OutputWriteError::Cancelled);
     }
 
-    let mut buf = Vec::new();
-    match (config.scan.format, config.scan.output.is_some()) {
-        (OutputFormat::Text, _) => {
-            let elapsed_ms = elapsed.as_millis();
-            let deg = report.completeness.summary.degradation_total();
-            let gap = report.completeness.summary.precision_gap_total();
-            let res = (|| -> io::Result<()> {
+    write_report(config.scan.output.as_deref(), cancel, |out| {
+        match (config.scan.format, config.scan.output.is_some()) {
+            (OutputFormat::Text, _) => {
+                let elapsed_ms = elapsed.as_millis();
+                let deg = report.completeness.summary.degradation_total();
+                let gap = report.completeness.summary.precision_gap_total();
                 writeln!(
-                    buf,
+                    out,
                     "=== octoscanner watch cycle {cycle} ({elapsed_ms} ms) ==="
                 )?;
-                writeln!(buf, "changed: {}", format_changed_summary(changed))?;
-                render_human(report, config.scan.verbose_incomplete, &mut buf)?;
+                writeln!(out, "changed: {}", format_changed_summary(changed))?;
+                render_human(report, config.scan.verbose_incomplete, out)?;
                 writeln!(
-                    buf,
+                    out,
                     "findings: {} | degradation: {deg} | precision-tier gaps: {gap}",
                     report.findings.len()
                 )?;
-                writeln!(buf, "=== end cycle {cycle} ===")
-            })();
-            res?;
+                writeln!(out, "=== end cycle {cycle} ===")
+            }
+            (OutputFormat::Json, false) => render_json_compact(report, out),
+            (OutputFormat::Json, true) => render_json(report, out),
+            (OutputFormat::Sarif, false) => {
+                render_sarif_compact(report, config.scan.verbose_incomplete, out)
+            }
+            (OutputFormat::Sarif, true) => {
+                render_sarif(report, config.scan.verbose_incomplete, out)
+            }
         }
-        (OutputFormat::Json, false) => {
-            render_json_compact(report, &mut buf)?;
-        }
-        (OutputFormat::Json, true) => {
-            render_json(report, &mut buf)?;
-        }
-        (OutputFormat::Sarif, false) => {
-            render_sarif_compact(report, config.scan.verbose_incomplete, &mut buf)?;
-        }
-        (OutputFormat::Sarif, true) => {
-            render_sarif(report, config.scan.verbose_incomplete, &mut buf)?;
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(OutputWriteError::Cancelled);
-    }
-
-    match &config.scan.output {
-        Some(path) => write_output_atomic(path, &buf, cancel),
-        None => {
-            let stdout = io::stdout();
-            let mut handle = stdout.lock();
-            handle
-                .write_all(&buf)
-                .and_then(|()| handle.flush())
-                .map_err(OutputWriteError::Io)
-        }
-    }
+    })
 }
 
 fn exit_after_output_error(err: OutputWriteError) -> ExitCode {

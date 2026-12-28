@@ -167,3 +167,55 @@ fn long_c_functions_are_analysed() {
         ],
     );
 }
+
+/// A pattern with `...` used to end the whole scan at a function with very many statements. From
+/// about 25,000 of these the match budget runs out, and the file is noted.
+#[test]
+fn a_pattern_with_an_ellipsis_reads_a_long_function() {
+    let dir = std::env::temp_dir().join(format!(
+        "octoscanner_long_functions_{}_ellipsis",
+        std::process::id()
+    ));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let rules = dir.join("rules.yaml");
+    fs::write(
+        &rules,
+        "rules: [{id: r, languages: [python], severity: ERROR, message: m, \
+         pattern: \"$X = src()\\n...\\nsink($X)\\n\"}]",
+    )
+    .unwrap();
+    let calls = "    y()\n".repeat(20_000);
+    for (name, first, last) in [("long", "x", "x"), ("short", "x", "x"), ("clean", "x", "z")] {
+        let between = if name == "short" { "" } else { &calls };
+        let code = format!("def f():\n    {first} = src()\n{between}    sink({last})\n");
+        fs::write(dir.join(format!("src/{name}.py")), code).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+        .args([
+            "scan",
+            "--jobs",
+            "2",
+            "--file-timeout",
+            "600",
+            "--format",
+            "json",
+            "--rules",
+        ])
+        .args([&rules, &dir.join("src")])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("no report: {}", String::from_utf8_lossy(&output.stderr)));
+    let files: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| finding["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(
+        files[0].ends_with("long.py") && files[1].ends_with("short.py"),
+        "{files:?}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
