@@ -2570,3 +2570,246 @@ var a = load() //~ report, gap #210
 func f() {
 	sink(a)
 }
+
+=== rule-name-where-it-is-a-value
+--- rule
+pattern: argv
+--- a.go
+package p
+
+type T struct{ k, x int }
+
+func assigned() {
+	argv := 1       //~ report
+	argv = 2        //~ report
+	argv += 1       //~ report
+	argv++          //~ report
+	_ = argv + 1    //~ report
+	g(argv)         //~ report
+	_ = []int{argv} //~ report
+}
+
+func called(argv func()) {
+	argv() //~ report
+}
+
+func indexed(argv []int) {
+	_ = argv[0]  //~ report
+	_ = argv[1:] //~ report
+}
+
+func dereferenced(argv *int) {
+	_ = *argv //~ report
+}
+
+func selected(argv T) {
+	_ = argv.x //~ report
+}
+
+func sent(ch chan int, argv int) {
+	ch <- argv //~ report
+}
+
+func declared() {
+	var argv = 1 //~ report
+	_ = argv     //~ report
+}
+
+func constant() {
+	const argv = 1 //~ report
+}
+
+func switched(x any) {
+	switch argv := x.(type) { //~ report
+	default:
+		_ = argv //~ report
+	}
+}
+
+func cased(x, argv int) {
+	switch x {
+	case argv: //~ report
+	}
+}
+
+func ranged(x []int) {
+	for argv := range x { //~ report
+		_ = argv //~ report
+	}
+	var argv int
+	for _, argv = range x { //~ report
+	}
+	_ = argv //~ report
+}
+
+func entries(argv int) {
+	_ = []int{1: argv} //~ report
+	_ = T{k: argv}     //~ report
+}
+
+func asserted(argv any) int {
+	return argv.(int) //~ report
+}
+
+=== rule-name-of-a-type
+--- rule
+pattern: argv
+--- a.go
+package p
+
+type argv struct{}
+
+type T3 struct{ x argv }
+type T5 = argv
+type T6 argv
+type T7 []argv
+type T8 map[argv]argv
+type I1 interface {
+	argv()
+}
+
+func f(x any) {
+	_ = x.(argv)
+	_ = x.(*argv)
+	_ = argv{}
+	_ = []argv{}
+	_ = map[argv]int{}
+	_ = make(chan argv)
+	var y argv
+	_ = y
+	_ = func() argv { return y }
+	switch x.(type) {
+	case argv:
+	}
+}
+
+func g() argv { return T5{} }
+
+=== rule-name-of-a-member
+--- rule
+pattern: argv
+--- a.go
+package argv
+
+type T1 struct{ argv int }
+type T2 struct{ a, argv int }
+type U struct{}
+
+func (U) argv() {}
+
+func f(x T1, u U, argv string) {
+	_ = x.argv
+	u.argv()
+	_ = T1{argv: 1}
+	_ = struct{ argv int }{1}
+}
+
+func g(argv string) {
+	_ = map[string]int{argv: 1}
+}
+
+=== rule-name-that-is-declared-without-a-value
+--- rule
+pattern: argv
+--- a.go
+package p
+
+var argv, b int
+
+type T struct{}
+
+func (argv T) m()      {}
+func (t T) argv()      {}
+func g1(argv int)      {}
+func g2(argv, b int)   {}
+func g3(argv ...int)   {}
+func g4() (argv int)   { return }
+func g5[argv any]()    {}
+func g6(f func(argv int)) {}
+
+func f() {
+	var argv int
+	_ = func(argv int) {}
+	_ = argv //~ report
+	goto argv
+argv:
+	for {
+		break argv
+		continue argv
+	}
+}
+
+=== rule-name-of-a-function
+--- rule
+pattern: argv
+--- a.go
+package p
+
+func argv() {}
+
+=== rule-name-of-an-import
+--- rule
+pattern: argv
+--- a.go
+package argv
+
+import argv "strings"
+
+var _ = argv.ToUpper //~ report
+
+=== rule-name-that-a-declaration-gives-a-value
+--- rule
+pattern: argv
+--- a.go
+package p
+
+var argv = 1 //~ report
+
+var b, c = f(), 2
+
+func f() int {
+	var d, argv = 1, 2 //~ report
+	_ = d + argv       //~ report
+	return 0
+}
+
+func g() {
+	const argv = 1 //~ report
+}
+
+=== rule-name-of-an-embedded-field
+--- rule
+pattern: argv
+--- a.go
+package p
+
+type argv interface{ m() }
+type T1 struct{ argv } //~ report
+type I interface {
+	argv //~ report
+}
+
+=== rule-string-where-it-is-a-value
+--- rule
+pattern: '"a"'
+--- a.go
+package p
+
+import _ "a"
+import z "a"
+import (
+	y "a"
+)
+
+var v = "a" //~ report
+
+type T struct {
+	x int "a" //~ report
+}
+
+func f(x map[string]int) string {
+	g("a", z.F, y.F)           //~ report
+	_ = x["a"]                 //~ report
+	_ = map[string]int{"a": 1} //~ report
+	return "a"                 //~ report
+}

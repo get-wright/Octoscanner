@@ -797,6 +797,271 @@ fn is_in_declared_type(ast: &NormalizedAst, id: AstNodeId) -> bool {
     false
 }
 
+/// Whether a pattern may match the code at `id` as a whole. A pattern that is one name, literal or
+/// metavariable matches only code that stands for a value; any other pattern matches anywhere.
+pub(crate) fn may_start_at(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    id: AstNodeId,
+) -> bool {
+    let one_word = match pattern.node(pat_id).kind {
+        AstNodeKind::Identifier => true,
+        AstNodeKind::Literal => !is_ellipsis_literal(pattern, pat_id),
+        AstNodeKind::Hole { kind, .. } => {
+            matches!(kind, HoleKind::Metavariable | HoleKind::StringContent)
+        }
+        _ => false,
+    };
+    !one_word || stands_for_value(source, id)
+}
+
+/// Whether the code at `id` stands for a value: it is read, or an assignment or a declaration
+/// gives it one. A member name, a parameter, a type or the name of a function does not, and
+/// neither does anything in an import, a label or a preprocessor line.
+fn stands_for_value(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    use AstNodeKind::*;
+    let kind = ast.node(id).kind;
+    // Only a name, a literal and the nodes that can consist of one can be other than a value.
+    if !matches!(
+        kind,
+        Identifier | Literal | Parameter | Import | Container | PreprocDirective | Opaque(_)
+    ) {
+        return true;
+    }
+    if ast.language == LanguageId::Python && is_case_binding(ast, id) {
+        return false;
+    }
+    // The `p` in `*p`, `p[3]` and `(*p)(int)` is declared where all of that is.
+    let id = whole_declarator(ast, id);
+    let Some(parent) = ast.node(id).parent else {
+        return true;
+    };
+    if is_member_key(ast, id) || is_member_key(ast, parent) {
+        // Go's `"a": 1` is a map entry. The names in `T{a: 1}` and `.a = 1` are members.
+        let written = ast
+            .child_ids(id)
+            .first()
+            .map_or(kind, |&c| ast.node(c).kind);
+        return ast.language == LanguageId::Go && written == Literal;
+    }
+    let first = ast.child_ids(parent).first() == Some(&id);
+    let declared = kind == Identifier || is_declarator(ast, id);
+    match ast.node(parent).kind {
+        // `goto`, `break`, `global`, and everything that a preprocessor line names.
+        ControlJump | Goto | PreprocDirective => false,
+        Label | LabeledStmt | KeywordArg | ClassDef | Cast => !first,
+        // Its name and result type.
+        FunctionDef => kind != Identifier,
+        // The object of `a.b`. Neither part of `a::b` is a value, only the whole.
+        Attribute => first && ast.op_text(parent) != "::",
+        Parameters => is_constructor_arguments(ast, parent),
+        // A default or a Python annotation is a value.
+        Parameter => written_before(ast, id).ends_with(['=', ':']) || !is_parameter(ast, parent),
+        Declaration => !declared,
+        // `Z argv(x)` constructs `argv`; `Z` is its type.
+        AmbiguousDeclOrCtor => ast.node(id).kind != Identifier,
+        // `argv: int` gives no value.
+        Assign => {
+            !(first
+                && matches!(ast.child_ids(parent), [_, annotation]
+                    if written_before(ast, *annotation).ends_with(':')))
+        }
+        Lambda => match ast.language {
+            LanguageId::Python => !is_python_parameter(ast, id),
+            // The result type of a Go function literal.
+            LanguageId::Go => kind != Identifier,
+            _ => true,
+        },
+        // A type in a Go type switch.
+        Case => !(ast.language == LanguageId::Go && kind == Identifier),
+        // The `a` in Python's `case a.b`. An `import` has modules, not values.
+        Import => {
+            first
+                && ast.child_ids(parent).len() > 1
+                && ast
+                    .node(parent)
+                    .parent
+                    .is_some_and(|p| matches!(ast.node(p).kind, Opaque(_)))
+        }
+        // The type that C++'s `new` constructs.
+        Call => {
+            !(is_new_expression(ast, parent) && split_placement(ast, parent).1.first() == Some(&id))
+        }
+        // `case *a`, `case C(a=1)` and the `a` in `type a = int`.
+        Opaque(_) if ast.language == LanguageId::Python => {
+            let after = ByteSpan::new(ast.node(id).span.end, ast.node(parent).span.end);
+            !(written_before(ast, id).ends_with('*')
+                || ast.slice(after).trim_start().starts_with('=')
+                || first && detail_is(ast, id, ContainerKind::Other))
+        }
+        Container => is_value_in_container(ast, parent, id),
+        _ => true,
+    }
+}
+
+/// [`stands_for_value`] for a node that lies in a `Container`.
+fn is_value_in_container(ast: &NormalizedAst, parent: AstNodeId, id: AstNodeId) -> bool {
+    let AstNodeDetail::Container(container) = ast.node(parent).detail else {
+        return true;
+    };
+    let kind = ast.node(id).kind;
+    let children = ast.child_ids(parent);
+    let first = children.first() == Some(&id);
+    let name = kind == AstNodeKind::Identifier;
+    match container {
+        // A member of a struct or class is a value where it is given one, as in `int a = 1;`.
+        ContainerKind::StructField => {
+            let after = ByteSpan::new(ast.node(id).span.end, ast.node(parent).span.end);
+            !(name || is_declarator(ast, id))
+                || written_before(ast, id).ends_with('=')
+                || ast.slice(after).trim_start().starts_with(['=', '{', ':'])
+        }
+        // Go's `x.(T)`.
+        ContainerKind::TypeAssertion => first,
+        // `as a` gives a value in a `with`, and not in an `except` or a `case`.
+        ContainerKind::AsTarget => stands_for_value(ast, parent),
+        ContainerKind::AsPattern => {
+            first
+                || ast
+                    .node(parent)
+                    .parent
+                    .is_some_and(|p| ast.node(p).kind == AstNodeKind::With)
+        }
+        // The length of a Go array is a value.
+        ContainerKind::PunctuatedType(form) => !name || form == TypeForm::Array && first,
+        // The type in Go's `T{}`.
+        ContainerKind::List if ast.language == LanguageId::Go => {
+            !(name && first && children.len() == 2 && !ast.node_text(parent).starts_with('{'))
+        }
+        ContainerKind::Other => match ast.language {
+            LanguageId::Python => stands_for_value(ast, parent),
+            // Fields, methods and types, but for a name alone, which is embedded.
+            LanguageId::Go => {
+                !name
+                    || children.len() == 1
+                    || starts_with_keyword(ast.node_text(parent), "interface")
+            }
+            LanguageId::C | LanguageId::Cpp => is_value_in_c_container(ast, parent, id),
+        },
+        _ => true,
+    }
+}
+
+/// The C lowerer keeps types, namespaces, enumerators and much else as containers, which differ
+/// only in what is written.
+fn is_value_in_c_container(ast: &NormalizedAst, container: AstNodeId, id: AstNodeId) -> bool {
+    const NAMING: [&str; 14] = [
+        "struct",
+        "union",
+        "enum",
+        "class",
+        "typedef",
+        "using",
+        "namespace",
+        "typename",
+        "friend",
+        "operator",
+        "extern",
+        "template",
+        "->",
+        "...",
+    ];
+    let text = ast.node_text(container);
+    // A base class, a captured variable and an enumerator.
+    let listed = ast.node(container).parent.is_some_and(|outer| {
+        matches!(
+            ast.node(outer).kind,
+            AstNodeKind::ClassDef | AstNodeKind::Lambda
+        ) || starts_with_keyword(ast.node_text(outer), "enum")
+    });
+    if listed || NAMING.iter().any(|word| starts_with_keyword(text, word)) {
+        return false;
+    }
+    match ast.child_ids(container) {
+        // `a` in `(a)y` stands where the type does, and in `new int[a]` where `[a]` does.
+        [_] => stands_for_value(ast, container),
+        // The type in `a *` and `a{1}`, and the member in `: a(1)`.
+        [first, ..] => *first != id,
+        [] => true,
+    }
+}
+
+fn is_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    use ContainerKind::{DeclArray, DeclFn, DeclParen, DeclPointer};
+    matches!(
+        ast.node(id).detail,
+        AstNodeDetail::Container(DeclPointer | DeclArray | DeclFn | DeclParen)
+    )
+}
+
+/// The outermost declarator that declares `id`, or `id` itself.
+fn whole_declarator(ast: &NormalizedAst, mut id: AstNodeId) -> AstNodeId {
+    while let Some(outer) = ast.node(id).parent
+        && is_declarator(ast, outer)
+    {
+        let children = ast.child_ids(outer);
+        // `*const p` has its name last; `int[n]` without a name has only a length.
+        let name = match ast.node(outer).detail {
+            AstNodeDetail::Container(ContainerKind::DeclPointer) => children.last(),
+            _ => children
+                .first()
+                .filter(|_| !ast.node_text(outer).starts_with('[')),
+        };
+        if name != Some(&id) {
+            break;
+        }
+        id = outer;
+    }
+    id
+}
+
+/// What is written in front of `id` within its parent, without the space at the end.
+fn written_before(ast: &NormalizedAst, id: AstNodeId) -> &str {
+    let node = ast.node(id);
+    let from = node
+        .parent
+        .map_or(node.span.start, |p| ast.node(p).span.start);
+    ast.slice(ByteSpan::new(from, node.span.start)).trim_end()
+}
+
+/// Whether `id` is the key or the designator of an entry, which Python evaluates.
+fn is_member_key(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.language != LanguageId::Python
+        && ast.node(id).parent.is_some_and(|entry| {
+            detail_is(ast, entry, ContainerKind::Pair) && ast.child_ids(entry).last() != Some(&id)
+        })
+}
+
+/// Whether these are the arguments in `Z z(a)`, which is lowered like a prototype.
+fn is_constructor_arguments(ast: &NormalizedAst, list: AstNodeId) -> bool {
+    ast.node(list)
+        .parent
+        .and_then(|declarator| ast.node(declarator).parent)
+        .is_some_and(|p| ast.node(p).kind == AstNodeKind::AmbiguousDeclOrCtor)
+}
+
+/// Whether a `Parameter` node declares a parameter.
+fn is_parameter(ast: &NormalizedAst, parameter: AstNodeId) -> bool {
+    match ast.language {
+        // `*a` in `*a, b = x` is lowered like one.
+        LanguageId::Python => is_python_parameter(ast, parameter),
+        _ => !ast
+            .node(parameter)
+            .parent
+            .is_some_and(|list| is_constructor_arguments(ast, list)),
+    }
+}
+
+/// `a` in Python's `case a`, which binds the name, unlike `case a.b`.
+fn is_case_binding(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    match (ast.node(id).kind, ast.child_ids(id)) {
+        (AstNodeKind::Import, [_]) => true,
+        (AstNodeKind::Opaque(_), [only]) => is_case_binding(ast, *only),
+        _ => false,
+    }
+}
+
 /// The node a plain `$X` binds when matched against `src_id`, or `None` where it binds nothing.
 pub(crate) fn metavariable_target(source: &NormalizedAst, src_id: AstNodeId) -> Option<AstNodeId> {
     match (source.node(src_id).kind, source.child_ids(src_id)) {

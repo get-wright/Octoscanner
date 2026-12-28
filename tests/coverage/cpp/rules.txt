@@ -1262,3 +1262,100 @@ void f() {
     load<int>(); //~ report
     loader<int>();
 }
+
+=== rule-name-where-it-is-a-value
+--- rule
+pattern: argv
+--- a.cc
+template <int N = argv> void t() {} //~ report
+void g(int x = argv) {} //~ report
+struct I { I() : x(argv) {} }; //~ report
+struct L { int argv = 1; }; //~ report
+struct M { int argv{1}; }; //~ report
+class N { int x = argv; }; //~ report
+void f() {
+    auto argv = 1; //~ report
+    int argv{1}; //~ report
+    Z argv(1); //~ report
+    Z argv(x); //~ report
+    int *argv{nullptr}; //~ report
+    Z argv{}; //~ report
+    Z z(argv); //~ report
+    auto y = argv<int>(); //~ report
+    auto [argv, b] = x; //~ report
+    auto &[c, argv] = x; //~ report
+    [x = argv]() {}; //~ report
+    [=]() { return argv; }; //~ report
+    for (auto argv : x) {} //~ report
+    for (int &argv : x) {} //~ report
+    for (x : argv) {} //~ report
+    if (auto argv = g(); argv) {} //~ report
+    delete argv; //~ report
+    new int[argv]; //~ report
+    new (argv) int; //~ report
+    throw argv; //~ report
+    x = argv(1); //~ report
+    static_cast<int>(argv); //~ report
+}
+
+=== rule-name-where-it-is-no-value
+--- rule
+pattern: argv
+--- a.cc
+namespace argv { int x; }
+namespace b = argv;
+using namespace argv;
+using argv = int;
+using b::argv;
+class argv {};
+class D1 : public argv {};
+class D2 : argv {};
+enum class argv { A };
+enum E { argv };
+template <typename argv> void t1() {}
+template <class argv> struct S1 {};
+template <int argv> void t2() {}
+struct F { friend class argv; };
+void argv() {}
+void C::argv() {}
+void argv::m() {}
+void g1(int &argv) {}
+void g2(int argv = 1) {}
+void g3(int... argv) {}
+argv::x y1;
+x::argv y2;
+int y3 = argv::x;
+int y4 = x::argv;
+struct G { int argv; G() : argv(1) {} };
+struct H { H() : argv{1} {} };
+struct K { ~argv(); argv(); operator argv(); };
+struct L { static int argv; };
+auto g4() -> argv;
+void f() {
+    Z argv;
+    [argv]() {};
+    [&argv]() {};
+    [](int argv) {};
+    x.argv();
+    x->argv();
+    x::argv();
+    new argv;
+    new argv();
+    new argv{1};
+    x = argv{1};
+    try {} catch (E argv) {}
+    try {} catch (argv &e) {}
+    goto argv;
+argv:
+    return;
+}
+
+=== rule-string-where-it-is-a-value
+--- rule
+pattern: '"a"'
+--- a.cc
+#include "a"
+extern "a" { int q; }
+extern "a" int r;
+std::string z{"a"}; //~ report
+struct S { S() : m("a") {} }; //~ report

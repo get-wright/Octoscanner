@@ -13,8 +13,8 @@ use crate::semantics::{
     Gap, Shape, Step, align, align_loose, details_agree, drop_shorter_sinks, has_statement_gap,
     identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_go_declaration,
     is_loop_else, is_placeholder, is_searched, is_template_name, is_text_hole, keywords_allow,
-    literal_nodes_match, match_span, matched_declarator, metavariable_target, shorter_chains,
-    sources_taken, statement_alternatives, string_content_matches, template_base,
+    literal_nodes_match, match_span, matched_declarator, may_start_at, metavariable_target,
+    shorter_chains, sources_taken, statement_alternatives, string_content_matches, template_base,
     wildcard_container_matches, written_around_children,
 };
 use octo_core::limits::REGEX_BYTES_PER_STATE;
@@ -718,6 +718,9 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         hits: &mut Vec<CachedPatternHit>,
     ) {
+        if !may_start_at(&pat.ast, pat_target, self.ast, src_id) {
+            return;
+        }
         let src_span = match_span(&pat.ast, pat_target, self.ast, src_id);
         let mark = self.scratch.mark();
         let first = hits.len();

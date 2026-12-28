@@ -499,8 +499,8 @@ b = "tok_"
 pattern: argv
 --- a.py
 print(argv) #~ report
-print(sys.argv) #~ clean, gap no-issue: a bare name also matches an attribute or keyword
-print(f(argv=1)) #~ clean, gap no-issue: a bare name also matches an attribute or keyword
+print(sys.argv)
+print(f(argv=1))
 
 === rule-method-chain
 --- rule
@@ -1967,3 +1967,165 @@ def f(x):
     b = f"user={x}"
     sink(a) #~ report
     sink(b)
+
+=== rule-name-where-it-is-a-value
+--- rule
+pattern: argv
+--- a.py
+argv #~ report
+argv() #~ report
+argv[0] #~ report
+x[argv] #~ report
+f(argv) #~ report
+f(*argv) #~ report
+argv + 1 #~ report
+argv.x #~ report
+argv = 1 #~ report
+argv += 1 #~ report
+del argv #~ report
+a, *argv = x #~ report
+(argv := 1) #~ report
+x: argv = 1 #~ report
+def g1(x: argv): pass #~ report
+def g2() -> argv: pass #~ report
+def g3(x=argv): pass #~ report
+def g4(x: int = argv): pass #~ report
+class C1(argv): pass #~ report
+class C2(metaclass=argv): pass #~ report
+@argv #~ report
+def g5(): pass
+for argv in x: pass #~ report
+with x as argv: pass #~ report
+with x as (argv, b): pass #~ report
+[1 for argv in x] #~ report
+lambda: argv #~ report
+match x:
+    case argv.y: #~ report
+        pass
+    case 1 if argv: #~ report
+        pass
+
+=== rule-name-where-it-is-no-value
+--- rule
+pattern: argv
+--- a.py
+x.argv
+x.argv = 1
+argv: int
+def g1(argv): pass
+def g2(a, argv=1): pass
+def g3(*argv): pass
+def g4(**argv): pass
+def g5(argv: int = 1): pass
+def g6(a, /, argv, *, b): pass
+lambda argv: 1
+lambda argv=1: 1
+f(argv=1)
+class C1(argv=1): pass
+def argv(): pass
+class argv: pass
+import argv
+import argv.b
+import b.argv
+import b as argv
+from argv import b
+from b import argv
+from b import argv as c
+from . import argv
+def g7():
+    global argv
+def g8(argv):
+    def h():
+        nonlocal argv
+type argv = int
+def g9[argv](x): pass
+try:
+    pass
+except E as argv:
+    pass
+match x:
+    case [argv, b]:
+        pass
+    case {"k": argv}:
+        pass
+    case *argv,:
+        pass
+    case C(argv=1):
+        pass
+    case C() as argv:
+        pass
+    case argv():
+        pass
+    case argv:
+        pass
+
+=== rule-metavariable-where-it-is-a-value
+--- rule
+patterns:
+  - pattern: $X
+  - metavariable-regex:
+      metavariable: $X
+      regex: ^argv$
+--- a.py
+f(argv) #~ report
+argv = 1 #~ report
+for argv in x: pass #~ report
+x.argv
+def g1(argv): pass
+def g2(argv: int = 1): pass
+import argv
+from b import argv
+except_ = 1
+try:
+    pass
+except E as argv:
+    pass
+match x:
+    case argv:
+        pass
+
+=== rule-inner-names-of-a-pattern
+--- rule
+pattern-either:
+  - pattern: f(argv)
+  - pattern: $X.argv
+--- a.py
+f(argv) #~ report
+x.argv #~ report
+x.argv = 1 #~ report
+import x.argv
+argv
+
+=== rule-one-name-as-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: argv
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(argv):
+    sink(argv) #~ report
+def g(x):
+    sink(x.argv)
+    sink(dict(argv=1))
+
+=== rule-parameter-as-source
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: |
+          def $F(..., $ARG, ...):
+              ...
+      - pattern: $ARG
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(a):
+    sink(a) #~ report
+def g(a):
+    b = a.x
+    sink(b) #~ report
+def h(x):
+    sink(o.x)

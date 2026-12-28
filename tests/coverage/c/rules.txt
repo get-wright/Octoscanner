@@ -1095,3 +1095,167 @@ void f(int *t, int w) {
     sink(1, t[i] ? 1 : 2);
     sink(1, ({ t[i] || (w = 1); })); //~ report, gap no-issue: a statement expression is not followed to its value
 }
+
+=== rule-name-where-it-is-a-value
+--- rule
+pattern: argv
+--- a.c
+int argv = 1; //~ report
+int *argv = 0; //~ report
+int argv[2] = {0}; //~ report
+int (*argv)(void) = 0; //~ report
+int b = 1, argv = 2; //~ report
+int x = argv; //~ report
+int a[argv]; //~ report
+enum E { C = argv }; //~ report
+struct S { int x : argv; };  //~ report
+struct S s = { .x = argv }; //~ report
+void f(void) {
+    argv; //~ report
+    argv(); //~ report
+    argv[0]; //~ report
+    x[argv]; //~ report
+    f(argv); //~ report
+    argv + 1; //~ report
+    *argv; //~ report
+    &argv; //~ report
+    argv.x; //~ report
+    argv->x; //~ report
+    argv = 1; //~ report
+    argv += 1; //~ report
+    argv++; //~ report
+    int argv = 1; //~ report
+    x = (char *)argv; //~ report
+    x = sizeof(argv); //~ report
+    x = argv ? 1 : 0; //~ report
+    x = (argv, 1); //~ report
+    for (int argv = 0;;) {} //~ report
+    switch (x) {
+    case argv: //~ report
+        break;
+    }
+    typeof(argv) y; //~ report
+#ifdef X
+    f(argv); //~ report
+#endif
+    return argv; //~ report
+}
+
+=== rule-name-where-it-is-no-value
+--- rule
+pattern: argv
+--- a.c
+#define argv 1
+#define M(argv) 1
+#ifdef argv
+#endif
+#if defined(argv)
+#endif
+struct argv { int x; };
+union argv { int x; };
+enum argv { A };
+enum E { argv, B };
+enum F { G, argv = 3 };
+struct argv s;
+typedef int argv;
+typedef struct { int x; } argv;
+typedef int (*argv)(int);
+void argv(void) {}
+int *argv(int x);
+void g1(int argv) {}
+void g2(char **argv) {}
+void g3(int argv[]) {}
+void g4(int (*argv)(void)) {}
+void g5(int argv);
+argv g6(void) { return 0; }
+void g7(argv x) {}
+int argv;
+int *argv;
+int argv[3];
+int (*argv)(void);
+int argv, b;
+static int argv;
+struct T { int argv; };
+struct U { int *argv; int argv[2]; };
+struct S s = { .argv = 1 };
+int a[] = { [argv] = 1 };
+void f(void) {
+    x.argv;
+    x->argv;
+    x.argv = 1;
+    int argv;
+    argv x;
+    argv *y;
+    x = (argv)y;
+    x = (argv *)y;
+    x = (struct argv)y;
+    x = sizeof(struct argv);
+    x = sizeof(argv *);
+    x = (argv){0};
+    goto argv;
+argv:
+    return;
+}
+
+=== rule-metavariable-where-it-is-a-value
+--- rule
+patterns:
+  - pattern: $X
+  - metavariable-regex:
+      metavariable: $X
+      regex: ^\*?argv$
+--- a.c
+int x = argv; //~ report
+int *argv;
+enum E { argv, B };
+typedef int argv;
+struct T { int argv; };
+void g(char **argv) {}
+void f(void) {
+    *argv; //~ report
+    x.argv;
+    (argv)y;
+    goto argv;
+}
+
+=== rule-string-where-it-is-a-value
+--- rule
+pattern: '"a"'
+--- a.c
+#include "a"
+extern "a" int q;
+char *s = "a"; //~ report
+void f(void) {
+    g("a"); //~ report
+    return "a"; //~ report
+}
+
+=== rule-number-where-it-is-a-value
+--- rule
+pattern: '1'
+--- a.c
+#if 1
+#endif
+enum E { A = 1 }; //~ report
+struct T { int x : 1; }; //~ report
+int a[1]; //~ report
+int b = 1; //~ report
+int z[] = {[1] = 2};
+void f(void) {
+    g(1); //~ report
+}
+
+=== rule-one-name-as-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: argv
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(char **argv) {
+    sink(argv[1]); //~ report
+}
+void g(struct s *x) {
+    sink(x->argv);
+}
