@@ -831,11 +831,30 @@ pub(crate) fn named_defaults(
         .filter_map(|(param, value)| Some((param, value, dotted_expr_name(ast, value)?)))
 }
 
-/// Stands among the written names for a `setattr` with a name that is not a text.
+/// Stands among the written names for one that the code does not tell.
 const ANY_NAME: &str = "*";
 
+/// The name that a call writes on an object or a class, if it does. `setattr`, `type.__setattr__`
+/// and `thing.__setattr__` all get it before the value, and those that delete it get it last.
+/// `vars` gives a dictionary with all names, which can be written to.
+fn name_written_by_call<'a>(ast: &'a NormalizedAst, call: &[AstNodeId]) -> Option<&'a str> {
+    let (&callee, args) = call.split_first()?;
+    let name = match ast.node_text(callee).rsplit('.').next()? {
+        "setattr" | "__setattr__" => args.iter().nth_back(1),
+        "delattr" | "__delattr__" => args.last(),
+        "vars" | "locals" => None,
+        _ => return None,
+    };
+    let text = name.and_then(|&name| {
+        let text = ast.node_text(name).strip_prefix(['"', '\''])?;
+        text.strip_suffix(['"', '\''])
+    });
+    Some(text.unwrap_or(ANY_NAME))
+}
+
 /// The names that something writes on an object or a class: what an assignment, `for`, `with` or
-/// `del` writes to as `object.name`, and the name that `setattr` gets.
+/// `del` writes to as `object.name`, and what [`name_written_by_call`] finds. Code that uses a
+/// `__dict__` may write any.
 fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for at in 0..ast.nodes.len() {
@@ -850,14 +869,11 @@ fn written_names(ast: &NormalizedAst) -> BTreeSet<String> {
             }
             (AstNodeKind::Delete, _) => Some(children),
             (AstNodeKind::Call, _) => {
-                if let &[callee, _, name, ..] = children
-                    && ast.node_text(callee) == "setattr"
-                {
-                    let name = ast.node_text(name);
-                    let text = name.strip_prefix(['"', '\'']);
-                    let text = text.and_then(|rest| rest.strip_suffix(['"', '\'']));
-                    names.insert(text.unwrap_or(ANY_NAME).to_string());
-                }
+                names.extend(name_written_by_call(ast, children).map(str::to_string));
+                None
+            }
+            (AstNodeKind::Identifier, _) if ast.node_text(id) == "__dict__" => {
+                names.insert(ANY_NAME.to_string());
                 None
             }
             _ => None,

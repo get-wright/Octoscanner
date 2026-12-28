@@ -1647,6 +1647,8 @@ fn watch_follows_a_name_that_another_file_writes_like_a_cold_scan() {
         ("thing.show[0] = value", 0),
         ("setattr(thing, \"show\", value)", 1),
         ("thing.hide = value", 0),
+        ("delattr(thing, \"show\")", 1),
+        ("delattr(thing, \"hide\")", 0),
     ] {
         dir.write("src/c.py", &function(body));
         let (_, cold) = cold_scan_json(&rules, &src, &[]);
