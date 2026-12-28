@@ -694,9 +694,9 @@ namespace s = n;
 int main() {
     char a[64], b[64] = "", c[64];
     n::strcpy(a, src());
-    sink(a); //~ report, gap no-issue: the own overload is taken when the type of the argument is not known
+    sink(a); //~ report
     s::strcat(b, src());
-    sink(b); //~ report, gap no-issue: the own overload is taken when the type of the argument is not known
+    sink(b); //~ report
     n::strcpy(c, 1);
     sink(c);
 }
@@ -1009,6 +1009,62 @@ template <class... T> void g(const char *a, T... more) { sink(a); }
 int main() {
     f(src(), 1, "x");
     g("x", 1, 2);
+}
+
+=== own-function-named-like-a-library-function-that-moves-its-argument
+void strcpy(char *&p) { p += 5; }
+int main() {
+    char *p = src();
+    ::strcpy(p);
+    sprintf(p, "x");
+    sink(p - 5); //~ report
+}
+
+=== own-function-beside-the-library-one-that-a-using-names
+#include <cstring>
+namespace n { using ::strcpy; }
+void strcpy(const char *t, int k) { }
+int main() {
+    char b[64];
+    n::strcpy(b, src());
+    sink(b); //~ report
+}
+
+=== own-function-named-like-a-library-function-that-moves-a-typedef
+typedef char *str;
+void strcpy(str &p) { p += 5; }
+int main() {
+    char *p = src();
+    strcpy(p);
+    sprintf(p, "x");
+    sink(p - 5); //~ report
+}
+
+=== own-function-named-like-a-library-function-that-moves-any-type
+template <class T> void free(T &p) { p += 5; }
+int main() {
+    char *p = src();
+    free(p);
+    sprintf(p, "x");
+    sink(p - 5); //~ report
+}
+
+=== own-function-named-like-a-library-function-that-only-reads
+#include <string>
+void puts(const std::string &s) { }
+int main() {
+    char *p = src();
+    puts(p);
+    std::sprintf(p, "x");
+    sink(p);
+}
+
+=== own-function-beside-a-library-name-with-a-source-of-unknown-type
+void strcpy(const char *t, int k) { }
+int main() {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report, gap no-issue: an own function with a library name and as many parameters, in the same file
 }
 
 === name-of-a-library-function-and-converted-arguments

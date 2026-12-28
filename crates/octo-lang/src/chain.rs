@@ -6,7 +6,7 @@
 
 use crate::c_family::is_unary;
 use crate::c_index::is_known_c_stdlib_fn;
-use crate::cpp_cfg::is_fn_proto;
+use crate::cpp_cfg::{is_fn_proto, is_reference_declarator};
 use crate::cpp_names::{library_name, written_name};
 use crate::nesting::{add_left_behind, link_inner_functions};
 use octo_core::{
@@ -43,13 +43,14 @@ pub(crate) fn record_cfg_facts(
     let left_behind = link_inner_functions(cfgs, ast, symbols);
     add_left_behind(cfgs, &left_behind);
     record_unfollowed(cfgs);
+    let may_move = names_that_may_move_a_pointer(ast);
     for cfg in cfgs {
         cfg.param_spans = cfg
             .params
             .iter()
             .map(|&param| symbols.symbol(param).def_span)
             .collect();
-        cfg.whole_args = whole_args(cfg, ast, symbols);
+        cfg.whole_args = whole_args(cfg, ast, symbols, &may_move);
         let mut reads: Vec<AstNodeId> = Vec::new();
         cfg.for_each_read(|rv, _| reads.extend(rv.origin_ast));
         for mut node in reads {
@@ -63,6 +64,56 @@ pub(crate) fn record_cfg_facts(
             }
         }
     }
+}
+
+/// The names that may move a pointer they get: those that some declaration in the file, or in a
+/// header of it, gives a parameter that is a reference to something that may change. It is a
+/// function, or a pointer to one.
+fn names_that_may_move_a_pointer(ast: &NormalizedAst) -> FxHashSet<&str> {
+    let mut names = FxHashSet::default();
+    if ast.language != LanguageId::Cpp {
+        return names;
+    }
+    let is_const = |part: &str| {
+        part.split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == "const")
+    };
+    let may_change = |param: &AstNodeId| {
+        if !is_reference_declarator(ast, *param) {
+            return false;
+        }
+        let mut depth = 0u32;
+        let outside_templates = |c: &char| {
+            depth += u32::from(*c == '<');
+            let is_outside = depth == 0;
+            depth = depth.saturating_sub(u32::from(*c == '>'));
+            is_outside
+        };
+        let text: String = ast
+            .node_text(*param)
+            .chars()
+            .filter(outside_templates)
+            .collect();
+        // `const T &`, or `T *const &` for a pointer: the reference cannot change what it gets.
+        let referred = text.split('&').next().unwrap_or_default();
+        !is_const(referred.rsplit('*').next().unwrap_or_default())
+    };
+    for id in subtree(ast, ast.root) {
+        if ast.node(id).detail != AstNodeDetail::Container(ContainerKind::DeclFn) {
+            continue;
+        }
+        let kids = ast.child_ids(id);
+        let params = kids
+            .iter()
+            .find(|&&kid| ast.node(kid).kind == AstNodeKind::Parameters);
+        if let Some(&params) = params
+            && ast.child_ids(params).iter().any(may_change)
+            && let Some(name) = kids.first().and_then(|&name| declared_name(ast, name))
+        {
+            names.insert(name);
+        }
+    }
+    names
 }
 
 /// What [`FunctionCfg::whole_args`] holds.
@@ -81,6 +132,7 @@ fn whole_args(
     cfg: &FunctionCfg,
     ast: &NormalizedAst,
     symbols: &FileSymbols,
+    may_move: &FxHashSet<&str>,
 ) -> FxHashSet<AstNodeId> {
     let mut whole = FxHashSet::default();
     let Some(root) = cfg.origin_ast else {
@@ -137,7 +189,10 @@ fn whole_args(
             }
             (AstNodeKind::Call, &[callee, ref args @ ..]) => {
                 let callee = ast.node_text(callee);
-                if !is_known_c_stdlib_fn(callee) {
+                // A library function takes its pointers by value. Another function of its name,
+                // or a variable, may not; `std::` never names one of those.
+                let is_other = may_move.contains(callee.trim_start_matches("::"));
+                if is_other || !is_known_c_stdlib_fn(callee) {
                     args.iter().copied().for_each(moves);
                 }
             }

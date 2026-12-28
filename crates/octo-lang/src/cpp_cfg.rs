@@ -26,8 +26,8 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
     FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
-    LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId,
-    ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, VarBase,
+    LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan, PACK_MARKER, Rval, RvalKind,
+    ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -3075,9 +3075,14 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
         let mut arg_rvals = Vec::with_capacity(arg_nodes.len());
         let mut arg_types = Vec::with_capacity(arg_nodes.len());
+        let mut packs = Vec::new();
         for &a in arg_nodes {
             arg_types.push(self.argument_type(a));
             arg_rvals.push(self.lower_expr(a));
+            if self.ast.node_text(a).ends_with("...") {
+                let marker = Rval::new(None, origin, RvalKind::Literal);
+                packs.push((PACK_MARKER.to_string(), marker));
+            }
         }
 
         let ck = self.ast.node(callee_node).kind;
@@ -3217,7 +3222,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 callee: target,
                 receiver,
                 args: arg_rvals,
-                kwargs: Vec::new(),
+                kwargs: packs,
             })),
         );
         self.call_arg_types.insert(instr_id, arg_types);
@@ -3953,7 +3958,7 @@ fn writes_part_of(ast: &NormalizedAst, function: AstNodeId, name: &str) -> bool 
 }
 
 /// Whether a variable is declared by reference (`T& x`, `char*& x`).
-fn is_reference_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
+pub(crate) fn is_reference_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let n = ast.node(id);
     let is_declarator = n.kind == AstNodeKind::Container
         && n.detail == AstNodeDetail::Container(ContainerKind::DeclPointer);

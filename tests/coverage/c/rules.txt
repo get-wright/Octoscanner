@@ -484,6 +484,143 @@ void f(char *line) {
     sink(count); //~ report
 }
 
+=== rule-taint-library-function-with-a-stub-in-another-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+void g(void) {
+    char b[64];
+    char *end = strcat(b, src());
+    sink(end); //~ report
+}
+void h(void) {
+    char b[64];
+    memcpy(b, src(), 64);
+    sink(b); //~ report
+}
+--- tests/stub.c
+char *strcpy(char *to, const char *from) { return to; }
+char *strcat(char *to, const char *from) { return 0; }
+--- other/copy.c
+void *memcpy(void *to, const void *from, unsigned long n) {
+    sink(from); //~ report
+    return to;
+}
+
+=== rule-taint-library-function-that-a-declaration-and-another-file-give
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+#include "copy.h"
+void f(void) {
+    char b[64];
+    strcpy(b, src());
+    sink(b); //~ report
+}
+--- copy.h
+char *strcpy(char *to, const char *from);
+--- copy.c
+#include "copy.h"
+char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-function-that-the-file-or-its-header-defines
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+#include "copy.h"
+char *strcat(char *to, const char *from) { return to; }
+void f(void) {
+    char b[64];
+    b[0] = 0;
+    strcpy(b, src());
+    strcat(b, src());
+    sink(b);
+}
+--- copy.h
+char *strcpy(char *to, const char *from) { return to; }
+
+=== rule-taint-library-name-with-another-number-of-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+struct q { int n; };
+int read(struct q *, int);
+void f(struct q *x) {
+    sink(read(x, src()));
+}
+--- q.c
+struct q { int n; };
+int read(struct q *p, int v) { return 0; }
+
+=== rule-taint-library-name-of-an-own-function-that-takes-as-many
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+struct q { int n; };
+int read(struct q *, int, int);
+void f(struct q *x) {
+    sink(read(x, src(), 1)); //~ clean, gap no-issue: an own function with a library name and as many parameters, in another file
+}
+--- q.c
+struct q { int n; };
+int read(struct q *p, int v, int w) { return 0; }
+
+=== rule-taint-library-function-that-the-list-does-not-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    sink(strtok(src(), ",")); //~ report, gap no-issue: a stub of a library function that the list does not name
+}
+--- tests/stub.c
+char *strtok(char *s, const char *d) { return 0; }
+
+=== rule-taint-library-function-that-fills-a-buffer-with-a-stub
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    char b[9];
+    sprintf(b, "%s", src());
+    sprintf(b, "x");
+    sink(b); //~ clean, gap no-issue: a stub in another file may not replace the whole buffer
+}
+--- tests/stub.c
+int sprintf(char *to, const char *format, ...) { return 0; }
+
 === rule-taint-source-without-side-effect-is-clean-after
 --- rule
 mode: taint
