@@ -4,8 +4,9 @@ use octo_core::{
     AstNodeId, BasicBlock, BasicBlockId, ByteSpan, CallInstr, CallTarget, CallableId, EdgeKind,
     FileId, FuncId, FuncMeta, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, Lval, OriginSpan,
     ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, SymbolId, TaintClauseKind, Terminator,
+    Vocab,
 };
-use octo_taint::{InterprocOutput, LibraryModelCatalog, TaintLimits, solve_taint_rule};
+use octo_taint::{InterprocOutput, TaintLimits, solve_taint_rule};
 use std::collections::BTreeMap;
 
 fn orig(start: u32, end: u32) -> OriginSpan {
@@ -166,7 +167,7 @@ impl SlowLoop {
             &BTreeMap::from([(FuncId(0), &self.cfg)]),
             &BTreeMap::from([(FileId(0), self.specs.as_slice())]),
             RuleId(0),
-            &LibraryModelCatalog::empty(),
+            &Vocab::default(),
             limits,
         )
     }

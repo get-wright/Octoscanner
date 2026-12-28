@@ -8,10 +8,10 @@ use octo_core::{
     AstNodeId, BasicBlock, BasicBlockId, ByteSpan, CallInstr, CallTarget, CallableId, EdgeKind,
     FileId, FuncId, FuncMeta, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, Lval,
     OriginSpan, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, TaintClauseKind, TempId,
-    Terminator, VarBase,
+    Terminator, VarBase, Vocab,
 };
 use octo_taint::{
-    IncrementalRuleCache, IncrementalSolveInput, InterprocOutput, LibraryModelCatalog, TaintLimits,
+    IncrementalRuleCache, IncrementalSolveInput, InterprocOutput, TaintLimits,
     solve_taint_flows_incremental, solve_taint_rule,
 };
 use slow_loop::SlowLoop;
@@ -160,7 +160,7 @@ impl Functions {
             &(0u32..).map(FuncId).zip(&self.cfgs).collect(),
             &BTreeMap::from([(FileId(0), self.specs.as_slice())]),
             RuleId(0),
-            &LibraryModelCatalog::empty(),
+            &Vocab::default(),
             limits,
         )
     }
@@ -231,7 +231,7 @@ fn solve_incremental(
         cfgs: &BTreeMap::from([(FuncId(0), &program.cfg)]),
         raw_specs_by_file: &BTreeMap::from([(FileId(0), program.specs.as_slice())]),
         rule_id: RuleId(0),
-        library_models: &LibraryModelCatalog::empty(),
+        library_models: &Vocab::default(),
         limits,
         dirty_files,
         changed_span_maps: &BTreeMap::new(),

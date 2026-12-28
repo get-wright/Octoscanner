@@ -1,11 +1,10 @@
 //! How a call's arguments bind to what it calls, shared by the solver and the lost-taint pass so
 //! that they follow the same values.
 
-use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
-    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
-    IlNodeId, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind, SecondNames, SelfArg, SymbolId,
-    VarBase, Write,
+    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CallTarget, CapturedVar,
+    FunctionCfg, IlNodeId, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind, SecondNames,
+    SelfArg, SymbolId, VarBase, Vocab, Write,
 };
 use std::collections::BTreeMap;
 
@@ -182,7 +181,7 @@ fn with_second_names(place: Lval, names: Option<&SecondNames>) -> impl Iterator<
 /// The calls of one function that may go to a library function. A project may have functions with
 /// the names of library functions, so the name of a call alone does not tell.
 pub(crate) struct LibraryCalls<'a> {
-    pub(crate) models: &'a LibraryModelCatalog,
+    pub(crate) vocab: &'a Vocab,
     pub(crate) call_graph: &'a CallGraph,
     pub(crate) cfg: &'a FunctionCfg,
 }
@@ -197,6 +196,10 @@ impl<'a> LibraryCalls<'a> {
     }
 
     /// The model that says what `call`, the instruction `instr`, does.
+    ///
+    /// An entry that says no more than is guessed of any call gives none, whether its flows are
+    /// unknown or are those of the guess. A function of the project may have its name, and the
+    /// guess is right for both.
     pub(crate) fn model(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         // A variable that has the name of a library function is not that function.
         if self.cfg.nesting.called.contains_key(&instr) {
@@ -204,8 +207,22 @@ impl<'a> LibraryCalls<'a> {
         }
         // With more arguments than the library function takes, it is another one. Fewer may be
         // all that is written: a macro of a header that was not found may stand for several.
-        let model = self.models.model_for(call)?;
+        let model = self
+            .entry(call)
+            .filter(|model| model.says_more_than_the_guess())?;
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
+    }
+
+    /// The entry for what `call` names: that of a function, if it is called without a receiver,
+    /// or else that of a method.
+    fn entry(&self, call: &CallInstr) -> Option<&'a LibraryModel> {
+        let name = callee_name(call)?;
+        let function = match call.receiver {
+            Some(_) => None,
+            None => self.vocab.function(name),
+        };
+        let method = name.rsplit('.').next()?;
+        function.or_else(|| self.vocab.method(method))
     }
 
     /// The places that `call`, the instruction `instr`, may fill because it passes their address to
@@ -294,12 +311,32 @@ impl<'a> LibraryCalls<'a> {
         call: &CallInstr,
     ) -> impl Iterator<Item = WrittenBuffer> {
         let is_variable = self.cfg.nesting.called.contains_key(&instr);
-        let model = self.models.function_named(call).filter(|_| !is_variable);
+        let function = callee_name(call).and_then(|name| self.vocab.function(name));
+        let model = function.filter(|_| !is_variable);
         let fills = model.into_iter().flat_map(|model| &model.fills);
         fills.flat_map(move |fill| {
             let filled = fill.to.args(&call.args).iter();
             filled.filter_map(move |arg| self.written_buffer(instr, fill.write, arg))
         })
+    }
+}
+
+/// The name of the function or method that `call` names.
+fn callee_name(call: &CallInstr) -> Option<&str> {
+    match &call.callee {
+        CallTarget::Direct { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// The base buffer of a variable, of a cast or address-of expression, or of pointer arithmetic
+/// (`buf + offset`, `(char *)(buf + len)`).
+pub(crate) fn extract_buffer_lval(rv: &Rval) -> Option<Lval> {
+    match &rv.kind {
+        RvalKind::Var(lv) => Some(lv.clone()),
+        RvalKind::Unary(inner) => extract_buffer_lval(inner),
+        RvalKind::Binary(lhs, _) => extract_buffer_lval(lhs),
+        _ => None,
     }
 }
 

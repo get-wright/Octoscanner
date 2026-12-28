@@ -9,19 +9,19 @@
 
 use crate::bind::BoundTaintSpecs;
 use crate::call::{
-    Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, filled_receiver,
+    Actuals, Binding, CallValues, Input, LibraryCalls, WrittenBuffer, extract_buffer_lval,
+    filled_receiver,
 };
 use crate::env::{Change, Env, Value};
 use crate::groups::call_groups;
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
-use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use crate::solver::{Stop, TaintLimits};
 use octo_core::{
     ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
     ParamRef, Place, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator,
-    UNPACKED_ARGS_MARKER, VarBase,
+    UNPACKED_ARGS_MARKER, VarBase, Vocab,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -163,7 +163,7 @@ impl State for OriginEnv {
 /// lets a caller drop each batch: only what a function passes on is kept.
 pub struct LostTaintPass<'a> {
     model: &'a ProgramModel,
-    library_models: &'a LibraryModelCatalog,
+    library_models: &'a Vocab,
     scope: BTreeSet<FuncId>,
     limits: TaintLimits<'a>,
     effects: FxHashMap<FuncId, Effects>,
@@ -199,7 +199,7 @@ impl<'a> LostTaintPass<'a> {
     /// [`compute_lost_scope`](crate::compute_lost_scope).
     pub fn new(
         model: &'a ProgramModel,
-        library_models: &'a LibraryModelCatalog,
+        library_models: &'a Vocab,
         scope: BTreeSet<FuncId>,
         limits: TaintLimits<'a>,
     ) -> Self {
@@ -221,7 +221,7 @@ impl<'a> LostTaintPass<'a> {
     /// cannot have changed.
     pub(crate) fn resume(
         model: &'a ProgramModel,
-        library_models: &'a LibraryModelCatalog,
+        library_models: &'a Vocab,
         scope: BTreeSet<FuncId>,
         limits: TaintLimits<'a>,
         memo: &mut LostTaintMemo,
@@ -335,7 +335,7 @@ impl<'a> LostTaintPass<'a> {
                     }
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
                     let library = LibraryCalls {
-                        models: self.library_models,
+                        vocab: self.library_models,
                         call_graph: &model.call_graph,
                         cfg,
                     };

@@ -11,7 +11,6 @@ mod held;
 mod inner;
 mod interproc;
 mod lost;
-mod models;
 mod path;
 mod solver;
 mod trace;
@@ -27,6 +26,5 @@ pub use interproc::{
     solve_taint_flows_incremental, solve_taint_rule, solve_taint_rule_with_bound_specs,
 };
 pub use lost::{LostTaintPass, callee_first_file_batches};
-pub use models::LibraryModelCatalog;
 pub use octo_core::ExactnessDefaults;
 pub use solver::{TaintLimits, TaintTraceStep};

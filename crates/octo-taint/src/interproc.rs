@@ -16,7 +16,6 @@ use crate::groups::call_groups;
 use crate::held::{self, Fields, Held, Origins};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
-use crate::models::LibraryModelCatalog;
 use crate::path::{
     MAYBE_RESULT_FIELD, RESULT_FIELD, any_depth, covers, fold_repeats, has_repeat, is_any_depth,
     is_beside_whole, is_result, is_step_further, join_walks, push_step, result, walks_cycle, widen,
@@ -28,7 +27,7 @@ use octo_core::{
     FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
     IncompleteCode, IncompleteSiteKey, LibraryModel, Lval, LvalOffset, ParamRef, Place,
     ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, SelfArgs, SymbolId, TempId, Terminator,
-    TraceStepKind, VarBase, Write, is_result_number,
+    TraceStepKind, VarBase, Vocab, Write, is_result_number,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -1709,7 +1708,7 @@ pub fn solve_taint_rule(
     cfgs: &BTreeMap<FuncId, &FunctionCfg>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
     rule_id: RuleId,
-    library_models: &LibraryModelCatalog,
+    library_models: &Vocab,
     limits: &TaintLimits,
 ) -> InterprocOutput {
     solve_taint_rule_with_bound_specs(
@@ -1730,7 +1729,7 @@ pub fn solve_taint_flows(
     cfgs: &BTreeMap<FuncId, &FunctionCfg>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
     rule_id: RuleId,
-    library_models: &LibraryModelCatalog,
+    library_models: &Vocab,
     limits: &TaintLimits,
 ) -> InterprocOutput {
     solve(
@@ -1754,7 +1753,7 @@ pub fn solve_taint_rule_with_bound_specs(
     prebound_specs: &BTreeMap<FuncId, &BoundTaintSpecs>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
     rule_id: RuleId,
-    library_models: &LibraryModelCatalog,
+    library_models: &Vocab,
     limits: &TaintLimits,
 ) -> InterprocOutput {
     solve(
@@ -1922,7 +1921,7 @@ fn solve(
     prebound_specs: &BTreeMap<FuncId, &BoundTaintSpecs>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
     rule_id: RuleId,
-    library_models: &LibraryModelCatalog,
+    library_models: &Vocab,
     limits: &TaintLimits,
     find_lost: bool,
 ) -> InterprocOutput {
@@ -2247,7 +2246,7 @@ pub struct IncrementalSolveInput<'a> {
     pub cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
     pub raw_specs_by_file: &'a BTreeMap<FileId, &'a [RawSpecMatch]>,
     pub rule_id: RuleId,
-    pub library_models: &'a LibraryModelCatalog,
+    pub library_models: &'a Vocab,
     pub limits: &'a TaintLimits<'a>,
     pub dirty_files: &'a BTreeSet<FileId>,
     /// `(old_span_map, new_span_map)` pairs for dirty files that retained a prior [`FileSpanMap`].
@@ -2411,7 +2410,7 @@ impl IncrementalRuleCache {
     pub fn lost_taint_pass<'a>(
         &mut self,
         model: &'a ProgramModel,
-        library_models: &'a LibraryModelCatalog,
+        library_models: &'a Vocab,
         limits: TaintLimits<'a>,
         dirty_files: &BTreeSet<FileId>,
     ) -> LostTaintPass<'a> {
@@ -3473,7 +3472,7 @@ fn widen_recursive_paths(
 struct RuleContext<'a> {
     model: &'a ProgramModel,
     rule_id: RuleId,
-    library_models: &'a LibraryModelCatalog,
+    library_models: &'a Vocab,
     limits: &'a TaintLimits<'a>,
 }
 
@@ -3606,7 +3605,7 @@ fn analyze_function_summary(
         .map(|&sym| VarBase::Local(sym))
         .collect();
     let library = LibraryCalls {
-        models: library_models,
+        vocab: library_models,
         call_graph: &model.call_graph,
         cfg,
     };
@@ -5244,7 +5243,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                // Fallback for unresolved / external calls: consult LibraryModelCatalog,
+                // Fallback for unresolved / external calls: consult the vocab,
                 // else conservative receiver + args + kwargs -> return propagation.
                 let call_model = self.library.model(instr.id, call);
 

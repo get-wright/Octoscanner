@@ -38,7 +38,7 @@ use octo_lang::{
     extract_go_file_summary, file_name, is_c_header_path, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
     parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
-    preprocess_and_lower_cpp_file,
+    preprocess_and_lower_cpp_file, vocab,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
@@ -46,9 +46,8 @@ use octo_match::{
 };
 use octo_taint::{
     FileSpanMap, IncrementalRuleCache, IncrementalSolveInput, IncrementalSolveStats,
-    InterprocOutput, LibraryModelCatalog, LostTaintPass, TaintLimits, bind_taint_specs,
-    callee_first_file_batches, compute_relevant_funcs, solve_taint_flows_incremental,
-    unanalyzed_matches,
+    InterprocOutput, LostTaintPass, TaintLimits, bind_taint_specs, callee_first_file_batches,
+    compute_relevant_funcs, solve_taint_flows_incremental, unanalyzed_matches,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -788,10 +787,6 @@ pub struct WorkspaceEngine {
     host: LanguageRegistry,
     compiled: CompiledRuleSet,
     rule_meta_by_name: BTreeMap<String, CompiledRuleMeta>,
-    library_models_py: LibraryModelCatalog,
-    library_models_c: LibraryModelCatalog,
-    library_models_cpp: LibraryModelCatalog,
-    library_models_go: LibraryModelCatalog,
     next_file_id: u32,
     path_to_id: BTreeMap<String, FileId>,
     files: BTreeMap<FileId, FileRecord>,
@@ -875,10 +870,6 @@ impl WorkspaceEngine {
             host,
             compiled,
             rule_meta_by_name,
-            library_models_py: LibraryModelCatalog::default_python(),
-            library_models_c: LibraryModelCatalog::of_functions(octo_lang::vocab::c()),
-            library_models_cpp: LibraryModelCatalog::of_functions(octo_lang::vocab::cpp()),
-            library_models_go: LibraryModelCatalog::default_go(),
             next_file_id: 0,
             path_to_id: BTreeMap::new(),
             files: BTreeMap::new(),
@@ -3075,7 +3066,7 @@ impl WorkspaceEngine {
                         cfgs: &cfg_map,
                         raw_specs_by_file: &raw_specs_by_file,
                         rule_id: job.rule_id,
-                        library_models: &self.library_models_py,
+                        library_models: vocab::python(),
                         limits: &taint_limits,
                         dirty_files: dirty_for_rule,
                         changed_span_maps: &changed_span_refs,
@@ -3291,7 +3282,7 @@ impl WorkspaceEngine {
                     self.pool.as_ref(),
                     &self.go_program_model,
                     &files,
-                    &self.library_models_go,
+                    vocab::go(),
                     LostTaint::FoundBySolve,
                     &taint_limits,
                 );
@@ -3740,12 +3731,10 @@ impl WorkspaceEngine {
     ) {
         // Set aside while loading files borrows the engine.
         let model = std::mem::take(&mut self.program_model);
-        let library_models =
-            std::mem::replace(&mut self.library_models_py, LibraryModelCatalog::empty());
         let mut passes: Vec<(RuleId, LostTaintPass<'_>)> = solved
             .iter_mut()
             .map(|(_, rule_id, cache, ..)| {
-                let pass = cache.lost_taint_pass(&model, &library_models, *limits, dirty_files);
+                let pass = cache.lost_taint_pass(&model, vocab::python(), *limits, dirty_files);
                 (*rule_id, pass)
             })
             .collect();
@@ -3793,7 +3782,6 @@ impl WorkspaceEngine {
             output.incomplete.extend(cache.keep_lost_taint(pass));
         }
         self.program_model = model;
-        self.library_models_py = library_models;
     }
 
     /// The index files a project-wide missing-metadata gap under its lowest `FileId`. A cold
@@ -4103,11 +4091,7 @@ impl WorkspaceEngine {
             .collect();
         let rule_meta_by_id: FxHashMap<RuleId, &CompiledRuleMeta> =
             self.rule_meta_by_name.values().map(|m| (m.id, m)).collect();
-        let library_models = if is_cpp {
-            &self.library_models_cpp
-        } else {
-            &self.library_models_c
-        };
+        let library_models = if is_cpp { vocab::cpp() } else { vocab::c() };
         let outputs = solve_bound_rules(
             self.pool.as_ref(),
             &model,
