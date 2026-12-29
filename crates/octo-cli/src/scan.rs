@@ -1859,8 +1859,9 @@ pub fn run_scan_with_cfg_threshold(
             .iter()
             .map(|f| IndexedFileSummary::Go(f.summary.clone()))
             .collect();
+        let reporting_metadata = vocabs.go.user_entries().next().map(|_| go_metadata.clone());
         let go_config = GoIndexConfig {
-            metadata: go_metadata.clone(),
+            metadata: go_metadata,
             max_polymorphic_targets: config.max_polymorphic_targets,
         };
         let mut probe = FsPathProbe::new(probe_root.clone());
@@ -1871,12 +1872,14 @@ pub fn run_scan_with_cfg_threshold(
                 &mut probe,
             )
         });
-        vocab_usage.go(
-            &vocabs.go,
-            &program_model,
-            &go_metadata,
-            go_files.iter().map(|file| &file.summary),
-        );
+        if let Some(metadata) = reporting_metadata {
+            vocab_usage.go(
+                &vocabs.go,
+                &program_model,
+                &metadata,
+                go_files.iter().map(|file| &file.summary),
+            );
+        }
         let all_raw_specs: Vec<(FileId, &[RawSpecMatch])> = go_files
             .iter()
             .map(|gf| (gf.file_id, gf.raw_specs.as_slice()))
