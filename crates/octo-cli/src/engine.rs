@@ -1171,11 +1171,7 @@ impl WorkspaceEngine {
                         LanguageId::Python => {}
                     }
                 }
-                self.artifacts.remove(&ArtifactKey::Text(fid));
-                self.artifacts.remove(&ArtifactKey::Lowered(fid));
-                self.artifacts.remove(&ArtifactKey::Cfgs(fid));
-                self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
-                self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
+                self.remove_file_artifacts(fid);
                 structure_changed = true;
             }
         }
@@ -1408,11 +1404,7 @@ impl WorkspaceEngine {
             for (fid, rel) in to_evict {
                 self.path_to_id.remove(&rel);
                 self.files.remove(&fid);
-                self.artifacts.remove(&ArtifactKey::Text(fid));
-                self.artifacts.remove(&ArtifactKey::Lowered(fid));
-                self.artifacts.remove(&ArtifactKey::Cfgs(fid));
-                self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
-                self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
+                self.remove_file_artifacts(fid);
                 structure_changed = true;
             }
         }
@@ -1647,7 +1639,9 @@ impl WorkspaceEngine {
         self.config.vocabs = Arc::new(vocabs);
         self.config.watch_vocab = true;
         if python_changed {
-            self.taint_caches.clear();
+            for cache in self.taint_caches.values_mut() {
+                cache.invalidate_library_models();
+            }
             self.cached_taint_findings.clear();
             self.cached_taint_incomplete.clear();
             self.python_index_state = None;
@@ -1657,7 +1651,7 @@ impl WorkspaceEngine {
             if (python_changed && rec.py_summary.take().is_some())
                 || (go_changed && rec.go_summary.take().is_some())
             {
-                rec.py_rule_endpoints = None;
+                // Rule endpoints depend on source and rules, which are unchanged.
                 self.artifacts.remove(&ArtifactKey::Cfgs(fid));
             }
         }
@@ -1806,6 +1800,10 @@ impl WorkspaceEngine {
             rec_mut.c_rule_ids.clear();
             rec_mut.span_map = None;
         }
+        self.remove_file_artifacts(fid);
+    }
+
+    fn remove_file_artifacts(&mut self, fid: FileId) {
         self.artifacts.remove(&ArtifactKey::Text(fid));
         self.artifacts.remove(&ArtifactKey::Lowered(fid));
         self.artifacts.remove(&ArtifactKey::Cfgs(fid));
@@ -2514,21 +2512,29 @@ impl WorkspaceEngine {
             Some(parsed)
         };
 
-        let parsed_results: Vec<ParsedFileUpdate> = if files_to_process.len() > 1
-            && let Some(pool) = self.pool.as_ref()
-        {
-            pool.install(|| {
-                files_to_process
-                    .into_par_iter()
-                    .filter_map(parse_views)
-                    .collect()
-            })
+        // A vocab session keeps the syntax of each result. Feed the bounded cache
+        // a batch at a time so a bulk edit cannot retain the entire project's trees.
+        let batch_size = if self.config.watch_vocab {
+            self.config.jobs.max(1).saturating_mul(2)
         } else {
-            files_to_process
-                .into_iter()
-                .filter_map(parse_views)
-                .collect()
+            files_to_process.len().max(1)
         };
+        let mut inputs = files_to_process.into_iter();
+        let batches = std::iter::from_fn(|| {
+            if inputs.len() == 0 {
+                return None;
+            }
+            let batch: Vec<_> = inputs.by_ref().take(batch_size).collect();
+            let parsed: Vec<ParsedFileUpdate> = if batch.len() > 1
+                && let Some(pool) = self.pool.as_ref()
+            {
+                pool.install(|| batch.into_par_iter().filter_map(parse_views).collect())
+            } else {
+                batch.into_iter().filter_map(parse_views).collect()
+            };
+            Some(parsed)
+        });
+        let parsed_results = batches.flatten();
 
         let mut fresh_bound_specs: FxHashMap<FileId, Arc<TuSpecs>> = FxHashMap::default();
         for parsed in parsed_results {
@@ -2897,7 +2903,6 @@ impl WorkspaceEngine {
                         &cfgs,
                         &self.config.vocabs.python,
                     ));
-                    rec.py_rule_endpoints = None;
                     rec.span_map = Some(FileSpanMap::from_file_cfgs(&cfgs));
                     need_index_rebuild = true;
                 } else {
@@ -2911,17 +2916,19 @@ impl WorkspaceEngine {
                     ));
                     self.go_dirty = true;
                 }
+                // As at startup, compact endpoints let the solver request only
+                // relevant Python graphs. Go materializes graphs in its solve pass.
+                if self.config.watch_vocab {
+                    continue;
+                }
                 cfgs.drop_symbols();
                 let cfgs = Arc::new(cfgs);
-                // A new CFG could evict another file's syntax before it is reused.
-                if !self.config.watch_vocab {
-                    let bytes = estimate_cfgs_bytes(&cfgs);
-                    self.artifacts.insert(
-                        ArtifactKey::Cfgs(fid),
-                        CachedArtifact::Cfgs(Arc::clone(&cfgs)),
-                        bytes,
-                    );
-                }
+                let bytes = estimate_cfgs_bytes(&cfgs);
+                self.artifacts.insert(
+                    ArtifactKey::Cfgs(fid),
+                    CachedArtifact::Cfgs(Arc::clone(&cfgs)),
+                    bytes,
+                );
                 fresh_cfgs.insert(fid, cfgs);
             }
         }
@@ -3300,10 +3307,9 @@ impl WorkspaceEngine {
                     });
                     if cfgs_opt.is_none() || specs_opt.is_none() {
                         let rel_path = self.files[&fid].rel_path.clone();
-                        let cached_text = self.cached_syntax(fid).map(|ast| Arc::clone(&ast.text));
-                        if let Some(text) = cached_text.or_else(|| {
+                        if let Some(text) =
                             self.load_text_cached(fid, &rel_path, source, max_file_bytes)
-                        }) {
+                        {
                             let own_limits = ParseLimits {
                                 max_syntax_depth: self.config.max_syntax_depth,
                                 max_syntax_nodes: self.config.max_syntax_nodes,
@@ -3311,53 +3317,43 @@ impl WorkspaceEngine {
                                     .and_then(|d| std::time::Instant::now().checked_add(d)),
                                 cancel,
                             };
-                            let parsed;
-                            let ast = if let Some(ast) = self.cached_syntax(fid) {
-                                Some(ast)
-                            } else {
-                                parsed = parse_and_lower_file_with_limits(
-                                    fid,
-                                    LanguageId::Go,
-                                    Arc::clone(&text),
-                                    &own_limits,
-                                );
-                                if parsed.timed_out {
-                                    self.cached_go_incomplete
-                                        .extend_from_slice(&parsed.incomplete);
-                                }
-                                (!parsed.timed_out).then_some(&parsed.ast)
-                            };
-                            if let Some(ast) = ast {
-                                let new_cfgs = cfgs_opt.is_none();
-                                if cfgs_opt.is_none() {
-                                    let mut raw_cfgs = self.config.vocabs.lower(ast);
-                                    raw_cfgs.drop_symbols();
-                                    let cfgs = Arc::new(raw_cfgs);
-                                    cfgs_opt = Some(cfgs);
-                                }
-                                if specs_opt.is_none() {
-                                    let specs = Arc::new(self.match_specs(
-                                        ast,
-                                        text,
-                                        &match_limits,
-                                        &own_limits,
-                                        &rule_name_by_id,
-                                    ));
-                                    let sbytes = estimate_raw_specs_bytes(&specs);
-                                    self.artifacts.insert(
-                                        ArtifactKey::RawSpecs(fid),
-                                        CachedArtifact::RawSpecs(Arc::clone(&specs)),
-                                        sbytes,
-                                    );
-                                    specs_opt = Some(specs);
-                                }
-                                if new_cfgs && let Some(cfgs) = &cfgs_opt {
-                                    let bytes = estimate_cfgs_bytes(cfgs);
-                                    self.artifacts.insert(
-                                        ArtifactKey::Cfgs(fid),
-                                        CachedArtifact::Cfgs(Arc::clone(cfgs)),
-                                        bytes,
-                                    );
+                            let ast =
+                                self.syntax_for_lowering(fid, LanguageId::Go, &text, &own_limits);
+                            match ast {
+                                Err(incomplete) => self.cached_go_incomplete.extend(incomplete),
+                                Ok(ast) => {
+                                    let ast = ast.as_ref();
+                                    let new_cfgs = cfgs_opt.is_none();
+                                    if cfgs_opt.is_none() {
+                                        let mut raw_cfgs = self.config.vocabs.lower(ast);
+                                        raw_cfgs.drop_symbols();
+                                        let cfgs = Arc::new(raw_cfgs);
+                                        cfgs_opt = Some(cfgs);
+                                    }
+                                    if specs_opt.is_none() {
+                                        let specs = Arc::new(self.match_specs(
+                                            ast,
+                                            text,
+                                            &match_limits,
+                                            &own_limits,
+                                            &rule_name_by_id,
+                                        ));
+                                        let sbytes = estimate_raw_specs_bytes(&specs);
+                                        self.artifacts.insert(
+                                            ArtifactKey::RawSpecs(fid),
+                                            CachedArtifact::RawSpecs(Arc::clone(&specs)),
+                                            sbytes,
+                                        );
+                                        specs_opt = Some(specs);
+                                    }
+                                    if new_cfgs && let Some(cfgs) = &cfgs_opt {
+                                        let bytes = estimate_cfgs_bytes(cfgs);
+                                        self.artifacts.insert(
+                                            ArtifactKey::Cfgs(fid),
+                                            CachedArtifact::Cfgs(Arc::clone(cfgs)),
+                                            bytes,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3745,6 +3741,24 @@ impl WorkspaceEngine {
         }
     }
 
+    /// Reuse the syntax even if the cache no longer holds the derived CFGs or matches.
+    fn syntax_for_lowering(
+        &self,
+        fid: FileId,
+        language: LanguageId,
+        text: &Arc<str>,
+        limits: &ParseLimits,
+    ) -> Result<std::borrow::Cow<'_, NormalizedAst>, Vec<IncompleteSiteKey>> {
+        if let Some(ast) = self.cached_syntax(fid) {
+            return Ok(std::borrow::Cow::Borrowed(ast));
+        }
+        let parsed = parse_and_lower_file_with_limits(fid, language, Arc::clone(text), limits);
+        if parsed.timed_out {
+            return Err(parsed.incomplete);
+        }
+        Ok(std::borrow::Cow::Owned(parsed.ast))
+    }
+
     /// The CFGs and rule specs of Python `files`: fresh or cached ones, else lowered and
     /// matched again in parallel. `keep` caches what had to be lowered.
     #[allow(clippy::too_many_arguments)]
@@ -3785,10 +3799,7 @@ impl WorkspaceEngine {
                 };
                 let rel_path = rec.rel_path.clone();
                 let lang = rec.language;
-                let cached_text = self.cached_syntax(fid).map(|ast| Arc::clone(&ast.text));
-                if let Some(text) = cached_text
-                    .or_else(|| self.load_text_cached(fid, &rel_path, source, max_file_bytes))
-                {
+                if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes) {
                     to_lower.push((loaded.len(), lang, text));
                 }
             }
@@ -3806,16 +3817,11 @@ impl WorkspaceEngine {
                     .and_then(|d| std::time::Instant::now().checked_add(d)),
                 cancel,
             };
-            let parsed;
-            let ast = if let Some(ast) = self.cached_syntax(fid) {
-                ast
-            } else {
-                parsed = parse_and_lower_file_with_limits(fid, lang, Arc::clone(&text), &limits);
-                if parsed.timed_out {
-                    return (index, Err(parsed.incomplete));
-                }
-                &parsed.ast
+            let ast = match self.syntax_for_lowering(fid, lang, &text, &limits) {
+                Ok(ast) => ast,
+                Err(incomplete) => return (index, Err(incomplete)),
             };
+            let ast = ast.as_ref();
             let new_cfgs = cfgs.is_none().then(|| {
                 let mut raw = self.config.vocabs.lower(ast);
                 raw.drop_symbols();
@@ -4293,6 +4299,9 @@ impl WorkspaceEngine {
     ) -> Option<Arc<str>> {
         if let Some(CachedArtifact::Text(t)) = self.artifacts.get(&ArtifactKey::Text(fid)) {
             return Some(Arc::clone(t));
+        }
+        if let Some(ast) = self.cached_syntax(fid) {
+            return Some(Arc::clone(&ast.text));
         }
         let Ok(Some(text)) = source.read_file(rel_path, max_bytes) else {
             self.reread_failed = true;

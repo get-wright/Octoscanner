@@ -163,6 +163,15 @@ rules:
 
 #[test]
 fn changing_library_methods_reuses_parsed_source_in_python_and_go() {
+    check_library_methods(CacheConfig::default());
+}
+
+#[test]
+fn changing_library_methods_matches_a_scan_even_after_forced_eviction() {
+    check_library_methods(CacheConfig { max_bytes: 0 });
+}
+
+fn check_library_methods(cache: CacheConfig) {
     let yaml = "version: 1
 models:
   - {package: lib, function: Make, returns: lib.Box, flows: []}
@@ -202,6 +211,7 @@ models:
     ]);
     let config = EngineConfig {
         watch_vocab: true,
+        cache,
         ..reporting()
     };
     let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
@@ -214,7 +224,9 @@ models:
     }
     for (vocabs, expected) in [(models, 2), (Vocabs::default(), 0)] {
         let result = engine.apply_vocab_update(vocabs, &adapter);
-        assert_eq!(result.stats.files_reparsed, 0);
+        if cache.max_bytes > 0 {
+            assert_eq!(result.stats.files_reparsed, 0);
+        }
         assert_eq!(result.report.findings.len(), expected);
         let mut args = vec!["--report-lost-taint"];
         if expected > 0 {

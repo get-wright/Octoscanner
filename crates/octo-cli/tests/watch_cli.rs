@@ -2096,7 +2096,8 @@ fn watch_follows_a_vocab_folder_that_appears_and_disappears() {
             "package app\nimport \"lib\"\nfunc main(){sink(lib.Count(src())); sink(src())}\n",
         );
         let src = app.parent().unwrap();
-        let vocab = dir.path().join("later/vocab");
+        let vocab = dir.path().join("external/later/vocab");
+        fs::create_dir_all(vocab.parent().unwrap()).unwrap();
         let empty = dir.path().join("empty");
         fs::create_dir(&empty).unwrap();
         let args = [
@@ -2108,9 +2109,11 @@ fn watch_follows_a_vocab_folder_that_appears_and_disappears() {
         let (watch, first) = Watch::spawn(&rules, src, &args, envs);
         let (_, no_models) = cold_scan_json(&rules, src, &[]);
         assert_eq!(first["findings"], no_models["findings"]);
+        // The closest existing parent can disappear before the first file is saved.
+        fs::remove_dir(vocab.parent().unwrap()).unwrap();
         for _ in 0..2 {
             let file = dir.write(
-                "later/vocab/go/a.yaml",
+                "external/later/vocab/go/a.yaml",
                 "version: 1\nmodels:\n  - {package: lib, function: Count, flows: []}\n",
             );
             let (_, cold) = cold_scan_json(&rules, src, &args[..2]);
@@ -2121,7 +2124,7 @@ fn watch_follows_a_vocab_folder_that_appears_and_disappears() {
             fs::remove_dir_all(&vocab).unwrap();
         }
         let clean = "version: 1\nmodels:\n  - {package: lib, function: Count, flows: []}\n";
-        dir.write("later/vocab/go/a.yaml", clean);
+        dir.write("external/later/vocab/go/a.yaml", clean);
         let (_, cold) = cold_scan_json(&rules, src, &args[..2]);
         watch.expect("the folder restored", &cold);
         dir.write("replacement/go/a.yaml", &clean.replace("Count", "Other"));
@@ -2147,13 +2150,11 @@ fn watch_keeps_the_last_good_vocab_until_the_next_valid_save() {
     let args = ["--vocab", vocab.to_str().unwrap(), "--report-lost-taint"];
     let clean = "version: 1\nmodels:\n  - {package: lib, function: count, flows: []}\n";
     let file = dir.write("vocab/python/a.yaml", clean);
-    let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
+    let (watch, _) = Watch::spawn(&rules, src, &args, &[]);
     let renamed = file.with_file_name("b.yml");
     fs::rename(&file, &renamed).unwrap();
-    let next = recv_line_timeout(&watch.stdout, Duration::from_secs(8), "renamed vocab");
-    let report: Value = serde_json::from_str(&next).unwrap();
-    assert_eq!(report["findings"], first["findings"]);
-    assert_eq!(report["completeness"], first["completeness"]);
+    let (_, cold) = cold_scan_json(&rules, src, &args);
+    watch.expect("renamed vocab", &cold);
 
     fs::write(
         &renamed,
@@ -2186,4 +2187,77 @@ fn watch_keeps_the_last_good_vocab_until_the_next_valid_save() {
         errors.iter().all(|s| !s.contains("missing `flows`")),
         "{errors:?}"
     );
+}
+
+#[test]
+fn watch_limits_sources_to_the_selected_folders_beside_a_vocab() {
+    let dir = TempDir::new("vocab_scope");
+    let rules = dir.write("rules.yaml", VOCAB_RULES);
+    let app = dir.write("app/main.py", "from lib import count\nsink(count(src()))\n");
+    let tests = dir.write("tests/test.py", "sink(src())\n");
+    let vocab = dir.path().join("vocab");
+    let model = dir.write("vocab/python/a.yaml", "version: 1\nmodels: []\n");
+    let src = app.parent().unwrap();
+    let args = [
+        "--vocab",
+        vocab.to_str().unwrap(),
+        tests.parent().unwrap().to_str().unwrap(),
+    ];
+    let (watch, _) = Watch::spawn(&rules, src, &args, &[]);
+    dir.write("vocab/.git/ignored.yaml", "not valid YAML [");
+    dir.write("vocab/python/example.py", "sink(src())\n");
+    assert!(watch.drain(Duration::from_millis(500)).is_empty());
+    assert!(watch.stderr.try_iter().next().is_none());
+    fs::write(
+        model,
+        "version: 1\nmodels:\n  - {package: lib, function: count, flows: []}\n",
+    )
+    .unwrap();
+    let (_, cold) = cold_scan_json(&rules, src, &args);
+    watch.expect("only selected targets", &cold);
+}
+
+#[test]
+fn watch_follows_replacement_of_a_vocab_ancestor() {
+    let dir = TempDir::new("vocab_ancestor");
+    let rules = dir.write("rules/rules.yaml", VOCAB_RULES);
+    let app = dir.write("src/main.py", "from lib import count\nsink(count(src()))\n");
+    let src = app.parent().unwrap();
+    let vocab = dir.path().join("parent/vocab");
+    let args = ["--vocab", vocab.to_str().unwrap()];
+    let clean = "version: 1\nmodels:\n  - {package: lib, function: count, flows: []}\n";
+    dir.write("parent/vocab/python/a.yaml", clean);
+    dir.write(
+        "replacement/vocab/python/a.yaml",
+        &clean.replace("count", "other"),
+    );
+    let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
+    fs::rename(dir.path().join("parent"), dir.path().join("old")).unwrap();
+    fs::rename(dir.path().join("replacement"), dir.path().join("parent")).unwrap();
+    let (_, cold) = cold_scan_json(&rules, src, &args);
+    watch.expect("replaced ancestor", &cold);
+    fs::write(vocab.join("python/a.yaml"), clean).unwrap();
+    watch.expect("edit after replacing ancestor", &first);
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_follows_edits_to_a_linked_vocab_language_folder() {
+    let dir = TempDir::new("vocab_symlink");
+    let rules = dir.write("rules.yaml", VOCAB_RULES);
+    let app = dir.write("src/main.py", "from lib import count\nsink(count(src()))\n");
+    let src = app.parent().unwrap();
+    let vocab = dir.path().join("vocab");
+    let args = ["--vocab", vocab.to_str().unwrap()];
+    let clean = "version: 1\nmodels:\n  - {package: lib, function: count, flows: []}\n";
+    let model = dir.write("external/a.yaml", clean);
+    fs::create_dir(&vocab).unwrap();
+    std::os::unix::fs::symlink(model.parent().unwrap(), vocab.join("python")).unwrap();
+    for envs in [&[][..], &[("OCTOSCANNER_WATCH_POLL", "1")]] {
+        fs::write(&model, clean).unwrap();
+        let (watch, _) = Watch::spawn(&rules, src, &args, envs);
+        fs::write(&model, clean.replace("count", "other")).unwrap();
+        let (_, cold) = cold_scan_json(&rules, src, &args);
+        watch.expect("edit in linked folder", &cold);
+    }
 }

@@ -2296,6 +2296,13 @@ pub struct IncrementalRuleCache {
 }
 
 impl IncrementalRuleCache {
+    /// Library effects and call targets can change. The rules and their source
+    /// and sink matches still identify the same functions.
+    pub fn invalidate_library_models(&mut self) {
+        self.forget_solve();
+        self.lost = LostTaintMemo::default();
+    }
+
     /// Drops everything solved, and keeps which files and functions hold the endpoints.
     fn forget_solve(&mut self) {
         *self = Self {

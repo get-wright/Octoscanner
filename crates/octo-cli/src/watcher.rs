@@ -213,26 +213,10 @@ impl RawFileWatcher for PollingWatcher {
     }
 }
 
-/// A missing folder's events still use the absolute path of its nearest existing ancestor.
-pub(crate) fn watch_path(root: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(root) {
-        return canon;
-    }
-    let Ok(abs) = std::path::absolute(root) else {
-        return root.to_path_buf();
-    };
-    for parent in abs.ancestors().skip(1) {
-        if let Ok(canon) = fs::canonicalize(parent) {
-            return canon.join(abs.strip_prefix(parent).unwrap());
-        }
-    }
-    abs
-}
-
 fn normalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: BTreeSet<PathBuf> = BTreeSet::new();
     for root in roots {
-        let canon = watch_path(root);
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
         out.insert(canon);
     }
     out.into_iter().collect()
@@ -419,7 +403,7 @@ mod linux_inotify {
             };
 
             for root in roots {
-                let canon = super::watch_path(root);
+                let canon = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
                 match fs::metadata(&canon) {
                     Ok(meta) if meta.is_dir() => {
                         watcher.root_dirs.insert(canon.clone());
@@ -434,11 +418,11 @@ mod linux_inotify {
                         watcher.root_dirs.insert(parent.to_path_buf());
                         watcher.add_watch_dir(parent)?;
                     }
-                    Err(err) if super::is_missing(&err) => {
-                        watcher.tree_roots.push(canon.clone());
-                        watcher.root_dirs.insert(canon.clone());
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
                         // Watch nearest existing parent so creation is picked up.
-                        if let Some(parent) = canon.ancestors().skip(1).find(|p| p.is_dir()) {
+                        if let Some(parent) = canon.parent()
+                            && parent.exists()
+                        {
                             watcher.add_watch_dir(parent)?;
                         }
                     }
@@ -606,23 +590,9 @@ mod linux_inotify {
                         .parent()
                         .is_some_and(|p| self.path_to_wd.contains_key(p));
                 if !renamed_in_tree {
+                    self.forget_watch(ev.wd);
                     if is_root {
-                        // The old tree can still exist elsewhere after a move. Re-arm the
-                        // original path even if the replacement arrived before this event.
-                        self.remove_dir_watches_under(&base_dir);
-                        if let Some(parent) = base_dir.ancestors().skip(1).find(|p| p.is_dir())
-                            && self.add_watch_dir(parent).is_err()
-                        {
-                            self.fallback_needed = true;
-                        }
-                        if base_dir.is_dir()
-                            && self.add_watch_recursive(&base_dir, false, out).is_err()
-                        {
-                            self.fallback_needed = true;
-                        }
                         out.push(RawWatchEvent::Overflow);
-                    } else {
-                        self.forget_watch(ev.wd);
                     }
                 }
                 return;

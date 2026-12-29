@@ -11,45 +11,106 @@ use std::path::{Path, PathBuf};
 /// The shipped entries, and those of the files in `folders` in place of the shipped ones for the
 /// same functions.
 pub(crate) fn read_vocab_folders(folders: &[PathBuf]) -> Result<Vocabs, String> {
-    read_folders(folders, false)
+    let mut entries = UserEntries::default();
+    for ((_, language), path) in discover_files(folders, false)? {
+        add_file(&mut entries, language, &path, &read_file(&path)?)?;
+    }
+    Ok(entries.finish())
 }
 
-/// Watch can start before the first file is saved and continue after the last is deleted.
-pub(crate) fn read_watch_vocab_folders(folders: &[PathBuf]) -> Result<Vocabs, String> {
-    read_folders(folders, true)
-}
+type Files = BTreeMap<(PathBuf, LanguageId), PathBuf>;
 
-fn read_folders(folders: &[PathBuf], allow_empty: bool) -> Result<Vocabs, String> {
-    // By canonical path and language, so a file that is reached twice is read once.
-    let mut files: BTreeMap<(PathBuf, LanguageId), PathBuf> = BTreeMap::new();
+fn discover_files(folders: &[PathBuf], allow_empty: bool) -> Result<Files, String> {
+    // By canonical path and language, so a file reached twice is read once.
+    let mut files = BTreeMap::new();
     for folder in folders {
         for (of_file, path) in vocab_files(folder, allow_empty)? {
             files.entry(of_file).or_insert(path);
         }
     }
-    let (mut python, mut go) = (Vocab::default(), Vocab::default());
-    for ((_, language), path) in &files {
-        let source = fs::read_to_string(path)
-            .map_err(|err| format!("failed to read vocab file `{}`: {err}", path.display()))?;
-        let entries = match language {
-            LanguageId::Go => &mut go,
-            _ => &mut python,
-        };
-        let author = Author::User(*language);
-        vocab::read(author, entries, &path.display().to_string(), &source)
-            .map_err(|err| err.to_string())?;
+    Ok(files)
+}
+
+fn read_file(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path)
+        .map_err(|err| format!("failed to read vocab file `{}`: {err}", path.display()))
+}
+
+#[derive(Default)]
+struct UserEntries {
+    python: Vocab,
+    go: Vocab,
+}
+
+impl UserEntries {
+    fn finish(self) -> Vocabs {
+        let mut vocabs = Vocabs::default();
+        vocabs.python.add_packages_of(self.python);
+        vocabs.go.add_packages_of(self.go);
+        vocabs
     }
-    let mut vocabs = Vocabs::default();
-    vocabs.python.add_packages_of(python);
-    vocabs.go.add_packages_of(go);
-    Ok(vocabs)
+}
+
+fn add_file(
+    vocabs: &mut UserEntries,
+    language: LanguageId,
+    path: &Path,
+    source: &str,
+) -> Result<(), String> {
+    let entries = match language {
+        LanguageId::Go => &mut vocabs.go,
+        _ => &mut vocabs.python,
+    };
+    vocab::read(
+        Author::User(language),
+        entries,
+        &path.display().to_string(),
+        source,
+    )
+    .map_err(|err| err.to_string())
+}
+
+/// The actual inputs to the loader. Compare paths as well as text so a rename counts,
+/// even when the models stay the same. Keep the canonical path for symlink changes.
+#[derive(PartialEq)]
+struct VocabFile {
+    canonical: PathBuf,
+    language: LanguageId,
+    path: PathBuf,
+    source: String,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct VocabFiles(Vec<VocabFile>);
+
+impl VocabFiles {
+    /// Watch can start before the first file is saved and continue after the last is deleted.
+    pub(crate) fn for_watch(folders: &[PathBuf]) -> Result<Self, String> {
+        let files = discover_files(folders, true)?;
+        let mut sources = Vec::with_capacity(files.len());
+        for ((canonical, language), path) in files {
+            let source = read_file(&path)?;
+            sources.push(VocabFile {
+                canonical,
+                language,
+                path,
+                source,
+            });
+        }
+        Ok(Self(sources))
+    }
+
+    pub(crate) fn parse(&self) -> Result<Vocabs, String> {
+        let mut entries = UserEntries::default();
+        for file in &self.0 {
+            add_file(&mut entries, file.language, &file.path, &file.source)?;
+        }
+        Ok(entries.finish())
+    }
 }
 
 /// The vocab files of one folder by their canonical paths and the languages of their sub-folders.
-fn vocab_files(
-    folder: &Path,
-    allow_empty: bool,
-) -> Result<BTreeMap<(PathBuf, LanguageId), PathBuf>, String> {
+fn vocab_files(folder: &Path, allow_empty: bool) -> Result<Files, String> {
     if allow_empty && crate::watcher::path_is_missing(folder) {
         return Ok(BTreeMap::new());
     }
