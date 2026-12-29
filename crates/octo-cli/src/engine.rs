@@ -32,7 +32,7 @@ use octo_lang::{
     CBuildMetadata, CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig,
     FileIndexSummary, FollowedFile, FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig,
     GoWorkspaceMetadata, ImportFacts, ImportTargets, IndexedFileSummary, LanguageRegistry,
-    ParseLimits, ProgramIndex, PythonIndexConfig, PythonIndexState,
+    LoweredFile, ParseLimits, ProgramIndex, PythonIndexConfig, PythonIndexState,
     build_program_model_with_state_ext, eval_go_file_build_constraint,
     extract_c_file_index_summary, extract_cpp_known_types, extract_file_index_summary,
     extract_go_file_summary, file_name, is_c_header_path, load_c_build_metadata,
@@ -277,6 +277,7 @@ impl<K: Ord + Clone + Eq + std::hash::Hash, V> ByteLruCache<K, V> {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 enum ArtifactKey {
+    Lowered(FileId),
     Text(FileId),
     Cfgs(FileId),
     RawSpecs(FileId),
@@ -336,10 +337,28 @@ struct FollowedNames {
 }
 
 enum CachedArtifact {
+    Lowered(Box<LoweredFile>),
     Text(Arc<str>),
     Cfgs(Arc<FileCfgs>),
     RawSpecs(Arc<BTreeMap<String, Vec<RawSpecMatch>>>),
     BoundSpecs(Arc<TuSpecs>),
+}
+
+/// Retain the syntax only for sessions that may need to resolve library methods again.
+fn keep_syntax(
+    lowered: LoweredFile,
+    watch_vocab: bool,
+) -> (
+    Option<Box<LoweredFile>>,
+    Option<ImportFacts>,
+    Vec<IncompleteSiteKey>,
+) {
+    if !watch_vocab {
+        return (None, lowered.imports, lowered.incomplete);
+    }
+    let imports = lowered.imports.clone();
+    let incomplete = lowered.incomplete.clone();
+    (Some(Box::new(lowered)), imports, incomplete)
 }
 
 fn estimate_bound_specs_bytes(specs: &TuSpecs) -> usize {
@@ -432,9 +451,10 @@ pub struct EngineConfig {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub include_tests: bool,
-    /// What is known of library functions, the entries of `--vocab` among them. It does not
-    /// change while the engine lives.
+    /// What is known of library functions, including the last valid entries from `--vocab`.
     pub vocabs: Arc<Vocabs>,
+    /// Keep the syntax needed to re-resolve library calls on a vocabulary edit.
+    pub watch_vocab: bool,
     pub strict_complete: bool,
     /// Run the lost-taint pass, as `strict_complete` also does.
     pub report_lost_taint: bool,
@@ -470,6 +490,7 @@ impl Default for EngineConfig {
             exclude: Vec::new(),
             include_tests: false,
             vocabs: Arc::default(),
+            watch_vocab: false,
             strict_complete: false,
             report_lost_taint: false,
             list_unused_vocab: false,
@@ -523,7 +544,8 @@ pub struct EngineStats {
 /// Result of an initial cold load or incremental revision applied to [`WorkspaceEngine`].
 #[derive(Clone, Debug)]
 pub struct RevisionResult {
-    pub report: ScanReport,
+    /// Shared by the caller and the engine so a watch cycle keeps one copy of the diagnostics.
+    pub report: Arc<ScanReport>,
     pub exit_code: ExitCode,
     pub stats: EngineStats,
     /// Set when the revision was abandoned. `report` is then the last completed one and does
@@ -720,6 +742,7 @@ impl FileRecord {
 }
 
 struct ParsedFileUpdate {
+    lowered: Option<Box<LoweredFile>>,
     fid: FileId,
     effective_language: LanguageId,
     digest: ContentDigest,
@@ -1153,10 +1176,7 @@ impl WorkspaceEngine {
                         LanguageId::Python => {}
                     }
                 }
-                self.artifacts.remove(&ArtifactKey::Text(fid));
-                self.artifacts.remove(&ArtifactKey::Cfgs(fid));
-                self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
-                self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
+                self.remove_file_artifacts(fid);
                 structure_changed = true;
             }
         }
@@ -1389,10 +1409,7 @@ impl WorkspaceEngine {
             for (fid, rel) in to_evict {
                 self.path_to_id.remove(&rel);
                 self.files.remove(&fid);
-                self.artifacts.remove(&ArtifactKey::Text(fid));
-                self.artifacts.remove(&ArtifactKey::Cfgs(fid));
-                self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
-                self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
+                self.remove_file_artifacts(fid);
                 structure_changed = true;
             }
         }
@@ -1610,6 +1627,44 @@ impl WorkspaceEngine {
         }
     }
 
+    /// A model can change the name of a method, which calls are unresolved and the
+    /// summaries of their callers. Keep the matches and rebuild the affected indexes.
+    pub fn apply_vocab_update(
+        &mut self,
+        vocabs: Vocabs,
+        source: &dyn WorkspaceSource,
+    ) -> RevisionResult {
+        let python_changed = self.config.vocabs.python != vocabs.python;
+        let go_changed = self.config.vocabs.go != vocabs.go;
+        if !python_changed && !go_changed {
+            let mut result = self.last_result().clone();
+            result.stats = EngineStats::default();
+            return result;
+        }
+        self.config.vocabs = Arc::new(vocabs);
+        self.config.watch_vocab = true;
+        if python_changed {
+            for cache in self.taint_caches.values_mut() {
+                cache.invalidate_library_models();
+            }
+            self.cached_taint_findings.clear();
+            self.cached_taint_incomplete.clear();
+            self.python_index_state = None;
+        }
+        self.go_dirty |= go_changed;
+        for (&fid, rec) in &mut self.files {
+            if (python_changed && rec.py_summary.take().is_some())
+                || (go_changed && rec.go_summary.take().is_some())
+            {
+                // Rule endpoints depend on source and rules, which are unchanged.
+                self.artifacts.remove(&ArtifactKey::Cfgs(fid));
+            }
+        }
+        let mut stats = EngineStats::default();
+        let outcome = self.run_revision(BTreeSet::new(), None, false, source, &mut stats);
+        self.complete(outcome)
+    }
+
     /// Forces re-analysis of all files belonging to `langs` (e.g., after a valid language
     /// metadata edit to `go.mod`, `go.work`, `compile_commands.json`, or `compile_flags.txt`)
     /// so files are not skipped by unchanged source content digests.
@@ -1750,7 +1805,12 @@ impl WorkspaceEngine {
             rec_mut.c_rule_ids.clear();
             rec_mut.span_map = None;
         }
+        self.remove_file_artifacts(fid);
+    }
+
+    fn remove_file_artifacts(&mut self, fid: FileId) {
         self.artifacts.remove(&ArtifactKey::Text(fid));
+        self.artifacts.remove(&ArtifactKey::Lowered(fid));
         self.artifacts.remove(&ArtifactKey::Cfgs(fid));
         self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
         self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
@@ -2026,6 +2086,7 @@ impl WorkspaceEngine {
                 }
                 if !build_eval.active {
                     return ParsedFileUpdate {
+                        lowered: None,
                         fid,
                         effective_language: language,
                         digest,
@@ -2058,7 +2119,6 @@ impl WorkspaceEngine {
                     Arc::clone(&text),
                     &file_limits,
                 );
-                parse_incomplete.extend(lowered.incomplete);
                 let match_out = match_file_with_control(
                     compiled_ref,
                     &lowered.ast,
@@ -2098,8 +2158,10 @@ impl WorkspaceEngine {
                 } else {
                     (None, None)
                 };
-                drop(lowered.ast);
+                let (lowered, imports, incomplete) = keep_syntax(lowered, self.config.watch_vocab);
+                parse_incomplete.extend(incomplete);
                 return ParsedFileUpdate {
+                    lowered,
                     fid,
                     effective_language: language,
                     digest,
@@ -2120,7 +2182,7 @@ impl WorkspaceEngine {
                     },
                     bound_specs: None,
                     c_rule_ids: BTreeSet::new(),
-                    imports: lowered.imports,
+                    imports,
                     py_summary: None,
                     py_rule_endpoints: None,
                     go_summary,
@@ -2314,6 +2376,7 @@ impl WorkspaceEngine {
                 }
 
                 return ParsedFileUpdate {
+                    lowered: None,
                     fid,
                     effective_language: language,
                     digest,
@@ -2404,16 +2467,16 @@ impl WorkspaceEngine {
                 }
             }
 
-            // Drop NormalizedAst immediately after matching & lowering (ADR 0005).
-            drop(lowered.ast);
-
+            let (lowered, imports, parse_incomplete) =
+                keep_syntax(lowered, self.config.watch_vocab);
             ParsedFileUpdate {
+                lowered,
                 fid,
                 effective_language: language,
                 digest,
                 go_active: true,
                 text,
-                parse_incomplete: lowered.incomplete,
+                parse_incomplete,
                 match_incomplete,
                 header_incomplete: Vec::new(),
                 header_abs_paths: Vec::new(),
@@ -2424,7 +2487,7 @@ impl WorkspaceEngine {
                 raw_specs,
                 bound_specs: None,
                 c_rule_ids: BTreeSet::new(),
-                imports: lowered.imports,
+                imports,
                 py_summary,
                 py_rule_endpoints,
                 go_summary: None,
@@ -2454,21 +2517,29 @@ impl WorkspaceEngine {
             Some(parsed)
         };
 
-        let parsed_results: Vec<ParsedFileUpdate> = if files_to_process.len() > 1
-            && let Some(pool) = self.pool.as_ref()
-        {
-            pool.install(|| {
-                files_to_process
-                    .into_par_iter()
-                    .filter_map(parse_views)
-                    .collect()
-            })
+        // A vocab session keeps the syntax of each result. Feed the bounded cache
+        // a batch at a time so a bulk edit cannot retain the entire project's trees.
+        let batch_size = if self.config.watch_vocab {
+            self.config.jobs.max(1).saturating_mul(2)
         } else {
-            files_to_process
-                .into_iter()
-                .filter_map(parse_views)
-                .collect()
+            files_to_process.len().max(1)
         };
+        let mut inputs = files_to_process.into_iter();
+        let batches = std::iter::from_fn(|| {
+            if inputs.len() == 0 {
+                return None;
+            }
+            let batch: Vec<_> = inputs.by_ref().take(batch_size).collect();
+            let parsed: Vec<ParsedFileUpdate> = if batch.len() > 1
+                && let Some(pool) = self.pool.as_ref()
+            {
+                pool.install(|| batch.into_par_iter().filter_map(parse_views).collect())
+            } else {
+                batch.into_iter().filter_map(parse_views).collect()
+            };
+            Some(parsed)
+        });
+        let parsed_results = batches.flatten();
 
         let mut fresh_bound_specs: FxHashMap<FileId, Arc<TuSpecs>> = FxHashMap::default();
         for parsed in parsed_results {
@@ -2544,6 +2615,20 @@ impl WorkspaceEngine {
             }
 
             let text_bytes = parsed.text.len();
+            if let Some(lowered) = parsed.lowered {
+                let ast = &lowered.ast;
+                // Allow for the import and name tables alongside the node arena.
+                let bytes = ast.text.len()
+                    + 2 * std::mem::size_of_val(ast.nodes.as_slice())
+                    + std::mem::size_of_val(ast.children.as_slice());
+                self.artifacts.insert(
+                    ArtifactKey::Lowered(fid),
+                    CachedArtifact::Lowered(lowered),
+                    bytes,
+                );
+            } else if self.config.watch_vocab {
+                self.artifacts.remove(&ArtifactKey::Lowered(fid));
+            }
             self.artifacts.insert(
                 ArtifactKey::Text(fid),
                 CachedArtifact::Text(parsed.text),
@@ -2768,67 +2853,88 @@ impl WorkspaceEngine {
             actually_dirty_files.extend(dirty);
         }
 
-        // If taint was newly enabled (e.g. a Go taint rule added while Python search files exist),
-        // backfill any remaining Python files that have not yet extracted `py_summary`.
+        // When taint is first enabled or the vocab changes, rebuild missing summaries from
+        // the syntax of the last parse. Only a cache miss requires reading the file again.
         if has_taint_rules {
-            let missing_py_fids: Vec<(FileId, String)> = self
+            let missing: Vec<_> = self
                 .files
                 .iter()
                 .filter(|(_, r)| {
-                    r.language == LanguageId::Python && r.digest.is_some() && r.py_summary.is_none()
+                    r.digest.is_some()
+                        && match r.language {
+                            LanguageId::Python => r.py_summary.is_none(),
+                            LanguageId::Go => {
+                                self.config.watch_vocab && r.go_active && r.go_summary.is_none()
+                            }
+                            _ => false,
+                        }
                 })
-                .map(|(&fid, r)| (fid, r.rel_path.clone()))
+                .map(|(&fid, r)| (fid, r.rel_path.clone(), r.language))
                 .collect();
-            for (fid, rel_path) in missing_py_fids {
+            for (fid, rel_path, language) in missing {
                 if is_cancelled() {
                     break;
                 }
-                if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes) {
+                let parsed;
+                let lowered = if let Some(CachedArtifact::Lowered(cached)) =
+                    self.artifacts.get(&ArtifactKey::Lowered(fid))
+                {
+                    cached.as_ref()
+                } else {
+                    let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes)
+                    else {
+                        continue;
+                    };
                     let own_limits = ParseLimits {
-                        max_syntax_depth: self.config.max_syntax_depth,
-                        max_syntax_nodes: self.config.max_syntax_nodes,
                         deadline: file_timeout
                             .and_then(|d| std::time::Instant::now().checked_add(d)),
-                        cancel,
+                        ..parse_limits
                     };
-                    let lowered = parse_and_lower_file_with_limits(
-                        fid,
-                        LanguageId::Python,
-                        Arc::clone(&text),
-                        &own_limits,
-                    );
-                    if lowered.timed_out {
-                        if let Some(rec) = self.files.get_mut(&fid) {
-                            rec.parse_incomplete.extend(lowered.incomplete);
-                        }
-                    } else {
-                        let mut cfgs = self.config.vocabs.lower(&lowered.ast);
-                        let summary = extract_file_index_summary(
-                            fid,
-                            &rel_path,
-                            &lowered,
-                            &cfgs,
-                            &self.config.vocabs.python,
-                        );
-                        cfgs.drop_symbols();
-                        let sm = FileSpanMap::from_file_cfgs(&cfgs);
-                        drop(lowered.ast);
-                        let cfgs_arc = Arc::new(cfgs);
-                        let cbytes = estimate_cfgs_bytes(&cfgs_arc);
-                        fresh_cfgs.insert(fid, Arc::clone(&cfgs_arc));
-                        self.artifacts.insert(
-                            ArtifactKey::Cfgs(fid),
-                            CachedArtifact::Cfgs(cfgs_arc),
-                            cbytes,
-                        );
-                        if let Some(rec) = self.files.get_mut(&fid) {
-                            rec.py_summary = Some(summary);
-                            rec.py_rule_endpoints = None;
-                            rec.span_map = Some(sm);
-                        }
-                        need_index_rebuild = true;
-                    }
+                    stats.files_reparsed += 1;
+                    parsed = parse_and_lower_file_with_limits(fid, language, text, &own_limits);
+                    &parsed
+                };
+                let rec = self.files.get_mut(&fid).unwrap();
+                if lowered.timed_out {
+                    rec.parse_incomplete.extend_from_slice(&lowered.incomplete);
+                    continue;
                 }
+                let mut cfgs = self.config.vocabs.lower(&lowered.ast);
+                if language == LanguageId::Python {
+                    rec.py_summary = Some(extract_file_index_summary(
+                        fid,
+                        &rel_path,
+                        lowered,
+                        &cfgs,
+                        &self.config.vocabs.python,
+                    ));
+                    rec.span_map = Some(FileSpanMap::from_file_cfgs(&cfgs));
+                    need_index_rebuild = true;
+                } else {
+                    rec.go_summary = Some(extract_go_file_summary(
+                        fid,
+                        &rel_path,
+                        &lowered.ast,
+                        &cfgs,
+                        go_target_ref,
+                        &self.config.vocabs.go,
+                    ));
+                    self.go_dirty = true;
+                }
+                // As at startup, compact endpoints let the solver request only
+                // relevant Python graphs. Go materializes graphs in its solve pass.
+                if self.config.watch_vocab {
+                    continue;
+                }
+                cfgs.drop_symbols();
+                let cfgs = Arc::new(cfgs);
+                let bytes = estimate_cfgs_bytes(&cfgs);
+                self.artifacts.insert(
+                    ArtifactKey::Cfgs(fid),
+                    CachedArtifact::Cfgs(Arc::clone(&cfgs)),
+                    bytes,
+                );
+                fresh_cfgs.insert(fid, cfgs);
             }
         }
 
@@ -3216,45 +3322,45 @@ impl WorkspaceEngine {
                                     .and_then(|d| std::time::Instant::now().checked_add(d)),
                                 cancel,
                             };
-                            let lowered = parse_and_lower_file_with_limits(
-                                fid,
-                                LanguageId::Go,
-                                Arc::clone(&text),
-                                &own_limits,
-                            );
-                            if lowered.timed_out {
-                                self.cached_go_incomplete.extend(lowered.incomplete);
-                            } else {
-                                if cfgs_opt.is_none() {
-                                    let mut raw_cfgs = self.config.vocabs.lower(&lowered.ast);
-                                    raw_cfgs.drop_symbols();
-                                    let cfgs = Arc::new(raw_cfgs);
-                                    let cbytes = estimate_cfgs_bytes(&cfgs);
-                                    self.artifacts.insert(
-                                        ArtifactKey::Cfgs(fid),
-                                        CachedArtifact::Cfgs(Arc::clone(&cfgs)),
-                                        cbytes,
-                                    );
-                                    cfgs_opt = Some(cfgs);
-                                }
-                                if specs_opt.is_none() {
-                                    let specs = Arc::new(self.match_specs(
-                                        &lowered.ast,
-                                        text,
-                                        &match_limits,
-                                        &own_limits,
-                                        &rule_name_by_id,
-                                    ));
-                                    let sbytes = estimate_raw_specs_bytes(&specs);
-                                    self.artifacts.insert(
-                                        ArtifactKey::RawSpecs(fid),
-                                        CachedArtifact::RawSpecs(Arc::clone(&specs)),
-                                        sbytes,
-                                    );
-                                    specs_opt = Some(specs);
+                            let ast =
+                                self.syntax_for_lowering(fid, LanguageId::Go, &text, &own_limits);
+                            match ast {
+                                Err(incomplete) => self.cached_go_incomplete.extend(incomplete),
+                                Ok(ast) => {
+                                    let ast = ast.as_ref();
+                                    let new_cfgs = cfgs_opt.is_none();
+                                    if cfgs_opt.is_none() {
+                                        let mut raw_cfgs = self.config.vocabs.lower(ast);
+                                        raw_cfgs.drop_symbols();
+                                        let cfgs = Arc::new(raw_cfgs);
+                                        cfgs_opt = Some(cfgs);
+                                    }
+                                    if specs_opt.is_none() {
+                                        let specs = Arc::new(self.match_specs(
+                                            ast,
+                                            text,
+                                            &match_limits,
+                                            &own_limits,
+                                            &rule_name_by_id,
+                                        ));
+                                        let sbytes = estimate_raw_specs_bytes(&specs);
+                                        self.artifacts.insert(
+                                            ArtifactKey::RawSpecs(fid),
+                                            CachedArtifact::RawSpecs(Arc::clone(&specs)),
+                                            sbytes,
+                                        );
+                                        specs_opt = Some(specs);
+                                    }
+                                    if new_cfgs && let Some(cfgs) = &cfgs_opt {
+                                        let bytes = estimate_cfgs_bytes(cfgs);
+                                        self.artifacts.insert(
+                                            ArtifactKey::Cfgs(fid),
+                                            CachedArtifact::Cfgs(Arc::clone(cfgs)),
+                                            bytes,
+                                        );
+                                    }
                                 }
                             }
-                            drop(lowered.ast);
                         }
                     }
                     if let Some(c) = cfgs_opt {
@@ -3631,6 +3737,34 @@ impl WorkspaceEngine {
         dirty
     }
 
+    fn cached_syntax(&self, fid: FileId) -> Option<&NormalizedAst> {
+        if !self.config.watch_vocab {
+            return None;
+        }
+        match self.artifacts.peek(&ArtifactKey::Lowered(fid)) {
+            Some(CachedArtifact::Lowered(file)) => Some(&file.ast),
+            _ => None,
+        }
+    }
+
+    /// Reuse the syntax even if the cache no longer holds the derived CFGs or matches.
+    fn syntax_for_lowering(
+        &self,
+        fid: FileId,
+        language: LanguageId,
+        text: &Arc<str>,
+        limits: &ParseLimits,
+    ) -> Result<std::borrow::Cow<'_, NormalizedAst>, Vec<IncompleteSiteKey>> {
+        if let Some(ast) = self.cached_syntax(fid) {
+            return Ok(std::borrow::Cow::Borrowed(ast));
+        }
+        let parsed = parse_and_lower_file_with_limits(fid, language, Arc::clone(text), limits);
+        if parsed.timed_out {
+            return Err(parsed.incomplete);
+        }
+        Ok(std::borrow::Cow::Owned(parsed.ast))
+    }
+
     /// The CFGs and rule specs of Python `files`: fresh or cached ones, else lowered and
     /// matched again in parallel. `keep` caches what had to be lowered.
     #[allow(clippy::too_many_arguments)]
@@ -3689,12 +3823,13 @@ impl WorkspaceEngine {
                     .and_then(|d| std::time::Instant::now().checked_add(d)),
                 cancel,
             };
-            let lowered = parse_and_lower_file_with_limits(fid, lang, Arc::clone(&text), &limits);
-            if lowered.timed_out {
-                return (index, Err(lowered.incomplete));
-            }
+            let ast = match self.syntax_for_lowering(fid, lang, &text, &limits) {
+                Ok(ast) => ast,
+                Err(incomplete) => return (index, Err(incomplete)),
+            };
+            let ast = ast.as_ref();
             let new_cfgs = cfgs.is_none().then(|| {
-                let mut raw = self.config.vocabs.lower(&lowered.ast);
+                let mut raw = self.config.vocabs.lower(ast);
                 raw.drop_symbols();
                 Arc::new(raw)
             });
@@ -3703,13 +3838,7 @@ impl WorkspaceEngine {
                     deadline: None,
                     ..limits
                 };
-                Arc::new(self.match_specs(
-                    &lowered.ast,
-                    text,
-                    match_limits,
-                    &limits,
-                    rule_name_by_id,
-                ))
+                Arc::new(self.match_specs(ast, text, match_limits, &limits, rule_name_by_id))
             });
             (index, Ok((new_cfgs, new_specs)))
         };
@@ -4177,6 +4306,9 @@ impl WorkspaceEngine {
         if let Some(CachedArtifact::Text(t)) = self.artifacts.get(&ArtifactKey::Text(fid)) {
             return Some(Arc::clone(t));
         }
+        if let Some(ast) = self.cached_syntax(fid) {
+            return Some(Arc::clone(&ast.text));
+        }
         let Ok(Some(text)) = source.read_file(rel_path, max_bytes) else {
             self.reread_failed = true;
             return None;
@@ -4508,7 +4640,7 @@ impl WorkspaceEngine {
         stats.cache_entries = self.artifacts.len();
 
         RevisionResult {
-            report,
+            report: Arc::new(report),
             exit_code,
             stats,
             aborted: None,

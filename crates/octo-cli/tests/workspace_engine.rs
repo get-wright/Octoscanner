@@ -11,7 +11,9 @@ use octo_cli::engine::{
     CacheConfig, EngineConfig, EngineUpdateError, RevisionAbort, WatchEvent, WorkspaceEngine,
     WorkspaceSource,
 };
+use octo_core::LanguageId;
 use octo_core::{ExitCode, ScanReport, render_json};
+use octo_lang::vocab::{self, Author, Vocabs};
 use octo_match::RuleSource;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -158,6 +160,88 @@ rules:
     severity: WARNING
     pattern: eval($X)
 "#;
+
+#[test]
+fn changing_library_methods_reuses_parsed_source_in_python_and_go() {
+    check_library_methods(CacheConfig::default());
+}
+
+#[test]
+fn changing_library_methods_matches_a_scan_even_after_forced_eviction() {
+    check_library_methods(CacheConfig { max_bytes: 0 });
+}
+
+fn check_library_methods(cache: CacheConfig) {
+    let yaml = "version: 1
+models:
+  - {package: lib, function: Make, returns: lib.Box, flows: []}
+  - {package: lib, type: Box, function: Put, flows: [{from: arg0, to: receiver}]}
+  - {package: lib, type: Box, function: Get, flows: [{from: receiver, to: result}]}
+";
+    let dir = TempDir::new("vocab");
+    for lang in ["python", "go"] {
+        let folder = dir.0.join(lang);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("box.yaml"), yaml).unwrap();
+    }
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: "rules:
+  - id: flow
+    languages: [python, go]
+    mode: taint
+    message: flow
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink($X)
+",
+    }];
+    let adapter = InMemoryWatchAdapter::from_files([
+        (
+            "app.py",
+            "import lib\nb = lib.Make()\nb.Put(src())\nsink(b.Get())\nsink(lib.Make().Get())\n",
+        ),
+        ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+        (
+            "app.go",
+            "package app\nimport \"lib\"\nfunc f() {\n b := lib.Make()\n b.Put(src())\n sink(b.Get())\n sink(lib.Make().Get())\n}\n",
+        ),
+    ]);
+    let config = EngineConfig {
+        watch_vocab: true,
+        cache,
+        ..reporting()
+    };
+    let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+    let mut models = Vocabs::default();
+    for (lang, entries) in [
+        (LanguageId::Python, &mut models.python),
+        (LanguageId::Go, &mut models.go),
+    ] {
+        vocab::read(Author::User(lang), entries, "box.yaml", yaml).unwrap();
+    }
+    for (vocabs, expected) in [(models, 2), (Vocabs::default(), 0)] {
+        let result = engine.apply_vocab_update(vocabs, &adapter);
+        if cache.max_bytes > 0 {
+            assert_eq!(result.stats.files_reparsed, 0);
+        }
+        assert_eq!(result.report.findings.len(), expected);
+        let mut args = vec!["--report-lost-taint"];
+        if expected > 0 {
+            args.extend(["--vocab", dir.0.to_str().unwrap()]);
+        }
+        assert_matches_cold(
+            "library methods",
+            &result.report,
+            result.exit_code,
+            &adapter,
+            rules[0].content,
+            &args,
+        );
+    }
+}
 
 const SAME_LEN_RULES: &str = r#"
 rules:

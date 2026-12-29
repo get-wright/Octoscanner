@@ -13,7 +13,7 @@ use crate::scan::{
     language_for_path, normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots,
     validate_scan_config, warn_of_unused_ignore_files,
 };
-use crate::vocab_folders::read_vocab_folders;
+use crate::vocab_folders::VocabFiles;
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher, path_is_missing};
 use globset::GlobSet;
 use ignore::WalkBuilder;
@@ -1020,7 +1020,12 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         }
     };
 
-    let vocabs = match read_vocab_folders(&config.scan.vocab) {
+    let mut vocab_files = VocabFiles::for_watch(&config.scan.vocab, None);
+    let vocabs = match vocab_files
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(VocabFiles::parse)
+    {
         Ok(vocabs) => vocabs,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -1076,6 +1081,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         exclude: config.scan.exclude.clone(),
         include_tests: config.scan.include_tests,
         vocabs: Arc::new(vocabs),
+        watch_vocab: !config.scan.vocab.is_empty(),
         strict_complete: config.scan.strict_complete,
         report_lost_taint: config.scan.report_lost_taint,
         list_unused_vocab: config.scan.list_unused_vocab,
@@ -1145,6 +1151,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
 
     // Emit initial cycle (cycle 0).
     let mut cycle = 0usize;
+    let mut last_vocab_error = None;
     let init_elapsed = init_start.elapsed();
     let init_changed = vec!["initial scan".to_string()];
     if let Err(err) = emit_cycle_output(
@@ -1190,7 +1197,14 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             // A move out of the watched tree reports only `from`; nothing else wakes us.
             initial_events = os_adapter.flush_raw();
         }
-        if initial_events.is_empty() {
+        // Vocab paths may cross symlinks or have a replaced ancestor. Rediscover
+        // them by name, independently of the source roots watched by the OS.
+        let vocab_changed = || {
+            (!config.scan.vocab.is_empty())
+                .then(|| VocabFiles::for_watch(&config.scan.vocab, vocab_files.as_ref().ok()))
+                .filter(|files| files != &vocab_files)
+        };
+        if initial_events.is_empty() && vocab_changed().is_none() {
             continue;
         }
 
@@ -1215,7 +1229,9 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             batch.absorb(flushed, &classifier, &fs_source, &engine);
         }
 
-        if batch.is_empty() {
+        // Read again after debounce to include saves in the same batch as source edits.
+        let updated_vocab = vocab_changed();
+        if batch.is_empty() && updated_vocab.is_none() {
             continue;
         }
 
@@ -1300,6 +1316,26 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
                     }
                 }
                 Err(msg) => eprintln!("error: {msg}"),
+            }
+        }
+
+        if let Some(files) = updated_vocab {
+            batch.changed_labels.insert("vocab".to_string());
+            vocab_files = files;
+            match vocab_files
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(VocabFiles::parse)
+            {
+                Ok(vocabs) => {
+                    last_vocab_error = None;
+                    latest_result = Some(engine.apply_vocab_update(vocabs, &fs_source));
+                }
+                Err(msg) if last_vocab_error.as_ref() != Some(&msg) => {
+                    eprintln!("error: {msg}");
+                    last_vocab_error = Some(msg);
+                }
+                Err(_) => {}
             }
         }
 
