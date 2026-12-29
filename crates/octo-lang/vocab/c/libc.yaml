@@ -42,14 +42,15 @@
 # by the name alone, which a function of the project may have too.
 #
 # A file of `--vocab` has entries with `package`, `function`, `flows`, and may have `type`,
-# `returns`, `parameters` and `only_reads`. What such an entry writes into an argument is tainted as
-# a whole, and its `replace` counts only where the call surely runs before what follows it. An entry
-# with a flow into an argument or into `receiver`, or with `only_reads: true`, is complete, as the
-# shipped ones are: the function writes what its flows name and nothing else, and it calls none of
-# its arguments. Any other entry of a user is about the result: what the function writes into its
-# arguments is still guessed. A call of a complete entry keeps its note if a write that the flows say
-# cannot be followed, or if its `parameters` leave out one of the keywords. `only_reads` beside a
-# flow into an argument or `receiver` is a mistake.
+# `returns`, `override`, `parameters` and `only_reads`. Source in the scan wins over such an entry
+# unless it has `override: true`; its callers then get what it says, as above. What such an entry
+# writes into an argument is tainted as a whole, and its `replace` counts only where the call surely
+# runs before what follows it. An entry with a flow into an argument or into `receiver`, or with
+# `only_reads: true`, is complete, as the shipped ones are: the function writes what its flows name
+# and nothing else, and it calls none of its arguments. Any other entry of a user is about the
+# result: what the function writes into its arguments is still guessed. A call of a complete entry
+# keeps its note if a write that the flows say cannot be followed, or if its `parameters` leave out
+# one of the keywords. `only_reads` beside a flow into an argument or `receiver` is a mistake.
 #
 # `returns` names the type of the result, as `package.Type` or a type of the same package.
 #

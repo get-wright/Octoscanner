@@ -171,12 +171,13 @@ pub(crate) struct LibraryCalls<'a> {
 }
 
 impl<'a> LibraryCalls<'a> {
-    /// Whether the call `instr` may go to a known function of the project. If it may mean one, but
-    /// none that fits, it counts as a call to the library function.
-    fn may_go_to_project(&self, instr: IlNodeId) -> bool {
+    /// Whether project code supplies the effects of this call.
+    fn uses_project_effects(&self, instr: IlNodeId) -> bool {
         let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
         let site = self.model.call_graph.site(&key);
-        site.is_some_and(|site| !site.resolution.targets().is_empty())
+        site.is_some_and(|site| {
+            !site.resolution.is_overridden() && !site.resolution.targets().is_empty()
+        })
     }
 
     /// The model that says what `call`, the instruction `instr`, does.
@@ -208,13 +209,17 @@ impl<'a> LibraryCalls<'a> {
     /// user's, or a shipped one of `unsafe`.
     pub(crate) fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         let model = self.vocab.of_full_name(self.cfg, call)?;
+        // Only the index can confirm that a provisional import name denotes this function.
+        if model.overrides() {
+            let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
+            let site = self.model.call_graph.site(&key)?;
+            return site.resolution.is_overridden().then_some(model);
+        }
         // Source in the scan wins over an entry: that of its package, and what the call may go to.
         let own = &self.model.own_packages;
-        let is_own = self
-            .cfg
-            .library_packages(call)
+        let is_own = Vocab::required_packages(self.cfg, call, model)
             .any(|p| own.holds(p, self.cfg.file))
-            || self.may_go_to_project(instr);
+            || self.uses_project_effects(instr);
         (!is_own).then_some(model)
     }
 
@@ -255,7 +260,7 @@ impl<'a> LibraryCalls<'a> {
             .site(&CallSiteKey::new(cfg.file, cfg.callable, instr));
         let is_followed = site.is_some_and(|site| {
             let unresolved = matches!(site.resolution, CallResolution::Unresolved(_));
-            !unresolved && !site.resolution.may_be_external()
+            !unresolved && !site.resolution.may_be_external() && !site.resolution.is_overridden()
         });
         if is_followed || is_modeled(self.model(instr, call), call) {
             return Vec::new();
@@ -287,7 +292,7 @@ impl<'a> LibraryCalls<'a> {
         // A function of the project that may be called instead can leave what the buffer held.
         let replaced = write == Write::Replace
             && arg.origin_ast.is_some_and(is_whole)
-            && !self.may_go_to_project(instr);
+            && !self.uses_project_effects(instr);
         Some(WrittenBuffer { lval, replaced })
     }
 
@@ -307,7 +312,7 @@ impl<'a> LibraryCalls<'a> {
         let flows = model.flows.iter().flatten();
         // Only C writes through `buf + n`, by a shipped entry. In the Python and Go of a user's
         // entry, `a + b` is a value made at the call, which nothing else holds.
-        let is_made = |arg: &Rval| model.by_user && matches!(arg.kind, RvalKind::Binary(..));
+        let is_made = |arg: &Rval| model.user.is_some() && matches!(arg.kind, RvalKind::Binary(..));
         let mut written: Vec<(Vec<Place>, WrittenBuffer)> = Vec::new();
         for flow in flows.filter(|flow| passes(flow.from)) {
             for input in model.arguments_at(call, flow.to) {

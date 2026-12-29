@@ -107,11 +107,15 @@ fn links_of(model: &ProgramModel, fid: FuncId) -> u64 {
         key.instr.0.hash(&mut hash);
         site.self_args.hash(&mut hash);
         std::mem::discriminant(&site.resolution).hash(&mut hash);
+        if let CallResolution::Overridden { code, .. } = &site.resolution {
+            code.hash(&mut hash);
+        }
         match &site.resolution {
             CallResolution::Unresolved(code) => code.hash(&mut hash),
             CallResolution::Resolved(targets)
             | CallResolution::PolymorphicMayTaint(targets)
             | CallResolution::FireAndForget(targets)
+            | CallResolution::Overridden { targets, .. }
             | CallResolution::Guessed { targets, .. } => {
                 site.resolution.may_be_external().hash(&mut hash);
                 for &target in targets {
@@ -922,6 +926,9 @@ impl Function<'_> {
                                     *flow.or_default() |= origins;
                                 }
                             }
+                            if site.resolution.is_overridden() {
+                                continue;
+                            }
                             let callees = self.callees;
                             let Some(callee) = callees.get(&target) else {
                                 continue;
@@ -988,13 +995,17 @@ impl Function<'_> {
                         result |= env.value(VarBase::Local(var));
                     }
                     let may_be_external = site.is_some_and(|s| s.resolution.may_be_external());
-                    if !targets.is_empty() && !may_be_external {
+                    let overridden = site.is_some_and(|s| s.resolution.is_overridden());
+                    if !targets.is_empty() && !may_be_external && !overridden {
                         result
                     } else {
                         // A call the index could not resolve may hide a sink. `Resolved`
                         // without targets is a builtin or a class with no constructor.
                         let unresolved = match site.map(|s| &s.resolution) {
-                            Some(CallResolution::Unresolved(code)) => Some(*code),
+                            Some(
+                                CallResolution::Unresolved(code)
+                                | CallResolution::Overridden { code, .. },
+                            ) => Some(*code),
                             Some(_) if !may_be_external => None,
                             _ => Some(IncompleteCode::UnsupportedLanguageConstruct),
                         };

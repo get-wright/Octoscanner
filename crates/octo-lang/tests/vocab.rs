@@ -70,6 +70,7 @@ models:
     .unwrap();
     let flow = |from, to, write| Flow { from, to, write };
     let sprintf = LibraryModel {
+        user: None,
         returns: None,
         arguments: std::iter::once(2..=usize::MAX).collect(),
         flows: Some(vec![
@@ -78,7 +79,6 @@ models:
         ]),
         fills: Vec::new(),
         parameters: Vec::new(),
-        by_user: false,
         is_about_result: false,
     };
     assert_eq!(entries.function("std::sprintf"), Some(&sprintf));

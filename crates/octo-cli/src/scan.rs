@@ -8,7 +8,7 @@ use crate::solve::{
     BoundFile, LostTaint, RawFile, cfgs_by_function, solve_bound_rules, solve_each, solve_rules,
     worker_pool,
 };
-use crate::vocab_folders::read_vocab_folders;
+use crate::vocab_folders::{VocabUsage, read_vocab_folders};
 use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -61,6 +61,7 @@ pub struct ScanConfig {
     pub paths: Vec<PathBuf>,
     /// The folders of `--vocab`.
     pub vocab: Vec<PathBuf>,
+    pub list_unused_vocab: bool,
     pub format: OutputFormat,
     pub output: Option<PathBuf>,
     pub jobs: usize,
@@ -1760,6 +1761,7 @@ pub fn run_scan_with_cfg_threshold(
         lost_taint_skipped: &mut lost_taint_skipped,
     };
 
+    let mut vocab_usage = VocabUsage::new(&followed.packages, config.list_unused_vocab);
     if has_taint_rules && !worker_result.taint_files.is_empty() {
         let mut taint_files = worker_result.taint_files;
         taint_files.sort_unstable_by_key(|f| f.file_id);
@@ -1781,6 +1783,11 @@ pub fn run_scan_with_cfg_threshold(
                 &mut probe,
             )
         });
+        vocab_usage.python(
+            &vocabs.python,
+            &program_model,
+            taint_files.iter().map(|file| &file.summary),
+        );
         if !has_explicit_roots && program_model.resolved_roots.iter().any(|r| !r.is_empty()) {
             let labels: Vec<&str> = program_model
                 .resolved_roots
@@ -1841,8 +1848,9 @@ pub fn run_scan_with_cfg_threshold(
                 &mut interproc_acc,
             );
         }
+    } else {
+        vocab_usage.python(&vocabs.python, &ProgramModel::default(), std::iter::empty());
     }
-
     if has_taint_rules && !worker_result.go_taint_files.is_empty() {
         let mut go_files = worker_result.go_taint_files;
         go_files.sort_unstable_by_key(|f| f.file_id);
@@ -1851,6 +1859,7 @@ pub fn run_scan_with_cfg_threshold(
             .iter()
             .map(|f| IndexedFileSummary::Go(f.summary.clone()))
             .collect();
+        let reporting_metadata = vocabs.go.user_entries().next().map(|_| go_metadata.clone());
         let go_config = GoIndexConfig {
             metadata: go_metadata,
             max_polymorphic_targets: config.max_polymorphic_targets,
@@ -1863,6 +1872,14 @@ pub fn run_scan_with_cfg_threshold(
                 &mut probe,
             )
         });
+        if let Some(metadata) = reporting_metadata {
+            vocab_usage.go(
+                &vocabs.go,
+                &program_model,
+                &metadata,
+                go_files.iter().map(|file| &file.summary),
+            );
+        }
         let all_raw_specs: Vec<(FileId, &[RawSpecMatch])> = go_files
             .iter()
             .map(|gf| (gf.file_id, gf.raw_specs.as_slice()))
@@ -1915,8 +1932,14 @@ pub fn run_scan_with_cfg_threshold(
                 &mut interproc_acc,
             );
         }
+    } else {
+        vocab_usage.go(
+            &vocabs.go,
+            &ProgramModel::default(),
+            &go_metadata,
+            std::iter::empty(),
+        );
     }
-
     if has_c_taint_rules && !worker_result.c_taint_files.is_empty() {
         let mut c_taint_files = worker_result.c_taint_files;
         c_taint_files.sort_unstable_by_key(|f| f.file_id);
@@ -2038,6 +2061,7 @@ pub fn run_scan_with_cfg_threshold(
         &rule_names,
     );
 
+    report.vocab = vocab_usage.report();
     report
         .completeness
         .note_lost_taint_skipped(lost_taint_skipped);

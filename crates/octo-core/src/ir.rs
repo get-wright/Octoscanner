@@ -404,7 +404,7 @@ pub enum LibraryName {
 pub struct LibraryMethod {
     pub package: Box<str>,
     pub name: Box<str>,
-    /// The other packages whose `returns` entries establish the receiver type.
+    /// The packages whose non-overriding `returns` entries establish the receiver type.
     pub factories: Vec<Box<str>>,
 }
 
@@ -504,7 +504,7 @@ impl FunctionCfg {
         Some((package.trim_matches('"'), function))
     }
 
-    /// An in-project factory invalidates its vocab return type as well as its own flows.
+    /// The called package, then the factories whose return types depend on external code.
     pub fn library_packages<'a>(&'a self, call: &'a CallInstr) -> impl Iterator<Item = &'a str> {
         let package = self.full_name(call).map(|(package, _)| package);
         package

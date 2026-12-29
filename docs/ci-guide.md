@@ -55,6 +55,10 @@ called on, or with `only_reads: true`. It is then taken to say all that the func
 call has no note where what it writes is followed, so an entry that leaves something out hides
 findings.
 
+Source in the scan takes precedence unless an entry has `override: true`. Check the warnings
+and use `--list-unused-vocab` to see which entries did not apply. Unused entries do not change
+the exit code. Duplicate user entries for the same function in one language cause exit 2.
+
 [The README](../README.md#library-functions) has the format. A change that can edit the folder can
 hide its own finding with it, so review changes to it as you review changes to the rules.
 

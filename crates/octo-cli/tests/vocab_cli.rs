@@ -163,7 +163,7 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             models("  - {package: p, function: f, flows: [], sanitizer: true}\n"),
-            "3:42: unknown key `sanitizer`: the keys are `package`, `type`, `function`, `returns`, `flows`, `only_reads`, `parameters`",
+            "3:42: unknown key `sanitizer`: the keys are `package`, `type`, `function`, `returns`, `override`, `flows`, `only_reads`, `parameters`",
         ),
         (
             models("  - {package: p, function: f}\n"),
@@ -240,6 +240,10 @@ fn a_mistake_in_a_file_ends_the_scan() {
             "3:38: `flows: unknown` is for the shipped files only",
         ),
         (
+            models("  - {package: p, function: f, override: 1, flows: []}\n"),
+            "3:41: `override` must be true or false",
+        ),
+        (
             models("  - {package: p, function: f, flows: [], fills: [{to: arg0}]}\n"),
             "3:49: `fills` is for the shipped files only",
         ),
@@ -273,7 +277,7 @@ fn a_mistake_in_a_file_ends_the_scan() {
             models(
                 "  - {package: p, type: T, function: f, flows: []}\n  - {package: p, type: T, function: f, flows: []}\n",
             ),
-            "4:37: the method `p.T.f` has an entry already",
+            "4:37: the method `p.T.f` has an entry already at",
         ),
         (
             models("  - {package: p, function: f, arguments: 1, flows: []}\n"),
@@ -332,7 +336,7 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ("---\n".to_string(), "1:1: the vocab file is empty"),
         (
             models(&format!("{good}{good}")),
-            "4:28: the function `p.f` has an entry already",
+            "4:28: the function `p.f` has an entry already at",
         ),
     ];
     for (text, message) in cases {
@@ -345,18 +349,43 @@ fn a_mistake_in_a_file_ends_the_scan() {
 
 #[test]
 fn a_second_entry_in_another_file_or_folder_ends_the_scan() {
-    let entry = models("  - {package: p, function: f, flows: []}\n");
-    let message = "b.yaml:3:28: the function `p.f` has an entry already";
-    let files = [
-        ("vocab/python/a.yaml", entry.as_str()),
-        ("vocab/python/b.yaml", entry.as_str()),
-    ];
-    assert_refused(&files, &["vocab"], message);
-    let files = [
-        ("a/python/a.yaml", entry.as_str()),
-        ("b/python/b.yaml", entry.as_str()),
-    ];
-    assert_refused(&files, &["a", "b"], message);
+    let first = models("  - {package: p, function: f, flows: []}\n");
+    let second = models("  - {package: p, function: f, override: true, flows: []}\n");
+    for language in ["python", "go"] {
+        let project = Project::new();
+        let a = format!("a/{language}/a.yaml");
+        let b = format!("b/{language}/b.yaml");
+        project.write(&a, &first);
+        project.write(&b, &second);
+        let scan = |left: &str, right: &str| {
+            let out = project.run(&[
+                "scan",
+                "--rules",
+                "rules.yaml",
+                "--vocab",
+                left,
+                "--vocab",
+                right,
+                "src",
+            ]);
+            assert_eq!(out.status.code(), Some(2));
+            String::from_utf8(out.stderr).unwrap()
+        };
+        let error = scan("a", "b");
+        assert_eq!(error, scan("b", "a"));
+        assert!(error.contains(&format!("{a}:3:28")), "{error}");
+        assert!(error.contains(&format!("{b}:3:28")), "{error}");
+        assert!(
+            error.contains("the function `p.f` has an entry already"),
+            "{error}"
+        );
+        let same_folder = format!("a/{language}/b.yaml");
+        let files = [(&*same_folder, second.as_str()), (&*a, first.as_str())];
+        let message =
+            format!("{same_folder}:3:28: the function `p.f` has an entry already at {a}:3:28");
+        assert_refused(&files, &["a"], &message);
+        assert_refused(&[files[1], files[0]], &["a"], &message);
+    }
 }
 
 #[test]
@@ -569,6 +598,218 @@ func main() {
 }
 
 #[test]
+fn a_shared_vocab_counts_entries_for_languages_absent_from_the_scan() {
+    let project = Project::new();
+    for language in ["python", "go"] {
+        project.write(
+            &format!("vocab/{language}/a.yaml"),
+            &models("  - {package: lib, function: Count, flows: []}\n"),
+        );
+    }
+    project.write("src/main.py", "import lib\nsink(lib.Count(src()))\n");
+    let out = project.run(&[
+        "scan",
+        "src",
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--format",
+        "json",
+        "--list-unused-vocab",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["vocab"]["unused_count"], 1);
+    assert_eq!(json["vocab"]["unused"][0]["language"], "go");
+}
+
+#[test]
+fn unimported_packages_shadow_vocab_even_with_only_structural_rules() {
+    let project = Project::new();
+    project.write("src/go.mod", GO_MOD.1);
+    project.write(
+        "src/codec/codec.go",
+        "package codec\nfunc Count(x string) string { return x }\n",
+    );
+    project.write("src/src/codec/__init__.py", "def count(x): return x\n");
+    project.write("src/vendor/lib/p.go", "package lib\n");
+    project.write("vocab/go/a.yaml", &models("  - {package: example.com/app/codec, function: Count, flows: []}\n  - {package: example.com/app/vendor/lib, function: Count, flows: []}\n"));
+    project.write(
+        "vocab/python/a.yaml",
+        &models("  - {package: codec, function: count, flows: []}\n"),
+    );
+    project.write("search.yaml", "rules:\n  - id: search\n    languages: [python, go]\n    message: hit\n    severity: ERROR\n    pattern: sink($X)\n");
+    for rules in ["rules.yaml", "search.yaml"] {
+        let out = project.run(&[
+            "scan",
+            "src",
+            "--rules",
+            rules,
+            "--vocab",
+            "vocab",
+            "--format",
+            "json",
+            "--list-unused-vocab",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let entries = json["vocab"]["unused"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["shadowed_by"], "codec");
+        assert!(entries[1].get("shadowed_by").is_none());
+        assert_eq!(entries[2]["shadowed_by"], "src/codec");
+        let warnings = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            warnings.contains("example.com/app/codec.Count") && warnings.contains("codec.count"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("vendor/lib.Count"), "{warnings}");
+    }
+}
+
+#[test]
+fn source_wins_over_an_ordinary_entry_and_the_warning_names_both_places() {
+    let project = Project::new();
+    project.write("src/go.mod", GO_MOD.1);
+    project.write("src/codec.py", "def pick(a, b):\n    return a\n");
+    project.write(
+        "src/codec/codec.go",
+        "package codec\nfunc Pick(a, b string) string { return a }\n",
+    );
+    project.write(
+        "src/main.py",
+        "import codec\nsink(codec.pick(src(), ''))\nsink(codec.pick('', src()))\n",
+    );
+    project.write("src/main.go", "package app\nimport \"example.com/app/codec\"\nfunc check() {\n    sink(codec.Pick(src(), \"\"))\n    sink(codec.Pick(\"\", src()))\n}\n");
+    for (language, package, function) in [
+        ("python", "codec", "pick"),
+        ("go", "example.com/app/codec", "Pick"),
+    ] {
+        let entry = format!(
+            "  - {{package: {package}, function: {function}, override: false, flows: [{{from: arg1, to: result}}]}}\n"
+        );
+        project.write(&format!("vocab/{language}/a.yaml"), &models(&entry));
+    }
+    assert_eq!(
+        project.reported(&["vocab"]),
+        BTreeSet::from(["main.py:2".to_owned(), "main.go:4".to_owned()])
+    );
+    let out = project.run(&[
+        "scan",
+        "src",
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--format",
+        "json",
+        "--list-unused-vocab",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let errors = String::from_utf8(out.stderr).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["vocab"]["unused_count"], 2);
+    for (language, function, path) in [
+        ("python", "codec.pick", "codec.py"),
+        ("go", "example.com/app/codec.Pick", "codec"),
+    ] {
+        let warning = errors
+            .lines()
+            .find(|line| line.contains(function))
+            .unwrap_or_else(|| panic!("{errors}"));
+        assert!(
+            warning.contains("warning:")
+                && warning.contains(&format!("vocab/{language}/a.yaml:3:"))
+                && warning.contains(path),
+            "{warning}"
+        );
+        let unused = json["vocab"]["unused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["language"] == language)
+            .unwrap();
+        assert_eq!(unused["shadowed_by"], path);
+    }
+}
+
+#[test]
+fn overrides_replace_the_whole_project_summary_but_leave_findings_inside() {
+    let project = Project::new();
+    project.write("src/go.mod", GO_MOD.1);
+    project.write(
+        "src/codec.py",
+        "def pick(a, b):\n    sink(src())\n    return a\n",
+    );
+    project.write(
+        "src/codec/codec.go",
+        "package codec\nfunc Pick(a, b string) string {\n    sink(src())\n    return a\n}\n",
+    );
+    project.write(
+        "src/main.py",
+        "from codec import pick as select\nsink(select(src(), ''))\nsink(select('', src()))\n",
+    );
+    project.write("src/main.go", "package app\nimport c \"example.com/app/codec\"\nfunc check() {\n    sink(c.Pick(src(), \"\"))\n    sink(c.Pick(\"\", src()))\n}\n");
+    let places = |py, go| {
+        BTreeSet::from([
+            "codec.py:2".to_string(),
+            "codec/codec.go:3".to_string(),
+            format!("main.py:{py}"),
+            format!("main.go:{go}"),
+        ])
+    };
+    assert_eq!(project.reported(&[]), places(2, 4));
+    for (language, package, function) in [
+        ("python", "codec", "pick"),
+        ("go", "example.com/app/codec", "Pick"),
+    ] {
+        let entry = format!(
+            "  - {{package: {package}, function: {function}, override: true, flows: [{{from: arg1, to: result}}]}}\n"
+        );
+        project.write(&format!("vocab/{language}/a.yaml"), &models(&entry));
+    }
+    assert_eq!(project.reported(&["vocab"]), places(3, 5));
+    let out = project.run(&[
+        "scan",
+        "src",
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--format",
+        "json",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["vocab"]["unused_count"], 0);
+}
+
+#[test]
+fn a_typed_python_entry_replaces_the_shipped_method_as_a_whole() {
+    let project = Project::new();
+    project.write(
+        "vocab/python/a.yaml",
+        &models(
+            "  - {package: lib, type: Box, function: append, flows: [{from: arg0, to: result}]}\n",
+        ),
+    );
+    project.write("src/main.py", "from lib import Box\ndef check(other):\n    box = Box()\n    sink(box.append(src()))\n    sink(box)\n    other.append(src())\n    sink(other)\n");
+    assert_eq!(
+        project.reported(&[]),
+        BTreeSet::from(["main.py:5".to_owned(), "main.py:7".to_owned()])
+    );
+    assert_eq!(
+        project.reported(&["vocab"]),
+        BTreeSet::from(["main.py:4".to_owned(), "main.py:7".to_owned()])
+    );
+}
+
+#[test]
 fn an_entry_of_a_user_replaces_the_shipped_one() {
     let project = Project::new();
     let entry = "  - {package: unsafe, function: Sizeof, flows: [{from: arg0, to: result}]}\n";
@@ -577,6 +818,7 @@ fn an_entry_of_a_user_replaces_the_shipped_one() {
 import \"unsafe\"
 func main() {
 	sink(unsafe.Sizeof(src()))
+	sink(unsafe.Sizeof(0))
 }
 ";
     project.write("src/main.go", main);
@@ -667,6 +909,7 @@ fn watch_uses_the_entries() {
         "rules.yaml",
         "--vocab",
         "vocab",
+        "--list-unused-vocab",
         "--format",
         "json",
         "--timeout",
@@ -683,6 +926,20 @@ fn watch_uses_the_entries() {
     let lines: Vec<_> = report["findings"].as_array().unwrap().iter().collect();
     assert_eq!(lines.len(), 1, "{first}");
     assert_eq!(lines[0]["start_line"], 5, "{first}");
+    let cold = project.run(&[
+        "scan",
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--list-unused-vocab",
+        "--format",
+        "json",
+        "src",
+    ]);
+    let cold: serde_json::Value = serde_json::from_slice(&cold.stdout).unwrap();
+    assert_eq!(report["vocab"]["unused_count"], 0);
+    assert_eq!(report["vocab"], cold["vocab"]);
 }
 
 /// A Python call gets the full name of what is imported, however it is imported.
@@ -1021,6 +1278,8 @@ def two(base, obj, x, xs, kw):
 ";
     let runs: &[&[&str]] = &[&[], &["--report-lost-taint"]];
     assert_noted("python", entries, "a.py", text, runs);
+    let overridden = entries.replace("flows:", "override: true, flows:");
+    assert_noted("python", &overridden, "a.py", text, runs);
 }
 
 /// In Go a call as the only argument may pass several results.
@@ -1074,6 +1333,8 @@ func two(x string, base string, p *T, xs []string) {
 }
 ";
     let project = assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
+    let overridden = entries.replace("flows:", "override: true, flows:");
+    assert_noted("go", &overridden, "a.go", text, &[&["--report-lost-taint"]]);
     // Without it, only the `go` statement is noted, with and without the entries.
     assert_eq!(project.noted(&[]), project.noted(&["--vocab", "vocab"]));
     // The result follows the entry all the same.
@@ -1198,6 +1459,27 @@ sink(customlib.sub.count(src()))  # still
     let noted = project.notes(&["--report-lost-taint", "--vocab", "vocab"]);
     assert!(noted.contains("svc/main.py: count(src())"), "{noted:?}");
     assert!(!noted.contains("away.py: count(src())"), "{noted:?}");
+    let out = project.run(&[
+        "scan",
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--list-unused-vocab",
+        "--format",
+        "json",
+        "src",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["vocab"]["unused_count"], 1);
+    assert_eq!(
+        report["vocab"]["unused"][0]["function"],
+        "customlib.sub.count"
+    );
+    assert_eq!(report["vocab"]["unused"][0]["shadowed_by"], "pkg/customlib");
+    let warnings = String::from_utf8(out.stderr).unwrap();
+    assert!(warnings.contains("customlib.count"), "{warnings}");
+    assert!(warnings.contains("customlib.sub.count"), "{warnings}");
 }
 
 /// The path of a package of Go has dots that mean nothing: only the same path is that package.
@@ -3377,4 +3659,376 @@ def source():
     project.write("src/a.py", text);
     let found = BTreeSet::from(["a.py:6".to_string(), "a.py:11".to_string()]);
     assert_eq!(project.reported(&["vocab"]), found);
+}
+
+/// A typo in a shared folder is a note, even if the scan is otherwise clean.
+#[test]
+fn unused_vocab_is_counted_and_listed_only_on_request() {
+    for (language, file, code) in [
+        ("python", "a.py", "import lib\nsink(lib.Count(src()))\n"),
+        (
+            "go",
+            "a.go",
+            "package a\nimport \"lib\"\nfunc F() { sink(lib.Count(src())) }\n",
+        ),
+    ] {
+        let project = Project::new();
+        project.write(&format!("src/{file}"), code);
+        let path = format!("vocab/{language}/lib.yaml");
+        project.write(&path, &models(
+            "  - {package: lib, function: Count, flows: []}\n  - {package: lib, function: Coutn, flows: []}\n"
+        ));
+        let scan = |format, list| {
+            let mut args = vec![
+                "scan",
+                "src",
+                "--rules",
+                "rules.yaml",
+                "--vocab",
+                "vocab",
+                "--format",
+                format,
+            ];
+            if list {
+                args.push("--list-unused-vocab");
+            }
+            let out = project.run(&args);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{language}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        for list in [false, true] {
+            let text = scan("text", list);
+            assert_eq!(text.matches("Unused vocab entries: 1").count(), 1, "{text}");
+            let sarif: serde_json::Value = serde_json::from_str(&scan("sarif", list)).unwrap();
+            let invocation = &sarif["runs"][0]["invocations"][0];
+            assert_eq!(invocation["executionSuccessful"], true);
+            let notes = invocation["toolExecutionNotifications"].as_array().unwrap();
+            let messages = notes
+                .iter()
+                .filter(|note| note["level"] == "note")
+                .map(|note| note["message"]["text"].as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                messages.matches("Unused vocab entries: 1").count(),
+                1,
+                "{messages}"
+            );
+            for output in [&text, &messages] {
+                assert_eq!(output.contains("lib.Coutn"), list, "{output}");
+                assert_eq!(output.contains(&format!("{path}:4")), list, "{output}");
+                assert!(!output.contains("lib.Count"), "{output}");
+            }
+            let json: serde_json::Value = serde_json::from_str(&scan("json", list)).unwrap();
+            let vocab = &json["vocab"];
+            assert_eq!(vocab["unused_count"], 1, "{language}: {json}");
+            if list {
+                assert_eq!(
+                    vocab["unused"],
+                    serde_json::json!([{
+                        "language": language, "function": "lib.Coutn", "file": path, "line": 4
+                    }])
+                );
+            } else {
+                assert!(vocab.get("unused").is_none());
+            }
+        }
+    }
+}
+
+/// An override of a method can only apply if the receiver type itself is known.
+#[test]
+fn only_overridden_project_factories_supply_their_declared_return_type() {
+    let entries =
+        "  - {package: factory, function: Make, override: true, returns: customlib.Box, flows: []}
+  - {package: factory, function: Other, returns: customlib.Box, flows: []}
+  - {package: customlib, type: Box, function: Size, override: true, flows: []}
+";
+    let py = "import factory
+def check():
+    a = factory.Make()
+    b = factory.Other()
+    sink(a.Size(src()))
+    sink(b.Size(src()))  # found
+";
+    let factory = "def Make(): return unknown()\ndef Other(): return unknown()\n";
+    assert_found(
+        "python",
+        entries,
+        &[("main.py", py), ("factory.py", factory)],
+    );
+    let go = "package app
+import \"example.com/app/factory\"
+func check() {
+    a := factory.Make()
+    b := factory.Other()
+    sink(a.Size(src()))
+    sink(b.Size(src())) // found
+}
+";
+    let factory = "package factory\nfunc Make() Thing { return unknown() }\nfunc Other() Thing { return unknown() }\n";
+    let entries = entries.replace("package: factory", "package: example.com/app/factory");
+    assert_found(
+        "go",
+        &entries,
+        &[GO_MOD, ("main.go", go), ("factory/lib.go", factory)],
+    );
+}
+
+#[test]
+fn overriding_a_go_method_keeps_the_note_for_undescribed_writes() {
+    let project = Project::new();
+    project.write(
+        "src/app.go",
+        "package app\nimport \"lib\"\nfunc f(b *lib.Box, x string) {\n b.Put(x)\n b.Get()\n}\n",
+    );
+    let entries = "  - {package: lib, type: Box, function: Put, flows: []}
+  - {package: lib, type: Box, function: Get, flows: []}
+";
+    for flag in [false, true] {
+        let entries = entries.replace("flows:", &format!("override: {flag}, flows:"));
+        project.write("vocab/go/a.yaml", &models(&entries));
+        assert_eq!(
+            project.noted(&["--vocab", "vocab"]),
+            BTreeSet::from(["app.go:4".into()]),
+            "override: {flag}"
+        );
+    }
+}
+
+#[test]
+fn overrides_keep_caller_fed_sinks_but_replace_returns_and_writes() {
+    let project = Project::new();
+    project.write("src/go.mod", GO_MOD.1);
+    project.write(
+        "src/codec.py",
+        "def record(box, value, other):
+    sink(value)
+    sink(other)
+    box.data = value
+    return value
+",
+    );
+    project.write(
+        "src/codec/codec.go",
+        "package codec
+func Record(box *Box, value, other string) string {
+    sink(value)
+    sink(other)
+    box.data = value
+    return value
+}
+",
+    );
+    project.write(
+        "src/main.py",
+        "import codec
+def check(box):
+    sink(codec.record(box, src(), ''))
+    sink(box.data)
+",
+    );
+    project.write(
+        "src/main.go",
+        "package app
+import \"example.com/app/codec\"
+func check(box *codec.Box) {
+    sink(codec.Record(box, src(), \"\"))
+    sink(box.data)
+}
+",
+    );
+    let inside = BTreeSet::from(["codec.py:2".to_owned(), "codec/codec.go:3".to_owned()]);
+    let mut all = inside.clone();
+    all.extend(["main.py:3", "main.py:4", "main.go:4", "main.go:5"].map(str::to_owned));
+    assert_eq!(project.reported(&[]), all);
+    for (language, package, function) in [
+        ("python", "codec", "record"),
+        ("go", "example.com/app/codec", "Record"),
+    ] {
+        let entry = format!(
+            "  - {{package: {package}, function: {function}, override: true, flows: []}}\n"
+        );
+        project.write(&format!("vocab/{language}/a.yaml"), &models(&entry));
+    }
+    assert_eq!(project.reported(&["vocab"]), inside);
+}
+
+#[test]
+fn go_dot_import_overrides_respect_bindings_in_other_files_and_partial_effects() {
+    let project = Project::new();
+    project.write("src/go.mod", GO_MOD.1);
+    project.write(
+        "src/other.go",
+        "package app\nfunc Count(s string) string { return s }\n",
+    );
+    project.write(
+        "src/app.go",
+        "package app
+import . \"example.com/lib\"
+func f(x string, y string) {
+    sink(Count(src()))
+    sink(Count(\"\"))
+    Combine(x, y)
+    Combine(x, \"\")
+}
+",
+    );
+    let entries = "  - {package: example.com/lib, function: Count, flows: []}
+  - {package: example.com/lib, function: Combine, flows: []}
+";
+    for flag in [false, true] {
+        let entries = entries.replace("flows:", &format!("override: {flag}, flows:"));
+        project.write("vocab/go/a.yaml", &models(&entries));
+        assert_eq!(
+            project.reported(&["vocab"]),
+            BTreeSet::from(["app.go:4".into()]),
+            "override: {flag}"
+        );
+        assert_eq!(
+            project.noted(&["--vocab", "vocab"]),
+            BTreeSet::from(["app.go:6".into()]),
+            "override: {flag}"
+        );
+    }
+}
+
+#[test]
+fn an_override_has_the_writes_and_notes_of_its_entry() {
+    let python = (
+        "python",
+        vec![
+            (
+                "lib.py",
+                "def fill(out, data):
+    out.append(data)
+
+def reset(buf, value):
+    pass
+
+def keep(out, data):
+    out.append(data)
+
+class Box:
+    def put(self, x):
+        pass
+
+    def get(self):
+        return \"\"
+",
+            ),
+            (
+                "app.py",
+                "import lib
+
+def make():
+    return []
+
+def written():
+    out = []
+    lib.fill(out, src())
+    sink(out)
+
+def replaced():
+    buf = src()
+    lib.reset(buf, \"\")
+    sink(buf)
+
+def read():
+    out = []
+    lib.keep(out, src())
+    sink(out)
+
+def temporary():
+    lib.fill(make(), src())
+
+def method():
+    box = lib.Box()
+    box.put(src())
+    sink(box.get())
+",
+            ),
+        ],
+        "  - {package: lib, function: fill, override: false, flows: [{from: arg1, to: arg0}]}
+  - {package: lib, function: reset, override: false, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: lib, function: keep, override: false, only_reads: true, flows: []}
+  - {package: lib, type: Box, function: put, override: false, flows: [{from: arg0, to: receiver}]}
+  - {package: lib, type: Box, function: get, override: false, flows: [{from: receiver, to: result}]}
+",
+        &["app.py:9", "app.py:14", "app.py:19"][..],
+        &["app.py:9", "app.py:27"][..],
+        "app.py:22",
+    );
+    let go = (
+        "go",
+        vec![
+            GO_MOD,
+            (
+                "lib/lib.go",
+                "package lib
+func Fill(out *string, data string) { *out = data }
+func Reset(buf *string, value string) {}
+func Keep(out *string, data string) { *out = data }
+",
+            ),
+            (
+                "app.go",
+                "package app
+import \"example.com/app/lib\"
+func written() {
+    var out string
+    lib.Fill(&out, src())
+    sink(out)
+}
+func replaced() {
+    buf := src()
+    lib.Reset(&buf, \"\")
+    sink(buf)
+}
+func read() {
+    var out string
+    lib.Keep(&out, src())
+    sink(out)
+}
+func temporary() {
+    lib.Fill(new(string), src())
+}
+",
+            ),
+        ],
+        "  - {package: example.com/app/lib, function: Fill, override: false, flows: [{from: arg1, to: arg0}]}
+  - {package: example.com/app/lib, function: Reset, override: false, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: example.com/app/lib, function: Keep, override: false, only_reads: true, flows: []}
+",
+        &["app.go:6", "app.go:11", "app.go:16"][..],
+        &["app.go:6"][..],
+        "app.go:19",
+    );
+    for (language, files, entries, by_source, by_entry, unfollowed) in [python, go] {
+        let project = Project::new();
+        for (path, text) in files {
+            project.write(&format!("src/{path}"), text);
+        }
+        for (flag, found, noted) in [(false, by_source, None), (true, by_entry, Some(unfollowed))] {
+            let entries = entries.replace("override: false", &format!("override: {flag}"));
+            project.write(&format!("vocab/{language}/a.yaml"), &models(&entries));
+            let found = found.iter().map(|&place| place.to_owned()).collect();
+            let noted = noted.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                project.reported(&["vocab"]),
+                found,
+                "{language}, override: {flag}"
+            );
+            assert_eq!(
+                project.noted(&["--vocab", "vocab"]),
+                noted,
+                "{language}, override: {flag}"
+            );
+        }
+    }
 }

@@ -49,11 +49,27 @@ pub enum CallResolution {
     /// the call may also go to code outside the project, and then behaves like an unresolved one
     /// as well. Without targets, it may mean a function of the project, but none that is known fits.
     Guessed { targets: Vec<FuncId>, certain: bool },
+    /// A user entry supplies the caller-visible effects. Keep the project targets for
+    /// findings inside them and the external-call diagnostic for undescribed effects.
+    Overridden {
+        targets: Vec<FuncId>,
+        code: IncompleteCode,
+    },
     /// Unresolved call carrying an ADR 0003 completeness code (no repo-wide name-only spraying).
     Unresolved(IncompleteCode),
 }
 
 impl CallResolution {
+    pub fn is_overridden(&self) -> bool {
+        matches!(self, Self::Overridden { .. })
+    }
+
+    /// Preserve argument binding into the callee even when a user describes the effects.
+    pub fn with_override(mut self, code: IncompleteCode) -> Self {
+        let targets = self.targets_mut().map(std::mem::take).unwrap_or_default();
+        Self::Overridden { targets, code }
+    }
+
     /// Whether the call may go to code outside the project as well as to the project.
     pub fn may_be_external(&self) -> bool {
         matches!(self, Self::Guessed { certain: false, .. })
@@ -65,6 +81,7 @@ impl CallResolution {
             Self::Resolved(ts)
             | Self::PolymorphicMayTaint(ts)
             | Self::FireAndForget(ts)
+            | Self::Overridden { targets: ts, .. }
             | Self::Guessed { targets: ts, .. } => ts.as_slice(),
             Self::Unresolved(_) => &[],
         }
@@ -75,6 +92,7 @@ impl CallResolution {
             Self::Resolved(ts)
             | Self::PolymorphicMayTaint(ts)
             | Self::FireAndForget(ts)
+            | Self::Overridden { targets: ts, .. }
             | Self::Guessed { targets: ts, .. } => Some(ts),
             Self::Unresolved(_) => None,
         }
@@ -225,12 +243,12 @@ pub struct ProgramModel {
     pub own_packages: Arc<OwnPackages>,
 }
 
-/// The packages and modules that the scan holds. An entry of a vocab for one of them does not
-/// count: their source says what they do.
+/// The packages and modules in the scan. Their source takes precedence over an ordinary
+/// vocab entry. A user can opt into replacing it for a particular function.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OwnPackages {
-    /// Those with these names, whichever file imports them.
-    pub names: BTreeSet<String>,
+    /// Names that hold whichever file imports them, with one source path for each.
+    pub names: BTreeMap<String, String>,
     /// The folder of each file of Python, as `a/b/`.
     pub folders: BTreeMap<FileId, String>,
     /// Each file of Python without its ending, and each folder around one.
@@ -241,16 +259,30 @@ impl OwnPackages {
     /// Whether the scan holds `package` for `file`.
     pub fn holds(&self, package: &str, file: FileId) -> bool {
         // Only Python has modules inside modules, and takes what is beside a file for one.
-        let Some(folder) = self.folders.get(&file) else {
-            return self.names.contains(package);
-        };
-        let first = package.split('.').next().unwrap_or(package);
-        self.is_named(package) || self.paths.contains(&[folder, first].concat())
+        self.source(package, file).is_some()
     }
 
-    fn is_named(&self, package: &str) -> bool {
-        let mut around = package.match_indices('.').map(|(at, _)| &package[..at]);
-        self.names.contains(package) || around.any(|outer| self.names.contains(outer))
+    /// The path which makes this package part of the scan, including Python's sibling modules.
+    pub fn source(&self, package: &str, file: FileId) -> Option<&str> {
+        let Some(folder) = self.folders.get(&file) else {
+            return self.names.get(package).map(String::as_str);
+        };
+        let first = package.split('.').next().unwrap_or(package);
+        self.named_source(package).or_else(|| {
+            self.paths
+                .get(&[folder, first].concat())
+                .map(String::as_str)
+        })
+    }
+
+    pub fn named_source(&self, package: &str) -> Option<&str> {
+        if self.folders.is_empty() {
+            return self.names.get(package).map(String::as_str);
+        }
+        let around = package.match_indices('.').map(|(at, _)| &package[..at]);
+        std::iter::once(package)
+            .chain(around)
+            .find_map(|name| self.names.get(name).map(String::as_str))
     }
 
     /// All that makes the scan hold `package` for some file: `None` if it does by name, and the
@@ -261,7 +293,8 @@ impl OwnPackages {
             let (folder, name) = path.split_at(path.rfind('/').map_or(0, |at| at + 1));
             (name == first).then_some(Some(folder))
         });
-        self.is_named(package)
+        self.named_source(package)
+            .is_some()
             .then_some(None)
             .into_iter()
             .chain(beside)

@@ -110,6 +110,15 @@ impl PythonModules {
             else {
                 continue;
             };
+            let source = if is_package {
+                folder.trim_end_matches('/')
+            } else {
+                rel_path
+            };
+            Arc::make_mut(&mut self.own)
+                .names
+                .entry(name.clone())
+                .or_insert_with(|| source.to_owned());
             self.insert(&name, root, Some(file), is_package);
             for (dot, _) in name.match_indices('.') {
                 self.insert(&name[..dot], root, None, true);
@@ -136,9 +145,6 @@ impl PythonModules {
     fn insert(&mut self, name: &str, root: usize, file: Option<FileId>, is_package: bool) {
         if name.is_empty() && file.is_none() {
             return;
-        }
-        if file.is_some() {
-            Arc::make_mut(&mut self.own).names.insert(name.into());
         }
         let entry = Entry {
             root,
