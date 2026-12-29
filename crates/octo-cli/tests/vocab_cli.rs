@@ -1920,3 +1920,103 @@ func unpacked(vals []any) {
 ";
     assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
 }
+
+/// A rule that names a described call as source, sink or sanitizer counts as without the entry.
+/// What the entry says is written stays written, and a length that no flow names reaches nothing.
+#[test]
+fn a_rule_about_a_described_call_counts_beside_what_the_call_writes() {
+    let rules = "rules:
+  - id: flow
+    languages: [python, go]
+    severity: ERROR
+    message: flow
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+      - pattern: customlib.read(...)
+      - pattern: customlib.Read(...)
+    pattern-sanitizers:
+      - {pattern: customlib.clean(...), exact: true}
+      - {pattern: customlib.Clean(...), exact: true}
+    pattern-sinks:
+      - patterns:
+          - pattern: sink($X)
+          - focus-metavariable: $X
+      - patterns:
+          - pattern-either:
+              - pattern: customlib.copy($D, $S, $N)
+              - pattern: customlib.Copy($D, $S, $N)
+          - focus-metavariable: $N
+";
+    let python = "  - package: customlib
+    function: copy
+    flows: [{from: arg1, to: arg0}, {from: arg1, to: result}]
+  - {package: customlib, function: read, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, function: clean, flows: [{from: arg1, to: arg0}]}
+";
+    let go = "  - package: example.com/customlib
+    function: Copy
+    flows: [{from: arg1, to: arg0}, {from: arg1, to: result}]
+  - {package: example.com/customlib, function: Read, flows: [{from: arg1, to: arg0}]}
+  - {package: example.com/customlib, function: Clean, flows: [{from: arg1, to: arg0}]}
+";
+    let a_py = "import customlib
+
+def length():
+    out = []
+    n = customlib.copy(out, \"a\", src())  # found
+    sink(out)
+    sink(n)
+
+def source():
+    o = []
+    r = customlib.read(o, src())
+    sink(o)  # found
+    sink(r)  # found
+
+def sanitizer():
+    o = []
+    r = customlib.clean(o, src())
+    sink(o)  # found
+    sink(r)
+    p = []
+    customlib.clean(p, src())
+    sink(p)  # found
+";
+    let a_go = "package app
+import \"example.com/customlib\"
+func length() {
+\tvar out string
+\tn := customlib.Copy(&out, \"a\", src()) // found
+\tsink(out)
+\tsink(n)
+}
+func source() {
+\tvar o string
+\tr := customlib.Read(&o, src())
+\tsink(o) // found
+\tsink(r) // found
+}
+func sanitizer() {
+\tvar o, p string
+\tr := customlib.Clean(&o, src())
+\tsink(o) // found
+\tsink(r)
+\tcustomlib.Clean(&p, src())
+\tsink(p) // found
+}
+";
+    for (language, entries, path, text) in
+        [("python", python, "a.py", a_py), ("go", go, "a.go", a_go)]
+    {
+        let project = Project::new();
+        project.write("rules.yaml", rules);
+        project.write("src/go.mod", GO_MOD.1);
+        project.write(&format!("vocab/{language}/a.yaml"), &models(entries));
+        project.write(&format!("src/{path}"), text);
+        let lines = text.lines().enumerate();
+        let marked = lines.filter(|(_, line)| line.ends_with("found"));
+        let found = marked.map(|(number, _)| format!("{path}:{}", number + 1));
+        assert_eq!(project.reported(&["vocab"]), found.collect(), "{language}");
+    }
+}

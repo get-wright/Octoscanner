@@ -220,8 +220,9 @@ impl<'a> LibraryCalls<'a> {
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
-    /// The entry of the library function that `call` surely calls, found by its full name.
-    fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
+    /// The entry of the library function that `call` surely calls, found by its full name. Only a
+    /// user describes functions that way.
+    pub(crate) fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         let model = self.vocab.of_full_name(self.cfg, call)?;
         // Source in the scan wins over an entry: that of its package, and what the call may go to.
         let (package, _) = self.cfg.full_name(call)?;

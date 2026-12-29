@@ -18,9 +18,10 @@ use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::solver::{Stop, TaintLimits};
 use octo_core::{
-    ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
-    IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
-    ParamRef, Place, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator, VarBase, Vocab,
+    ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId,
+    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode,
+    IncompleteSiteKey, LibraryModel, Lval, ParamRef, Place, ProgramModel, Rval, RvalKind, SelfArg,
+    SymbolId, Terminator, VarBase, Vocab,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -722,6 +723,22 @@ impl Function<'_> {
         self.escape(instr, base, origins);
     }
 
+    /// Writes what the arguments hold into those that `model` says the call writes them into.
+    fn fill_arguments(
+        &mut self,
+        instr: &IlInstr,
+        model: &LibraryModel,
+        call: &CallInstr,
+        values: &CallValues<'_, Origins>,
+        env: &mut OriginEnv,
+    ) {
+        for (from, buffer) in self.library.written_arguments(instr.id, model, call) {
+            let given = from.iter().flat_map(|&from| values.at(model, from));
+            let given = given.fold(0, |acc, &o| acc | o);
+            self.fill(instr, &buffer, given, env);
+        }
+    }
+
     /// Writes a value with `origins` to `buffer`.
     fn fill(
         &mut self,
@@ -810,6 +827,19 @@ impl Function<'_> {
                         let held = env.value(place.base);
                         self.assign(instr, &place, held | given, env);
                     }
+                }
+                // What a user's entry says is written is written also by a call that a rule names
+                // as a sanitizer or as a source.
+                if (sanitized || source != 0)
+                    && let Some(model) = self.library.described(instr.id, call)
+                {
+                    let values = CallValues {
+                        call,
+                        receiver: receiver.as_ref(),
+                        args: &args,
+                        kwargs: &kwargs,
+                    };
+                    self.fill_arguments(instr, model, call, &values, env);
                 }
                 let result = if sanitized {
                     0
@@ -994,12 +1024,7 @@ impl Function<'_> {
                                     flows.fold(0, |acc, flow| acc | given_at(model, flow.from));
                                 self.store(instr, lval.base, stored, env);
                             }
-                            let written = self.library.written_arguments(instr.id, model, call);
-                            for (from, buffer) in written {
-                                let given = from.iter();
-                                let given = given.fold(0, |acc, &from| acc | given_at(model, from));
-                                self.fill(instr, &buffer, given, env);
-                            }
+                            self.fill_arguments(instr, model, call, &values, env);
                         }
                         match (result_model, &call.callee) {
                             (Some(model), _) => model

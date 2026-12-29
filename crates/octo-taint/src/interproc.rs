@@ -4079,6 +4079,20 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
+    /// Writes what a user's entry says `call` writes. A rule that names the call as a sanitizer
+    /// or as a source speaks of what it returns, and what it writes is written all the same.
+    fn fill_as_described(
+        &mut self,
+        instr: IlNodeId,
+        call: &CallInstr,
+        values: &CallValues<'_, SymShape>,
+        env: &mut SymEnv,
+    ) {
+        if let Some(model) = self.library.described(instr, call) {
+            self.fill_arguments(instr, model, call, values, env);
+        }
+    }
+
     fn joined<'v>(&mut self, values: impl Iterator<Item = &'v SymShape>) -> SymShape {
         let mut joined = SymShape::bot();
         for value in values {
@@ -4871,7 +4885,14 @@ impl<'a> InterprocTransferCtx<'a> {
                 // A sanitizer cleans what the call returns, not what it writes.
                 self.fill_exposed_places(instr, call, recv_shape.as_ref(), &arg_shapes, env);
 
+                let passed = CallValues {
+                    call,
+                    receiver: recv_shape.as_ref(),
+                    args: &arg_shapes,
+                    kwargs: &kwarg_shapes,
+                };
                 if is_sanitized {
+                    self.fill_as_described(instr.id, call, &passed, env);
                     if let Some(d) = dst {
                         self.write_to(d, SymShape::bot(), env);
                     }
@@ -4887,6 +4908,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             self.depth_exceeded,
                         );
                     }
+                    self.fill_as_described(instr.id, call, &passed, env);
                     for buffer in self.library.filled_by_source(instr.id, call) {
                         self.fill_buffer(&buffer, out.clone(), env);
                     }
