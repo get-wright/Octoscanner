@@ -107,10 +107,10 @@ function describe(n) {
 }
 function summary() {
   if (!word) return describe(zoom);
-  let sum = 0; const all = found(), walk = n => { if (matches(n)) sum += n.total; else n.kids.forEach(walk); }; walk(zoom);
+  let sum = 0; const all = found(), here = all.filter(inside).length, walk = n => { if (matches(n)) sum += n.total; else n.kids.forEach(walk); }; walk(zoom);
   info.replaceChildren(); const a = document.createElement('strong'), b = document.createElement('span');
   a.textContent = all.length ? `${all.length} ${all.length === 1 ? 'block' : 'blocks'} found` : 'Nothing found';
-  b.textContent = !all.length ? 'Try a shorter part of the name.' : (sum ? `Together ${time(sum)}, ${share(sum, zoom.total)} of what you see. ` : 'None of them is in the part you zoomed into. ') + 'Press Enter to zoom to the next one.';
+  b.textContent = !all.length ? 'Try a shorter part of the name.' : (here ? `${here === all.length ? 'Together' : `${here} of them in the part you zoomed into:`} ${time(sum)}, ${share(sum, zoom.total)} of what you see. ` : 'None of them is in the part you zoomed into. ') + 'Press Enter to zoom to the next one.';
   info.append(a, b);
 }
 function draw(focus) {
