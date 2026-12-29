@@ -50,9 +50,10 @@ EOF
 ```
 
 This entry is about the result: what the function writes into its arguments is still guessed. An
-entry can also say what is written, with a flow into an argument or `only_reads: true`. It is then
-taken to say all that the function does with its arguments, and the call has no note where what it
-writes is followed, so an entry that leaves something out hides findings.
+entry can also say what is written, with a flow into an argument or into the object a method is
+called on, or with `only_reads: true`. It is then taken to say all that the function writes, and the
+call has no note where what it writes is followed, so an entry that leaves something out hides
+findings.
 
 [The README](../README.md#library-functions) has the format. A change that can edit the folder can
 hide its own finding with it, so review changes to it as you review changes to the rules.

@@ -209,9 +209,12 @@ impl<'a> LibraryCalls<'a> {
     pub(crate) fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         let model = self.vocab.of_full_name(self.cfg, call)?;
         // Source in the scan wins over an entry: that of its package, and what the call may go to.
-        let (package, _) = self.cfg.full_name(call)?;
         let own = &self.model.own_packages;
-        let is_own = own.holds(package, self.cfg.file) || self.may_go_to_project(instr);
+        let is_own = self
+            .cfg
+            .library_packages(call)
+            .any(|p| own.holds(p, self.cfg.file))
+            || self.may_go_to_project(instr);
         (!is_own).then_some(model)
     }
 
@@ -302,11 +305,9 @@ impl<'a> LibraryCalls<'a> {
             _ => model.arguments_at(call, from).next().is_some(),
         };
         let flows = model.flows.iter().flatten();
-        // Only C writes through `buf + n`, and a call of C has no full name. In Python and Go
-        // `a + b` is a value made at the call, which nothing else holds.
-        let is_made = |arg: &Rval| {
-            self.cfg.full_name(call).is_some() && matches!(arg.kind, RvalKind::Binary(..))
-        };
+        // Only C writes through `buf + n`, by a shipped entry. In the Python and Go of a user's
+        // entry, `a + b` is a value made at the call, which nothing else holds.
+        let is_made = |arg: &Rval| model.by_user && matches!(arg.kind, RvalKind::Binary(..));
         let mut written: Vec<(Vec<Place>, WrittenBuffer)> = Vec::new();
         for flow in flows.filter(|flow| passes(flow.from)) {
             for input in model.arguments_at(call, flow.to) {

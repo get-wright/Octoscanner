@@ -6,7 +6,7 @@ use crate::{
     CallInstr, CallTarget, FunctionCfg, Input, PACK_MARKER, Rval, RvalKind, UNPACKED_ARGS_MARKER,
     VarBase, extract_buffer_lval, without_std_prefix,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::RangeInclusive;
 
 /// Where data is taken from or written to in a call.
@@ -81,8 +81,13 @@ pub struct LibraryModel {
     /// The names of the parameters in their order, if the entry gives them: a keyword argument is
     /// then at the position of its name.
     pub parameters: Vec<String>,
+    /// The fully qualified type of the result, when declared.
+    pub returns: Option<String>,
+    /// A user wrote the entry, in a file of `--vocab`.
+    pub by_user: bool,
     /// Nothing is said of what the function does with its arguments beside the result, which is
-    /// guessed as without the entry: so for an entry of a user that writes no argument.
+    /// guessed as without the entry: so for an entry of a user that writes nothing and does not say
+    /// that it only reads.
     pub is_about_result: bool,
 }
 
@@ -112,9 +117,9 @@ impl LibraryModel {
                 _ => false,
             };
         }
-        // A call of C has no full name, and only there do shipped entries write arguments. A write
-        // that is not followed gets no note there.
-        cfg.full_name(call).is_none() || self.names_keywords(call) && self.writes_are_followed(call)
+        // Only the shipped entries of C write arguments besides a user's, and a write that is not
+        // followed gets no note there.
+        !self.by_user || self.names_keywords(call) && self.writes_are_followed(call)
     }
 
     /// Whether `parameters` names every keyword of `call`. Another one may be a parameter that
@@ -126,15 +131,17 @@ impl LibraryModel {
             || names.all(|name| is_marker(name) || self.position_of(name).is_some())
     }
 
-    /// Whether every write that the flows say happens at `call` lands in a variable or a part of
-    /// one, or in a literal, which holds nothing. A deferred call of Go passes temporaries. A
+    /// Whether every write that the flows say happens at `call`, into an argument or the
+    /// receiver, lands in a variable or a part of one, or in a literal, which holds nothing. A deferred call of Go passes temporaries. A
     /// write to what is unpacked lands in the list, not in what it holds.
     fn writes_are_followed(&self, call: &CallInstr) -> bool {
         let flows = self.flows.iter().flatten();
         let mut written = flows.flat_map(|flow| self.arguments_at(call, flow.to));
-        written.all(|input| {
-            !call.may_be_unpacked(input) && input.rval(call).is_none_or(is_followed_write)
-        })
+        let receiver = self.stores_in_receiver().then_some(call.receiver.as_ref());
+        receiver.flatten().is_none_or(is_followed_write)
+            && written.all(|input| {
+                !call.may_be_unpacked(input) && input.rval(call).is_none_or(is_followed_write)
+            })
     }
 
     /// The position of the parameter `name`, if the entry names it.
@@ -230,13 +237,25 @@ impl LibraryModel {
     }
 }
 
+/// The packages which must be outside the project for a call to be explained by the vocab.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryPackages(Vec<Box<str>>);
+
+impl LibraryPackages {
+    pub fn all_external(&self, own: &crate::OwnPackages, file: crate::FileId) -> bool {
+        self.0.iter().all(|p| !own.holds(p, file))
+    }
+}
+
 /// The library models of a language: those of functions and those of methods.
 #[derive(Clone, Debug, Default)]
 pub struct Vocab {
     /// Functions of no package, by their plain names: built-ins, C and `std` functions.
     functions: FxHashMap<String, LibraryModel>,
-    /// Functions of packages, by the package and then the name.
+    /// Functions and methods of packages, by package and then name (`Type.method` for methods).
     packages: FxHashMap<String, FxHashMap<String, LibraryModel>>,
+    /// Fully qualified names of types with a method in `packages`.
+    types: FxHashSet<String>,
     /// By the name of the method alone, whatever the type of the object is.
     methods: FxHashMap<String, LibraryModel>,
 }
@@ -247,9 +266,17 @@ impl Vocab {
         self.functions.get(without_std_prefix(name))
     }
 
-    /// The entry of the function `name` of `package`.
+    /// The entry of the function or method `name` of `package`.
     pub fn in_package(&self, package: &str, name: &str) -> Option<&LibraryModel> {
         self.packages.get(package)?.get(name)
+    }
+
+    pub fn has_typed_methods(&self) -> bool {
+        !self.types.is_empty()
+    }
+
+    pub fn has_type(&self, full_type: &str) -> bool {
+        self.types.contains(full_type)
     }
 
     /// The packages that have entries.
@@ -271,14 +298,20 @@ impl Vocab {
         (model.flows.is_some() && fits).then_some(model)
     }
 
-    /// The package of the entry that says all `call` of `cfg` does: unless the scan holds it, the
+    /// The packages that explain `call` of `cfg`. Unless the scan holds any of them, the
     /// call is not one that could not be resolved.
     ///
-    /// Boxed twice: every call of a project keeps one, and a thin pointer is half as large.
-    pub fn explaining_package(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<Box<Box<str>>> {
+    /// Boxed to keep only a thin pointer per call in the index.
+    pub fn explaining_package(
+        &self,
+        cfg: &FunctionCfg,
+        call: &CallInstr,
+    ) -> Option<Box<LibraryPackages>> {
         let model = self.of_full_name(cfg, call)?;
-        let (package, _) = cfg.full_name(call).filter(|_| model.explains(cfg, call))?;
-        Some(Box::new(package.into()))
+        model.explains(cfg, call).then(|| {
+            let packages = cfg.library_packages(call).map(Box::from).collect();
+            Box::new(LibraryPackages(packages))
+        })
     }
 
     /// The entry for a method called `name`, whatever the type of the object is.
@@ -291,9 +324,12 @@ impl Vocab {
         add(&mut self.functions, name, model)
     }
 
-    /// Adds the entry of the function `name` of `package`, or returns false if it has one.
+    /// Adds the entry of the function or method `name` of `package`, or returns false if it has one.
     pub fn add_in_package(&mut self, package: &str, name: &str, model: LibraryModel) -> bool {
         let functions = self.packages.entry(package.to_string()).or_default();
+        if let Some((of_type, _)) = name.split_once('.') {
+            self.types.insert(format!("{package}.{of_type}"));
+        }
         add(functions, name, model)
     }
 
@@ -305,6 +341,7 @@ impl Vocab {
     /// Takes over the functions of packages that `newer` has, each in place of the entry of the
     /// same function.
     pub fn add_packages_of(&mut self, newer: Self) {
+        self.types.extend(newer.types);
         for (package, functions) in newer.packages {
             self.packages.entry(package).or_default().extend(functions);
         }

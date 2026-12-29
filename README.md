@@ -82,7 +82,7 @@ entry that fits no call gives no message yet (#280).
   what it does. "In the scan" means files that are scanned, so a copy in `vendor/` does not count.
   For a Python file, a file or folder of that name beside it counts too. A scan of the package's
   own folder (`octoscanner scan customlib/`) does not find it under that name.
-- Not supported yet: methods (`type`), calls of arguments, returned types, and C and C++.
+- Not supported yet: calls of arguments, and C and C++.
 - A mistake in a file stops the command with exit code 2, before anything is searched. A folder
   `vocab` in the scanned project counts only if you name it.
 
@@ -115,21 +115,24 @@ argument, not under which name: every part of it gets all that the source holds.
   Leave out `replace` for a coroutine or a generator, unless each call is awaited at once: it writes
   when it is run, not when it is called.
 
-What an entry says about the arguments decides what else is assumed:
+What an entry says is written decides what else is assumed:
 
-- **No flow into an argument and no `only_reads`:** the entry is about the result. What the function
-  writes into its arguments is still guessed, and the call keeps the note that it could not be
-  resolved unless at most one value written as an argument is not a literal. With two, as in
-  `apply(callback, data)`, `join(base, name)` or `fill([out, data])`, `--strict-complete` ends with
-  exit code 3. In Go the note also stays for a call as the only argument (`Count(load())`), for
-  `xs...` and for a deferred call.
-- **A flow into an argument, or `only_reads: true`:** the entry is complete. The function writes the
-  arguments that the flows name and no other (none with `only_reads: true`), and it calls none of
-  them. The call has no note, whatever is passed, as long as what it writes is followed (below).
+- **No flow into an argument or into `receiver`, and no `only_reads`:** the entry is about the
+  result. What the function writes into its arguments is still guessed, and the call keeps the note
+  that it could not be resolved unless at most one value written as an argument is not a literal.
+  With two, as in `apply(callback, data)`, `join(base, name)` or `fill([out, data])`,
+  `--strict-complete` ends with exit code 3. In Go the note also stays for a call as the only
+  argument (`Count(load())`), for `xs...` and for a deferred call. Of a method, the object it is
+  called on is such a value too: the note goes only if the call passes no argument.
+- **A flow into an argument or into `receiver`, or `only_reads: true`:** the entry is complete. The
+  function writes what the flows name and nothing else (nothing with `only_reads: true`), and it
+  calls none of its arguments. The call has no note, whatever is passed, as long as what it writes
+  is followed (below). `only_reads` beside such a flow is a mistake.
 
-So name every argument the function writes: an entry that names one of two hides what is in the
-other. And give a function that calls an argument, such as `apply(callback, data)`, neither
-`only_reads` nor a flow into an argument: its note would go, and nothing follows the call (#283).
+So name everything the function writes: an entry that names one of two written arguments hides what
+is in the other. And give a function that calls an argument, such as `apply(callback, data)`, neither
+`only_reads` nor a flow into an argument or `receiver`: its note would go, and nothing follows the
+call (#283).
 
 For a function that changes nothing:
 
@@ -142,25 +145,70 @@ For a function that changes nothing:
 
 A write is followed into a variable or a part of one. It is not followed into a value made at the
 call (`fill([a, b], x)`, `fill(a or b, x)`, `Decode(&T{Out: &o})`), into what a call returns
-(`Fill(any(&o), x)`, `fill(x.get(), y)`), into what `*xs`, `**kw` or `xs...` hold, or from a
-deferred call. There the call keeps its note, also with a complete entry. So does a call with a
-keyword that the `parameters` of its entry leave out. In an entry without `parameters`, each keyword
-may be the argument that is written: `fill(value=load(), target=x)` keeps the note, too.
+(`Fill(any(&o), x)`, `fill(x.get(), y)`, `lib.make_box().put(x)`), into what `*xs`, `**kw` or
+`xs...` hold, or from a deferred call. There the call keeps its note, also with a complete entry. So
+does a call with a keyword that the `parameters` of its entry leave out. In an entry without
+`parameters`, each keyword may be the argument that is written: `fill(value=load(), target=x)` keeps
+the note, too.
 
 Two gaps have no note:
 
-- What is written under a second name of an object does not reach the first: after `c = self.cfg`
-  in Python, `fill(c, x)` leaves `self.cfg` as it was, and after `c := &s.Conf` in Go, `Fill(c, x)`
-  leaves `s.Conf`. An assignment to `c.name` is followed no further. So `replace` through one name
-  leaves out what is written later through another: after `b = a`, `repl(a, "x")` and
-  `b.append(src())`, `a` is clean, and so is `a` in Go after `a := s`, `Repl(a, "x")` and
-  `s[0] = src()`.
+- What is written under a second name of an object does not reach the first: after `c = self.cfg` in
+  Python, `fill(c, x)` leaves `self.cfg` as it was, and after `c := &s.Conf` in Go, `Fill(c, x)`
+  leaves `s.Conf`. An assignment to `c.name` is followed no further, and neither is a write into the
+  receiver: after `other = box`, `other.put(x)` leaves `box`. So `replace` through one name leaves
+  out what is written later through another: after `b = a`, `repl(a, "x")` and `b.append(src())`,
+  `a` is clean, and so is `a` in Go after `a := s`, `Repl(a, "x")` and `s[0] = src()`.
 - A function of the project that gets the source as its parameter keeps the names that the source is
   stored under. With `def load_into(o, d): decode(d, o)`, `m["name"] = src()` and `load_into(c, m)`
   reach `c`, but not `c.name`. A value that is tainted as a whole arrives.
 
 A length or size needs no key (there is no `measures`): name in `from` only the arguments whose data
 is passed on. A rule can still use a length as its sink.
+
+### Methods and returned types
+
+Use `type` to name the class or Go type that owns a method. The object the method is called on is
+its `receiver`. The first argument after it is `arg0`.
+
+```yaml
+# vocab/python/customlib.yaml
+version: 1
+models:
+  - package: customlib
+    function: make_box
+    returns: customlib.Box
+    flows: []
+  - package: customlib
+    type: Box
+    function: put
+    flows: [{from: arg0, to: receiver}]
+  - package: customlib
+    type: Box
+    function: get
+    flows: [{from: receiver, to: result}]
+```
+
+In `box = customlib.make_box()`, `returns` identifies the type and `flows` describes the data in
+the result. Write `Box` for a type in the same package or qualify it as above. A method can also
+have a `returns` entry. After `box.put(src())`, the scanner follows the data through `box.get()`.
+
+An entry of a method has all that one of a function has. It can also write into `receiver`, which
+makes it complete. Such a write adds to what the receiver holds: `part` (the default) and `append`
+keep the previous data, and `replace` is refused. What is added is kept as elements of the
+receiver: `box.get()` and `box.get()["name"]` carry it, but `box.get().name` does not yet.
+
+In Python the type can also come from `customlib.Box()` or an imported annotation such as
+`def read(box: customlib.Box)`. In Go it can come from a declaration such as `box *lib.Box`,
+a literal such as `&lib.Box{}`, or `new(lib.Box)`. Use the Go import path as `package` and the
+type name without a star as `type`. For a Go factory returning a value and an error, `returns`
+describes the first result only.
+
+A method entry applies only to its package and type. If the type is unknown or control paths
+disagree, the scanner keeps its usual behavior. Type inference follows local assignments and
+field writes within a function. Give parameters of project functions explicit types. A Python
+field initialized only in another method or a Go field declared only in another file may have
+no known type at the call.
 
 ## Exit codes
 

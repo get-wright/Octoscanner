@@ -4072,9 +4072,9 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
-    /// Writes what the arguments hold into the buffers that `model` says the call fills with
-    /// them.
-    fn fill_arguments(
+    /// Stores what `model` says the call stores in its receiver, and writes into the buffers
+    /// that it says the call fills.
+    fn fill_modeled(
         &mut self,
         instr: IlNodeId,
         model: &LibraryModel,
@@ -4082,15 +4082,36 @@ impl<'a> InterprocTransferCtx<'a> {
         values: &CallValues<'_, SymShape>,
         env: &mut SymEnv,
     ) {
+        if let Some(recv_lval) = filled_receiver(model, call) {
+            let flows = model.flows_to(Place::Receiver);
+            let stored = self.joined(flows.flat_map(|flow| values.at(model, flow.from)));
+            self.store_in(&recv_lval, &stored, env);
+        }
         for (from, buffer) in self.library.written_arguments(instr, model, call) {
             let mut given = self.joined(from.iter().flat_map(|&from| values.at(model, from)));
-            // A user's entry, which is found by the full name, says that data arrives, not under
-            // which name: all of it is on the whole of what is written.
-            if self.cfg.full_name(call).is_some() {
+            // A user's entry says that data arrives, not under which name: all of it is on the
+            // whole of what is written.
+            if model.by_user {
                 given = SymShape::from_set(given.flatten_with_results(self.depth_exceeded));
             }
             self.fill_buffer(&buffer, given, env);
         }
+    }
+
+    /// Adds `stored` to the elements of what `dst` holds.
+    fn store_in(&mut self, dst: &Lval, stored: &SymShape, env: &mut SymEnv) {
+        if stored.is_empty() {
+            return;
+        }
+        env.update(dst.base, |value| {
+            if dst.offsets.is_empty() {
+                value.taint_container(stored, self.max_shape_depth, self.depth_exceeded);
+                return;
+            }
+            let mut sub = value.read_shape(&dst.offsets, self.max_shape_depth, self.depth_exceeded);
+            sub.taint_container(stored, self.max_shape_depth, self.depth_exceeded);
+            value.write(&dst.offsets, sub, self.max_shape_depth, self.depth_exceeded);
+        });
     }
 
     fn joined<'v>(&mut self, values: impl Iterator<Item = &'v SymShape>) -> SymShape {
@@ -4904,7 +4925,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         args: &arg_shapes,
                         kwargs: &kwarg_shapes,
                     };
-                    self.fill_arguments(instr.id, model, call, &values, env);
+                    self.fill_modeled(instr.id, model, call, &values, env);
                 }
 
                 if is_sanitized {
@@ -5324,7 +5345,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     kwargs: &kwarg_shapes,
                 };
                 if let Some(model) = only_writes {
-                    self.fill_arguments(instr.id, model, call, &values, env);
+                    self.fill_modeled(instr.id, model, call, &values, env);
                     return ControlFlow::Continue(());
                 }
 
@@ -5336,39 +5357,8 @@ impl<'a> InterprocTransferCtx<'a> {
                     arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
                 }
 
-                if let Some(model) = call_model
-                    && let Some(recv_lval) = filled_receiver(model, call)
-                {
-                    let flows = model.flows_to(Place::Receiver);
-                    let stored = self.joined(flows.flat_map(|flow| values.at(model, flow.from)));
-                    if !stored.is_empty() {
-                        env.update(recv_lval.base, |value| {
-                            if recv_lval.offsets.is_empty() {
-                                value.taint_container(
-                                    &stored,
-                                    self.max_shape_depth,
-                                    self.depth_exceeded,
-                                );
-                                return;
-                            }
-                            let mut sub = value.read_shape(
-                                &recv_lval.offsets,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                            sub.taint_container(&stored, self.max_shape_depth, self.depth_exceeded);
-                            value.write(
-                                &recv_lval.offsets,
-                                sub,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                        });
-                    }
-                }
-
                 if let Some(model) = call_model {
-                    self.fill_arguments(instr.id, model, call, &values, env);
+                    self.fill_modeled(instr.id, model, call, &values, env);
                 }
 
                 let is_builtin =

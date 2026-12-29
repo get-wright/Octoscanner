@@ -1994,3 +1994,48 @@ fn watch_equals_a_scan_after_the_module_of_a_vocab_entry_comes_or_goes() {
         watch.expect("the module that is gone", &cold);
     }
 }
+
+#[test]
+fn watch_rechecks_library_methods_when_the_receiver_changes_type() {
+    let dir = TempDir::new("vocab_method");
+    let rules = dir.write(
+        "rules.yaml",
+        "rules:
+  - id: flow
+    languages: [python]
+    severity: ERROR
+    message: flow
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink($X)
+",
+    );
+    dir.write(
+        "vocab/python/a.yaml",
+        "version: 1
+models:
+  - {package: lib, type: Box, function: put, flows: [{from: arg0, to: receiver}]}
+  - {package: lib, type: Box, function: get, flows: [{from: receiver, to: result}]}
+",
+    );
+    let described = "from lib import Box\nbox = Box()\nbox.put(src())\nsink(box.get())\n";
+    let other = described.replace("from lib", "from other");
+    let app = dir.write("src/app.py", described);
+    let src = app.parent().unwrap();
+    let vocab = dir.path().join("vocab");
+    let args = ["--vocab", vocab.to_str().unwrap(), "--report-lost-taint"];
+    let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
+    assert_eq!(finding_count(&first), 1, "{first}");
+    for text in [other.as_str(), described] {
+        fs::write(&app, text).unwrap();
+        let (_, cold) = cold_scan_json(&rules, src, &args);
+        assert_eq!(
+            finding_count(&cold),
+            usize::from(text == described),
+            "{cold}"
+        );
+        watch.expect("the receiver's new type", &cold);
+    }
+}

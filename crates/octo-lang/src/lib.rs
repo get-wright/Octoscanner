@@ -22,6 +22,7 @@ mod go_lower;
 mod go_names;
 mod go_pattern;
 mod go_pointers;
+mod go_receiver;
 mod header_lookup;
 mod index;
 mod name_kinds;
@@ -35,7 +36,9 @@ mod python_lower;
 mod python_modules;
 mod python_names;
 mod python_pattern;
+mod python_receiver;
 mod python_resolve;
+mod receiver;
 pub mod vocab;
 
 use octo_core::{

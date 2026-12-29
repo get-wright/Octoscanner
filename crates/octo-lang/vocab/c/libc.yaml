@@ -41,14 +41,17 @@
 # scan holds the package: then its source says what the function does. An entry without is found
 # by the name alone, which a function of the project may have too.
 #
-# A file of `--vocab` has entries with `package`, `function`, `flows`, and may have `parameters`
-# and `only_reads`. What such an entry writes is tainted as a whole, and its `replace` counts only
-# where the call surely runs before what follows it. An entry with a flow into an argument, or with
-# `only_reads: true`, is complete, as the shipped ones are: the function writes the arguments that
-# its flows name and no other, and it calls none of them. Any other entry of a user is about the
-# result: what the function writes into its arguments is still guessed. A call of a complete entry
-# keeps its note if a write that the flows say cannot be followed, or if its `parameters` leave out
-# one of the keywords. `only_reads` beside a flow into an argument is a mistake.
+# A file of `--vocab` has entries with `package`, `function`, `flows`, and may have `type`,
+# `returns`, `parameters` and `only_reads`. What such an entry writes into an argument is tainted as
+# a whole, and its `replace` counts only where the call surely runs before what follows it. An entry
+# with a flow into an argument or into `receiver`, or with `only_reads: true`, is complete, as the
+# shipped ones are: the function writes what its flows name and nothing else, and it calls none of
+# its arguments. Any other entry of a user is about the result: what the function writes into its
+# arguments is still guessed. A call of a complete entry keeps its note if a write that the flows say
+# cannot be followed, or if its `parameters` leave out one of the keywords. `only_reads` beside a
+# flow into an argument or `receiver` is a mistake.
+#
+# `returns` names the type of the result, as `package.Type` or a type of the same package.
 #
 # An entry with a `type` describes a method:
 #
@@ -62,8 +65,9 @@
 # `import ops`, `ops.add(x)` calls a function too, and no entry of a method applies. After
 # `from a import ops` the entry says what is stored in `ops`, and the result is guessed.
 #
-# The `fills` of a method do not count yet. A method without `unknown_receiver: true` is not
-# supported yet.
+# That is so for a shipped entry, which needs `unknown_receiver: true`. A method entry of a user has
+# a `package` and no `unknown_receiver`, and counts only where the type of the object is known. The
+# `fills` of a method do not count yet.
 #
 # A write with `replace` always leaves a complete value: the function ends the string it writes, so
 # nothing that was there can still be read as part of it. Without it the taint the buffer had

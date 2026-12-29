@@ -13,7 +13,7 @@ use thiserror::Error;
 const VERSION: i64 = 1;
 
 /// The keys of an entry that only a shipped file has.
-const FOR_SHIPPED: [&str; 4] = ["type", "arguments", "unknown_receiver", "fills"];
+const FOR_SHIPPED: [&str; 3] = ["arguments", "unknown_receiver", "fills"];
 
 static PYTHON: LazyLock<Vocab> = LazyLock::new(|| {
     let source = include_str!("../vocab/python/builtins.yaml");
@@ -96,7 +96,8 @@ pub struct VocabError {
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum Author {
     Shipped,
-    /// A user describes functions of packages of one language: what they return and write.
+    /// A user describes functions and methods of packages of one language: what they return and
+    /// write.
     User(LanguageId),
 }
 
@@ -197,6 +198,7 @@ impl Reader<'_> {
             "package",
             "type",
             "function",
+            "returns",
             "arguments",
             "unknown_receiver",
             "flows",
@@ -208,10 +210,7 @@ impl Reader<'_> {
         for (key, value) in keys.into_iter().zip(values) {
             let refused = value.filter(|_| self.is_user() && FOR_SHIPPED.contains(&key));
             if let Some(value) = refused {
-                let message = match key {
-                    "type" => "`type` is not supported yet".into(),
-                    _ => format!("`{key}` is for the shipped files only"),
-                };
+                let message = format!("`{key}` is for the shipped files only");
                 return Err(self.error(value, message));
             }
         }
@@ -219,6 +218,7 @@ impl Reader<'_> {
             package,
             of_type,
             function,
+            returns,
             arguments,
             unknown_receiver,
             flows_at,
@@ -232,33 +232,50 @@ impl Reader<'_> {
         if self.is_user() && package.is_none() {
             return Err(self.missing(node, "package"));
         }
+        let package = package.map(|node| self.package_name(node)).transpose()?;
         let arguments = arguments.map(|node| self.arguments(node));
         let parameters = parameters.map(|node| self.parameters(node));
         let parameters = parameters.transpose()?.unwrap_or_default();
         let fills = fills_at.map(|node| self.fills(node, &parameters));
+        let returns = returns.map(|node| self.returned_type(node, package));
         let mut model = LibraryModel {
             arguments: arguments.transpose()?.unwrap_or_default(),
             flows: self.flows(flows_at, &parameters)?,
             fills: fills.transpose()?.unwrap_or_default(),
+            returns: returns.transpose()?,
             parameters,
+            by_user: self.is_user(),
             is_about_result: false,
         };
         if let Some(node) = only_reads {
             self.check_only_reads(node, &model)?;
         }
         // Of a user's entry that does not say what is written, that is unknown.
-        let says_what_is_written = only_reads.is_some() || model.writes_arguments();
+        let says_what_is_written =
+            only_reads.is_some() || model.writes_arguments() || model.stores_in_receiver();
         model.is_about_result = self.is_user() && !says_what_is_written;
-        match (of_type, unknown_receiver) {
-            (Some(of_type), _) => {
+        match (package, of_type, unknown_receiver) {
+            (Some(package), Some(of_type), None) => {
+                let type_name = self.name_of(of_type, "a type")?;
+                if !identifier(type_name) {
+                    return Err(self.error(of_type, "`type` must be a name without a package"));
+                }
+                let method = format!("{type_name}.{name}");
+                if !vocab.add_in_package(package, &method, model) {
+                    let message = format!("the method `{package}.{method}` has an entry already");
+                    return Err(self.error(function, message));
+                }
+                Ok(())
+            }
+            (_, Some(of_type), _) => {
                 self.check_method(package, of_type, unknown_receiver)?;
                 self.add_method(vocab, function, name, model)
             }
-            (None, Some(node)) => Err(self.error(
+            (_, None, Some(node)) => Err(self.error(
                 node,
                 "`unknown_receiver` is for a method, which has a `type`",
             )),
-            (None, None) => self.add_function(vocab, function, package, name, model),
+            (_, None, None) => self.add_function(vocab, function, package, name, model),
         }
     }
 
@@ -275,6 +292,11 @@ impl Reader<'_> {
             let message = "`only_reads` says that no argument is written, and `flows` writes one";
             return Err(self.error(node, message));
         }
+        if model.stores_in_receiver() {
+            let message =
+                "`only_reads` says that nothing is written, and `flows` writes `receiver`";
+            return Err(self.error(node, message));
+        }
         Ok(())
     }
 
@@ -283,7 +305,7 @@ impl Reader<'_> {
         let name = as_str(node)
             .filter(|name| !name.is_empty())
             .ok_or_else(|| self.error(node, "expected the name of a function"))?;
-        if !is_identifier(name) {
+        if !identifier(name) {
             let message = "`function` is a name of letters, digits and `_`, without a package \
                            or a type";
             return Err(self.error(node, message));
@@ -296,7 +318,7 @@ impl Reader<'_> {
         let mut names: Vec<String> = Vec::new();
         for item in self.list(node)? {
             let name = as_str(item)
-                .filter(|name| is_identifier(name))
+                .filter(|name| identifier(name))
                 .ok_or_else(|| self.error(item, "expected the name of a parameter"))?;
             if place(name).is_some() {
                 let message = format!("`{name}` is a place, not the name of a parameter");
@@ -314,7 +336,13 @@ impl Reader<'_> {
     /// The `package` of an entry: what an import names, not where it is fetched from.
     fn package_name<'n>(&self, node: &'n MarkedYaml<'n>) -> Result<&'n str, VocabError> {
         let name = self.name_of(node, "a package")?;
-        let is_address = name.contains(char::is_whitespace)
+        self.check_package(node, name)?;
+        Ok(name)
+    }
+
+    fn check_package(&self, node: &MarkedYaml<'_>, name: &str) -> Result<(), VocabError> {
+        let is_address = name.is_empty()
+            || name.contains(char::is_whitespace)
             || name.contains('@')
             || name.contains("://")
             || name.starts_with(['.', '/'])
@@ -327,7 +355,22 @@ impl Reader<'_> {
             };
             return Err(self.error(node, format!("expected the name of a package{how}")));
         }
-        Ok(name)
+        Ok(())
+    }
+
+    fn returned_type(
+        &self,
+        node: &MarkedYaml<'_>,
+        package: Option<&str>,
+    ) -> Result<String, VocabError> {
+        let package = package.ok_or_else(|| self.error(node, "`returns` requires a `package`"))?;
+        let name = self.name_of(node, "a type")?;
+        let (package, of_type) = name.rsplit_once('.').unwrap_or((package, name));
+        self.check_package(node, package)?;
+        if !identifier(of_type) {
+            return Err(self.error(node, "expected the name of a type"));
+        }
+        Ok(format!("{package}.{of_type}"))
     }
 
     /// The `package` or `type` of an entry, which `what` names.
@@ -341,7 +384,7 @@ impl Reader<'_> {
         &self,
         vocab: &mut Vocab,
         function: &MarkedYaml<'_>,
-        package: Option<&MarkedYaml<'_>>,
+        package: Option<&str>,
         name: &str,
         model: LibraryModel,
     ) -> Result<(), VocabError> {
@@ -349,8 +392,7 @@ impl Reader<'_> {
             let message = "`receiver` is for a method, which has a `type`";
             return Err(self.error(function, message));
         }
-        let package = package.map(|node| self.package_name(node));
-        let (is_new, full_name) = match package.transpose()? {
+        let (is_new, full_name) = match package {
             Some(package) => {
                 let is_new = vocab.add_in_package(package, name, model);
                 (is_new, format!("{package}.{name}"))
@@ -368,7 +410,7 @@ impl Reader<'_> {
     /// at yet, so it must hold wherever the type of the object is not known.
     fn check_method(
         &self,
-        package: Option<&MarkedYaml<'_>>,
+        package: Option<&str>,
         of_type: &MarkedYaml<'_>,
         unknown_receiver: Option<&MarkedYaml<'_>>,
     ) -> Result<(), VocabError> {
@@ -442,6 +484,9 @@ impl Reader<'_> {
             return Err(self.error(from, "no data comes from `result`"));
         }
         let replaces = write_at.filter(|_| flow.write == Write::Replace);
+        if let Some(write_at) = replaces.filter(|_| flow.to == Place::Receiver) {
+            return Err(self.error(write_at, "`write: replace` cannot write to `receiver`"));
+        }
         if let Some(write_at) = replaces.filter(|_| flow.to == Place::Result) {
             return Err(self.error(write_at, "`write: replace` cannot write to `result`"));
         }
@@ -473,17 +518,14 @@ impl Reader<'_> {
     fn place(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Place, VocabError> {
         let written = as_str(node).unwrap_or_default();
         let named = parameters.iter().position(|name| name == written);
-        // A user describes no methods yet, so no place of theirs is a receiver.
-        let known = place(written).filter(|&place| !self.is_user() || place != Place::Receiver);
-        known.or(named.map(Place::Arg)).ok_or_else(|| {
+        place(written).or(named.map(Place::Arg)).ok_or_else(|| {
             // The span of a list ends before its last bracket.
             if matches!(node.data, YamlData::Sequence(_) | YamlData::Mapping(_)) {
                 let message = "a place is one name, such as `arg0`, not a list or a mapping";
                 return self.error(node, message);
             }
             let written = self.index.slice_span(node.span).unwrap_or_default();
-            let receiver = (!self.is_user()).then_some("receiver");
-            let allowed = receiver.into_iter().chain(["argN", "argN..", "result"]);
+            let allowed = ["receiver", "argN", "argN..", "result"].into_iter();
             let allowed = allowed.chain(parameters.iter().map(String::as_str));
             let mut allowed: Vec<String> = allowed.map(|place| format!("`{place}`")).collect();
             let last = allowed.pop().unwrap_or_default();
@@ -506,12 +548,12 @@ impl Reader<'_> {
     }
 }
 
-/// Whether `name` is one of letters, digits and `_` that does not start with a digit.
-fn is_identifier(name: &str) -> bool {
-    let is_part = |part: char| part.is_alphanumeric() || part == '_';
+fn identifier(name: &str) -> bool {
     !name.is_empty()
-        && name.chars().all(is_part)
         && !name.starts_with(|first: char| first.is_ascii_digit())
+        && name
+            .chars()
+            .all(|part| part.is_alphanumeric() || part == '_')
 }
 
 /// `receiver`, `argN`, `argN..` or `result`.

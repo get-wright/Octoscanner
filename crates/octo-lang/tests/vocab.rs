@@ -1,12 +1,51 @@
 //! The reader of vocab files, and the shipped ones.
 
-use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write};
+use octo_core::{Fill, Flow, LanguageId, LibraryModel, Place, Vocab, Write};
 use octo_lang::vocab::{self, Author, VocabError};
 
 fn read(source: &str) -> Result<Vocab, VocabError> {
     let mut entries = Vocab::default();
     vocab::read(Author::Shipped, &mut entries, "v.yaml", source)?;
     Ok(entries)
+}
+
+#[test]
+fn a_user_can_describe_methods_of_a_returned_type() {
+    let mut user = Vocab::default();
+    vocab::read(
+        Author::User(LanguageId::Go),
+        &mut user,
+        "v.yaml",
+        "version: 1
+models:
+  - {package: gopkg.in/lib.v3, function: New, returns: Box, flows: []}
+  - {package: other, function: New, returns: gopkg.in/lib.v3.Box, flows: []}
+  - {package: gopkg.in/lib.v3, function: Put, flows: []}
+  - {package: gopkg.in/lib.v3, type: Box, function: Put, flows: [{from: arg0, to: receiver}]}
+  - {package: gopkg.in/lib.v3, type: Box, function: Get, flows: [{from: receiver, to: result}]}
+",
+    )
+    .unwrap();
+    let mut entries = vocab::go().clone();
+    entries.add_packages_of(user);
+    let package = "gopkg.in/lib.v3";
+    let full_type = "gopkg.in/lib.v3.Box";
+    assert!(entries.has_typed_methods() && entries.has_type(full_type));
+    assert!(!entries.has_type("other.Box"));
+    for factory in [package, "other"] {
+        let model = entries.in_package(factory, "New").unwrap();
+        assert_eq!(model.returns.as_deref(), Some(full_type));
+    }
+    let put = entries.in_package(package, "Box.Put").unwrap();
+    assert!(put.stores_in_receiver() && !put.is_about_result);
+    assert!(entries.in_package(package, "Put").unwrap().is_about_result);
+    assert!(
+        entries
+            .in_package(package, "Box.Get")
+            .unwrap()
+            .uses_receiver()
+    );
+    assert!(entries.method("Get").is_none());
 }
 
 #[test]
@@ -31,6 +70,7 @@ models:
     .unwrap();
     let flow = |from, to, write| Flow { from, to, write };
     let sprintf = LibraryModel {
+        returns: None,
         arguments: std::iter::once(2..=usize::MAX).collect(),
         flows: Some(vec![
             flow(Place::ArgsFrom(1), Place::Arg(0), Write::Replace),
@@ -38,6 +78,7 @@ models:
         ]),
         fills: Vec::new(),
         parameters: Vec::new(),
+        by_user: false,
         is_about_result: false,
     };
     assert_eq!(entries.function("std::sprintf"), Some(&sprintf));

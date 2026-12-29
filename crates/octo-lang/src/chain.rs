@@ -252,10 +252,11 @@ fn whole_args(
     whole
 }
 
-/// The arguments of the calls that have a full name, which only those do that a user can describe,
+/// The arguments of the calls that have a full name, which only those do that a user can describe
+/// (a method gets its name when its receiver is resolved, which asks for them again),
 /// that are written as a variable, or in Go as its address (`&x`), and whose call surely runs
 /// before what follows it.
-fn variable_args(cfg: &FunctionCfg, ast: &NormalizedAst) -> FxHashSet<AstNodeId> {
+pub(crate) fn variable_args(cfg: &FunctionCfg, ast: &NormalizedAst) -> FxHashSet<AstNodeId> {
     let is_variable = |id| ast.node(id).kind == AstNodeKind::Identifier;
     // In `b[1:]`, what is passed names `b` and is not the whole of it.
     let is_argument = |id| {

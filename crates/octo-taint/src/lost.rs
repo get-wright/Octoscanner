@@ -723,8 +723,9 @@ impl Function<'_> {
         self.escape(instr, base, origins);
     }
 
-    /// Writes what the arguments hold into those that `model` says the call writes them into.
-    fn fill_arguments(
+    /// Stores what `model` says the call stores in its receiver, and writes what the arguments
+    /// hold into those that it says the call writes them into.
+    fn fill_modeled(
         &mut self,
         instr: &IlInstr,
         model: &LibraryModel,
@@ -732,6 +733,12 @@ impl Function<'_> {
         values: &CallValues<'_, Origins>,
         env: &mut OriginEnv,
     ) {
+        if let Some(lval) = filled_receiver(model, call) {
+            let flows = model.flows_to(Place::Receiver);
+            let stored = flows.flat_map(|flow| values.at(model, flow.from));
+            let stored = stored.fold(0, |acc, &o| acc | o);
+            self.store(instr, lval.base, stored, env);
+        }
         for (from, buffer) in self.library.written_arguments(instr.id, model, call) {
             let given = from.iter().flat_map(|&from| values.at(model, from));
             let given = given.fold(0, |acc, &o| acc | o);
@@ -839,7 +846,7 @@ impl Function<'_> {
                         args: &args,
                         kwargs: &kwargs,
                     };
-                    self.fill_arguments(instr, model, call, &values, env);
+                    self.fill_modeled(instr, model, call, &values, env);
                 }
                 let result = if sanitized {
                     0
@@ -1018,13 +1025,7 @@ impl Function<'_> {
                         let given_at =
                             |model, place| values.at(model, place).fold(0, |acc, &o| acc | o);
                         if let Some(model) = model {
-                            if let Some(lval) = filled_receiver(model, call) {
-                                let flows = model.flows_to(Place::Receiver);
-                                let stored =
-                                    flows.fold(0, |acc, flow| acc | given_at(model, flow.from));
-                                self.store(instr, lval.base, stored, env);
-                            }
-                            self.fill_arguments(instr, model, call, &values, env);
+                            self.fill_modeled(instr, model, call, &values, env);
                         }
                         match (result_model, &call.callee) {
                             (Some(model), _) => model
