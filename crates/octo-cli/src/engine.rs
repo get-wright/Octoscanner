@@ -2079,7 +2079,7 @@ impl WorkspaceEngine {
                 }
                 let mut match_incomplete = match_out.incomplete;
                 let (go_summary, cfgs_arc) = if has_taint_rules && !lowered.timed_out {
-                    let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                    let mut cfgs = self.config.vocabs.lower(&lowered.ast);
                     match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, &flat_specs));
                     let summary = extract_go_file_summary(
                         fid,
@@ -2374,7 +2374,7 @@ impl WorkspaceEngine {
             let mut py_rule_endpoints = None;
             let mut match_incomplete = match_out.incomplete;
             if has_taint_rules && !lowered.timed_out {
-                let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                let mut cfgs = self.config.vocabs.lower(&lowered.ast);
                 let specs = &match_out.raw_taint_specs;
                 match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
                 let summary = extract_file_index_summary(
@@ -2661,7 +2661,7 @@ impl WorkspaceEngine {
 
                 let mut match_incomplete = match_out.incomplete;
                 if !match_out.raw_taint_specs.is_empty() && !lowered.timed_out {
-                    let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                    let cfgs = self.config.vocabs.lower(&lowered.ast);
                     let specs = &match_out.raw_taint_specs;
                     match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
                 }
@@ -2670,7 +2670,7 @@ impl WorkspaceEngine {
                 let mut extracted_py = None;
                 let mut extracted_go = None;
                 if needs_py_summary && !lowered.timed_out {
-                    let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                    let mut cfgs = self.config.vocabs.lower(&lowered.ast);
                     let summary = extract_file_index_summary(
                         fid,
                         &rel_path,
@@ -2683,7 +2683,7 @@ impl WorkspaceEngine {
                     extracted_py = Some((summary, sm, Arc::new(cfgs)));
                     need_index_rebuild = true;
                 } else if needs_go_summary && !lowered.timed_out {
-                    let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                    let mut cfgs = self.config.vocabs.lower(&lowered.ast);
                     let summary = extract_go_file_summary(
                         fid,
                         &rel_path,
@@ -2798,7 +2798,7 @@ impl WorkspaceEngine {
                             rec.parse_incomplete.extend(lowered.incomplete);
                         }
                     } else {
-                        let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                        let mut cfgs = self.config.vocabs.lower(&lowered.ast);
                         let summary = extract_file_index_summary(
                             fid,
                             &rel_path,
@@ -3222,7 +3222,7 @@ impl WorkspaceEngine {
                                 self.cached_go_incomplete.extend(lowered.incomplete);
                             } else {
                                 if cfgs_opt.is_none() {
-                                    let mut raw_cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                                    let mut raw_cfgs = self.config.vocabs.lower(&lowered.ast);
                                     raw_cfgs.drop_symbols();
                                     let cfgs = Arc::new(raw_cfgs);
                                     let cbytes = estimate_cfgs_bytes(&cfgs);
@@ -3689,7 +3689,7 @@ impl WorkspaceEngine {
                 return (index, Err(lowered.incomplete));
             }
             let new_cfgs = cfgs.is_none().then(|| {
-                let mut raw = lower_file_to_cfgs(&lowered.ast, fid);
+                let mut raw = self.config.vocabs.lower(&lowered.ast);
                 raw.drop_symbols();
                 Arc::new(raw)
             });

@@ -328,9 +328,9 @@ pub struct PyCallHint {
     pub receiver_is_self_attr: Option<String>,
     pub receiver_dotted: Option<Arc<DottedName>>,
     pub method_name: Option<String>,
-    /// The package of an entry of the vocab that says all the call does. See
+    /// The packages of the entries that explain the call. See
     /// [`Vocab::explaining_package`].
-    pub explained_by: Option<Box<Box<str>>>,
+    pub explained_by: Option<Box<octo_core::library::LibraryPackages>>,
 }
 
 /// Normalizes a path string to forward slashes without leading `./` or trailing `/`.
@@ -2634,7 +2634,7 @@ fn report(call: &PyCallHint, code: IncompleteCode, resolver: &mut PyResolver<'_>
     // A call that an entry of the vocab explains is no call that could not be resolved.
     let own = &resolver.modules.own;
     let explained = call.explained_by.as_deref();
-    let is_explained = explained.is_some_and(|package| !own.holds(package, call.origin.file));
+    let is_explained = explained.is_some_and(|package| package.all_external(own, call.origin.file));
     if is_explained && code != IncompleteCode::PolymorphicTargetBudgetExceeded {
         return;
     }

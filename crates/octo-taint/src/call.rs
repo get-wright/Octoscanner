@@ -224,9 +224,12 @@ impl<'a> LibraryCalls<'a> {
     fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         let model = self.vocab.of_full_name(self.cfg, call)?;
         // Source in the scan wins over an entry: that of its package, and what the call may go to.
-        let (package, _) = self.cfg.full_name(call)?;
         let own = &self.model.own_packages;
-        let is_own = own.holds(package, self.cfg.file) || self.may_go_to_project(instr);
+        let is_own = self
+            .cfg
+            .library_packages(call)
+            .any(|p| own.holds(p, self.cfg.file))
+            || self.may_go_to_project(instr);
         (!is_own).then_some(model)
     }
 

@@ -67,11 +67,13 @@ In Go, a package whose name is not what its path ends in (leaving out a version,
 found only under an alias, and a generic call such as `customlib.Count[int](x)` gets no entry. An
 entry that fits no call gives no message yet (#280).
 
-- An entry is about the result. What the function writes into its arguments is still guessed.
-- The note that a call could not be resolved goes only if at most one value written as an argument
-  is not a literal. With two, as in `apply(callback, data)`, `join(base, name)` or `fill([out,
-  data])`, it stays, and `--strict-complete` then ends with exit code 3. In Go it also stays for a
-  call as the only argument (`Count(load())`), for `xs...` and for a deferred call.
+- An entry describes the result and can also describe writes to the receiver of a method.
+  Without a receiver write, the scanner still guesses what the function writes to its arguments.
+- For a function entry that only describes the result, the note about an unresolved call stays
+  when more than one value is passed, as in `apply(callback, data)`, `join(base, name)` or
+  `fill([out, data])`. Literals do not count. In Go the note also stays for a call as the only
+  argument (`Count(load())`), for `xs...` and for a deferred call. For a method entry that only
+  describes the result, the note stays if the call passes arguments besides the receiver.
 - A name counts only if one import binds it and nothing else may: not where a later `import *`, or
   an older value of the name, may be what is called.
 - Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
@@ -82,9 +84,50 @@ entry that fits no call gives no message yet (#280).
   what it does. "In the scan" means files that are scanned, so a copy in `vendor/` does not count.
   For a Python file, a file or folder of that name beside it counts too. A scan of the package's
   own folder (`octoscanner scan customlib/`) does not find it under that name.
-- Not supported yet: methods (`type`), flows to anything but `result`, and C and C++.
+- Flows into arguments and user vocab files for C and C++ are not supported yet.
 - A mistake in a file stops the command with exit code 2, before anything is searched. A folder
   `vocab` in the scanned project counts only if you name it.
+
+### Methods and returned types
+
+Use `type` to name the class or Go type that owns a method. The object the method is called on is
+its `receiver`. The first argument after it is `arg0`.
+
+```yaml
+# vocab/python/customlib.yaml
+version: 1
+models:
+  - package: customlib
+    function: make_box
+    returns: customlib.Box
+    flows: []
+  - package: customlib
+    type: Box
+    function: put
+    flows: [{from: arg0, to: receiver}]
+  - package: customlib
+    type: Box
+    function: get
+    flows: [{from: receiver, to: result}]
+```
+
+In `box = customlib.make_box()`, `returns` identifies the type and `flows` describes the data in
+the result. Write `Box` for a type in the same package or qualify it as above. A method can also
+have a `returns` entry. After `box.put(src())`, the scanner follows the data through `box.get()`.
+A write to the receiver adds to what it holds and accounts for the call's writes. Both `part`
+(the default) and `append` keep the previous data. A receiver write cannot use `replace`.
+
+In Python the type can also come from `customlib.Box()` or an imported annotation such as
+`def read(box: customlib.Box)`. In Go it can come from a declaration such as `box *lib.Box`,
+a literal such as `&lib.Box{}`, or `new(lib.Box)`. Use the Go import path as `package` and the
+type name without a star as `type`. For a Go factory returning a value and an error, `returns`
+describes the first result only.
+
+A method entry applies only to its package and type. If the type is unknown or control paths
+disagree, the scanner keeps its usual behavior. Type inference follows local assignments and
+field writes within a function. Give parameters of project functions explicit types. A Python
+field initialized only in another method or a Go field declared only in another file may have
+no known type at the call.
 
 ## Exit codes
 

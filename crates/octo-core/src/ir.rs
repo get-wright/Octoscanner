@@ -355,6 +355,22 @@ pub enum ImportedReceiver {
 /// See [`FunctionCfg::second_names`].
 pub type SecondNames = BTreeMap<VarBase, BTreeSet<VarBase>>;
 
+/// A library call resolved from imports or the type of its receiver.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LibraryName {
+    Imported(Box<str>),
+    Method(Box<LibraryMethod>),
+}
+
+/// Keep a method distinct from a function in a submodule of the same name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryMethod {
+    pub package: Box<str>,
+    pub name: Box<str>,
+    /// The other packages whose `returns` entries establish the receiver type.
+    pub factories: Vec<Box<str>>,
+}
+
 /// Per-callable control-flow graph of linearized 3-address `IlInstr`s (Public IR Seam #2).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionCfg {
@@ -377,9 +393,9 @@ pub struct FunctionCfg {
     /// Locally resolved indirect function-pointer / struct-field call targets per `IlNodeId`.
     pub indirect_call_targets: std::collections::BTreeMap<IlNodeId, Vec<String>>,
     /// What calls surely call by their full names, by the node of the callee, where the name of the
-    /// call does not say it: in Python by what is imported, and in Go after a dot import. Read it
+    /// call does not say it: for imports, and for methods of a known library type. Read it
     /// with [`Self::full_name`].
-    pub full_names: std::collections::BTreeMap<AstNodeId, Box<str>>,
+    pub full_names: std::collections::BTreeMap<AstNodeId, LibraryName>,
     /// `chain node -> (base node, base span)` for every field, subscript and dereference read,
     /// so a spec matching a base expression still binds after the chain collapses into one [`Lval`].
     pub chain_bases: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
@@ -437,13 +453,37 @@ impl FunctionCfg {
         else {
             return None;
         };
-        // The Go lowering writes the path of a package in quotes. No other name has any.
-        let name = match name.starts_with('"') {
-            true => name.as_str(),
-            false => self.full_names.get(&(*origin_ast)?)?,
+        // Go package calls carry their import path directly in the callee.
+        let name = if name.starts_with('"') {
+            name.as_str()
+        } else {
+            match self.full_names.get(&(*origin_ast)?)? {
+                LibraryName::Imported(name) => name,
+                LibraryName::Method(method) => return Some((&method.package, &method.name)),
+            }
         };
         let (package, function) = name.rsplit_once('.')?;
         Some((package.trim_matches('"'), function))
+    }
+
+    /// An in-project factory invalidates its vocab return type as well as its own flows.
+    pub fn library_packages<'a>(&'a self, call: &'a CallInstr) -> impl Iterator<Item = &'a str> {
+        let package = self.full_name(call).map(|(package, _)| package);
+        package
+            .into_iter()
+            .chain(self.factory_packages(call).iter().map(AsRef::as_ref))
+    }
+
+    fn factory_packages(&self, call: &CallInstr) -> &[Box<str>] {
+        if let CallTarget::Direct {
+            origin_ast: Some(id),
+            ..
+        } = &call.callee
+            && let Some(LibraryName::Method(method)) = self.full_names.get(id)
+        {
+            return &method.factories;
+        }
+        &[]
     }
 }
 
@@ -790,7 +830,19 @@ impl FileCfgs {
                     .saturating_mul(size_of::<ByteSpan>()),
             );
             for name in cfg.full_names.values() {
-                bytes = bytes.saturating_add(name.len().saturating_add(32));
+                let size = match name {
+                    LibraryName::Imported(name) => name.len(),
+                    LibraryName::Method(m) => {
+                        size_of::<LibraryMethod>()
+                            + m.package.len()
+                            + m.name.len()
+                            + m.factories
+                                .iter()
+                                .map(|p| p.len() + size_of::<Box<str>>())
+                                .sum::<usize>()
+                    }
+                };
+                bytes = bytes.saturating_add(size.saturating_add(32));
             }
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {

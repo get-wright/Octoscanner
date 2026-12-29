@@ -697,7 +697,7 @@ struct CfgBuilder<'a, 'r> {
     /// See [`FunctionCfg::address_args`].
     address_args: FxHashSet<AstNodeId>,
     /// What becomes [`FunctionCfg::full_names`].
-    full_names: BTreeMap<AstNodeId, Box<str>>,
+    full_names: BTreeMap<AstNodeId, octo_core::LibraryName>,
     /// What becomes [`FunctionCfg::one_value_calls`].
     one_value_calls: FxHashSet<AstNodeId>,
     /// The variables that the function literals so far use.
@@ -2965,7 +2965,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     && let Some(path) = &self.resolver.dot_import
                 {
                     let full_name = format!("\"{path}\".{name}");
-                    self.full_names.insert(fn_node, full_name.into());
+                    self.full_names
+                        .insert(fn_node, octo_core::LibraryName::Imported(full_name.into()));
                 }
                 let callee = CallTarget::Direct {
                     name,

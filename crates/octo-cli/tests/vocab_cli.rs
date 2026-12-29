@@ -163,7 +163,7 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             models("  - {package: p, function: f, flows: [], sanitizer: true}\n"),
-            "3:42: unknown key `sanitizer`: the keys are `package`, `function`, `flows`",
+            "3:42: unknown key `sanitizer`: the keys are `package`, `type`, `function`, `returns`, `flows`",
         ),
         (
             models("  - {package: p, function: f}\n"),
@@ -175,15 +175,19 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             models("  - {package: p, function: f, flows: [{from: arg0, to: out}]}\n"),
-            "3:56: unknown place `out`: a place is `argN`, `argN..` or `result`",
+            "3:56: unknown place `out`: a place is `receiver`, `argN`, `argN..` or `result`",
         ),
         (
             models("  - {package: p, function: f, flows: [{from: receiver, to: result}]}\n"),
-            "3:46: unknown place `receiver`: a place is `argN`, `argN..` or `result`",
+            "3:28: `receiver` is for a method, which has a `type`",
+        ),
+        (
+            models("  - {package: p, function: f, flows: [{from: arg0, to: receiver}]}\n"),
+            "3:28: `receiver` is for a method, which has a `type`",
         ),
         (
             models("  - {package: p, function: f, flows: [{from: arg0, to: arg1}]}\n"),
-            "3:56: a flow to anything but `result` is not supported yet",
+            "3:56: a flow to an argument is not supported yet",
         ),
         (
             models("  - {package: p, function: f, flows: unknown}\n"),
@@ -199,7 +203,31 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             models("  - {type: T, function: f, flows: []}\n"),
-            "3:12: `type` is not supported yet",
+            "3:5: missing `package`",
+        ),
+        (
+            models("  - {package: p, type: p.T, function: f, flows: []}\n"),
+            "3:24: `type` must be a name without a package",
+        ),
+        (
+            models("  - {package: p, function: f, returns: .Box, flows: []}\n"),
+            "3:40: expected the name of a package",
+        ),
+        (
+            models("  - {package: p, function: f, returns: p., flows: []}\n"),
+            "3:40: expected the name of a type",
+        ),
+        (
+            models(
+                "  - {package: p, type: T, function: f, flows: [{from: arg0, to: receiver, write: replace}]}\n",
+            ),
+            "3:82: `write: replace` cannot write to `receiver`",
+        ),
+        (
+            models(
+                "  - {package: p, type: T, function: f, flows: []}\n  - {package: p, type: T, function: f, flows: []}\n",
+            ),
+            "4:37: the method `p.T.f` has an entry already",
         ),
         (
             models("  - {package: p, function: f, arguments: 1, flows: []}\n"),
@@ -1344,4 +1372,536 @@ fn a_file_that_is_linked_in_both_folders_counts_for_both() {
     project.write("src/a.go", main);
     assert_eq!(project.reported(&[]).len(), 2);
     assert_eq!(project.reported(&["vocab"]), BTreeSet::new());
+}
+
+/// Scans `files` with the entries of `models_yaml` for `language`: the lines that end in `found`
+/// are reported, and no other.
+fn assert_found(language: &str, models_yaml: &str, files: &[(&str, &str)]) {
+    let project = Project::new();
+    project.write(&format!("vocab/{language}/a.yaml"), &models(models_yaml));
+    let mut found = BTreeSet::new();
+    for (path, text) in files {
+        project.write(&format!("src/{path}"), text);
+        let lines = text.lines().enumerate();
+        let marked = lines.filter(|(_, line)| line.ends_with("found"));
+        found.extend(marked.map(|(number, _)| format!("{path}:{}", number + 1)));
+    }
+    assert_eq!(project.reported(&["vocab"]), found);
+}
+
+const BOX_MODELS: &str =
+    "  - {package: customlib, function: Make, returns: customlib.Box, flows: []}
+  - {package: customlib, type: Box, function: Put, flows: [{from: arg0, to: receiver}]}
+  - {package: customlib, type: Box, function: Get, flows: [{from: receiver, to: result}]}
+  - {package: customlib, type: Box, function: Size, flows: []}
+";
+
+#[test]
+fn python_methods_use_the_type_of_the_constructed_or_returned_object() {
+    let code = "from customlib import Box as B
+import customlib as lib
+
+def f():
+    a = B()
+    b = lib.Make()
+    a.Put(src())
+    sink(a.Get())  # found
+    sink(a.Size())
+    sink(b.Get())
+    b.Put(src())
+    sink(b.Get())  # found
+    sink(b.Size())
+";
+    assert_found("python", BOX_MODELS, &[("a.py", code)]);
+}
+
+#[test]
+fn go_method_entries_follow_imported_parameter_types() {
+    let entries = "  - {package: example.com/customlib, type: Box, function: Count, flows: []}
+";
+    let go = "package app
+import (
+	lib \"example.com/customlib\"
+	other \"example.com/other\"
+)
+func check(a, b *lib.Box, c lib.Box, d other.Box, e lib.Other, f any) {
+	sink(a.Count(src()))
+	sink(b.Count(src()))
+	sink(c.Count(src()))
+	sink(d.Count(src())) // still
+	sink(e.Count(src())) // still
+	sink(f.Count(src())) // still
+	sink(lib.Count(src())) // still
+}
+";
+    assert_described("go", entries, &[GO_MOD, ("main.go", go)]);
+}
+
+#[test]
+fn go_methods_keep_boxes_apart() {
+    let go = "package app
+import lib \"customlib\"
+func check(a, b *lib.Box) {
+	a.Put(src())
+	sink(a.Get()) // found
+	sink(a.Size())
+	sink(b.Get())
+}
+func local() {
+	var a lib.Box
+	var b *lib.Box = nil
+	a.Put(src())
+	sink(a.Get()) // found
+	sink(b.Get())
+}
+func allocated() {
+	a := &lib.Box{}
+	b := new(lib.Box)
+	a.Put(src())
+	sink(a.Get()) // found
+	sink(b.Get())
+	b.Put(src())
+	sink(b.Get()) // found
+	sink(b.Size())
+}
+";
+    assert_found("go", BOX_MODELS, &[GO_MOD, ("main.go", go)]);
+}
+
+#[test]
+fn go_methods_follow_dot_imports_and_declared_fields() {
+    let go = "package app
+import . \"customlib\"
+type Holder struct {
+	Left, Right *Box
+}
+func check(h Holder) {
+	h.Left.Put(src())
+	sink(h.Left.Get()) // found
+	sink(h.Right.Get())
+}
+func local() {
+	a := Box{}
+	b := Box{}
+	a.Put(src())
+	sink(a.Get()) // found
+	sink(b.Get())
+}
+";
+    assert_found("go", BOX_MODELS, &[GO_MOD, ("main.go", go)]);
+}
+
+#[test]
+fn go_method_entries_yield_to_project_types() {
+    let entries = "  - {package: example.com/app/codec, type: Box, function: Count, flows: []}
+  - {package: customlib, type: Box, function: Count, flows: []}
+";
+    let using = "package app
+import (
+	\"example.com/app/codec\"
+	\"customlib\"
+)
+func check(a *codec.Box, b *customlib.Box) {
+	sink(a.Count(src())) // still
+	sink(b.Count(src()))
+}
+";
+    let codec = "package codec
+type Box struct{}
+func (b *Box) Count(x string) string { return x }
+";
+    let files = [GO_MOD, ("main.go", using), ("codec/box.go", codec)];
+    assert_described("go", entries, &files);
+}
+
+#[test]
+fn methods_follow_fields_and_calls_to_project_functions() {
+    let py = "import customlib as lib
+
+def fill(box: lib.Box):
+    box.Put(src())
+
+def check(h):
+    h.left = lib.Make()
+    h.right = lib.Box()
+    fill(h.left)
+    sink(h.left.Get())  # found
+    sink(h.left.Size())
+    sink(h.right.Get())
+";
+    let go = "package app
+import lib \"customlib\"
+type Holder struct { Left, Right *lib.Box }
+func fill(box *lib.Box) {
+    box.Put(src())
+}
+func check(h Holder) {
+    h.Left = lib.Make()
+    h.Right = &lib.Box{}
+    fill(h.Left)
+    sink(h.Left.Get()) // found
+    sink(h.Left.Size())
+    sink(h.Right.Get())
+}
+";
+    assert_found("python", BOX_MODELS, &[("main.py", py)]);
+    assert_found("go", BOX_MODELS, &[GO_MOD, ("main.go", go)]);
+}
+
+#[test]
+fn go_methods_use_returned_types_and_keep_instances_separate() {
+    let go = "package app
+import lib \"customlib\"
+func check() {
+    a := lib.Make()
+    b := lib.Make()
+    a.Put(src())
+    sink(a.Get()) // found
+    sink(a.Size())
+    sink(b.Get())
+}
+";
+    assert_found("go", BOX_MODELS, &[GO_MOD, ("main.go", go)]);
+}
+
+#[test]
+fn a_rebound_or_ambiguous_receiver_keeps_the_default_behavior() {
+    let py = "import customlib as lib
+import other
+
+def check(flag):
+    box = lib.Box()
+    if flag:
+        box = other.Box()
+    sink(box.Size(src()))  # still
+    box = lib.Make()
+    sink(box.Size(src()))
+    box = other.Box()
+    sink(box.Size(src()))  # still
+";
+    let go = "package app
+import lib \"customlib\"
+import \"other\"
+func check(flag bool) {
+    var box interface{ Size(string) int }
+    box = lib.Make()
+    if flag { box = other.Make() }
+    sink(box.Size(src())) // still
+    box = lib.Make()
+    sink(box.Size(src()))
+    box = other.Make()
+    sink(box.Size(src())) // still
+}
+";
+    assert_described("python", BOX_MODELS, &[("main.py", py)]);
+    assert_described("go", BOX_MODELS, &[GO_MOD, ("main.go", go)]);
+}
+
+#[test]
+fn python_methods_follow_imported_parameter_types() {
+    let code = "import customlib as lib
+from customlib import Box as Crate
+from otherlib import Box
+
+def check(a: lib.Box, b: Crate, c: Box, d, e: lib.Other):
+    a.Put(src())
+    sink(a.Get())  # found
+    sink(a.Size())
+    sink(b.Get())
+    b.Put(src())
+    sink(b.Get())  # found
+    sink(c.Size(src()))  # found
+    b = get()
+    sink(b.Size(src()))  # found
+    sink(d.Size(src()))  # found
+    sink(e.Size(src()))  # found
+";
+    assert_found("python", BOX_MODELS, &[("main.py", code)]);
+}
+
+#[test]
+fn python_methods_follow_local_annotations() {
+    let code = "from customlib import Box
+from otherlib import Box as Other
+
+def check(holder):
+    a: Box = get()
+    b: Box
+    b = get()
+    c: Other = get()
+    holder.box: Box = get()
+    holder.box.Put(src())
+    sink(holder.box.Get())  # found
+    sink(holder.box.Size())
+    a.Put(src())
+    sink(a.Get())  # found
+    sink(a.Size())
+    b.Put(src())
+    sink(b.Get())  # found
+    sink(b.Size())
+    sink(c.Size(src()))  # found
+    b = get()
+    sink(b.Size(src()))  # found
+";
+    assert_found("python", BOX_MODELS, &[("main.py", code)]);
+}
+
+#[test]
+fn a_project_factory_does_not_give_its_result_a_library_type() {
+    let entries = "  - {package: factory, function: Make, returns: customlib.Box, flows: []}
+  - {package: external, function: Make, returns: customlib.Box, flows: []}
+  - {package: customlib, type: Box, function: Size, flows: []}
+";
+    let py = "import factory
+import external
+
+def check():
+    a = factory.Make()
+    b = external.Make()
+    sink(a.Size(src()))  # still
+    sink(b.Size(src()))
+";
+    let factory = "def Make():\n    return unknown()\n";
+    assert_described(
+        "python",
+        entries,
+        &[("main.py", py), ("factory.py", factory)],
+    );
+    let go = "package app
+import \"example.com/app/factory\"
+import \"external\"
+func check() {
+    a := factory.Make()
+    b := external.Make()
+    sink(a.Size(src())) // still
+    sink(b.Size(src()))
+}
+";
+    let factory = "package factory\nfunc Make() Thing { return unknown() }\n";
+    let entries = entries.replace("package: factory", "package: example.com/app/factory");
+    assert_described(
+        "go",
+        &entries,
+        &[GO_MOD, ("main.go", go), ("factory/lib.go", factory)],
+    );
+}
+
+#[test]
+fn a_method_can_return_another_library_type_in_a_two_pass_scan() {
+    let entries = format!(
+        "{BOX_MODELS}  - {{package: customlib, type: Store, function: Open, returns: Box, flows: []}}\n"
+    );
+    let py = "from customlib import Store
+
+def check(store: Store):
+    box = store.Open()
+    box.Put(src())
+    sink(box.Get())
+    sink(box.Size())
+";
+    let go = "package app
+import \"customlib\"
+func check(store *customlib.Store) {
+    box := store.Open()
+    box.Put(src())
+    sink(box.Get())
+    sink(box.Size())
+}
+";
+    let project = Project::new();
+    for language in ["python", "go"] {
+        project.write(&format!("vocab/{language}/a.yaml"), &models(&entries));
+    }
+    project.write("src/go.mod", GO_MOD.1);
+    project.write("src/main.py", py);
+    project.write("src/main.go", go);
+    let expected = BTreeSet::from(["main.go:6".to_owned(), "main.py:6".to_owned()]);
+    assert_eq!(project.reported(&["vocab"]), expected);
+    for n in 0..octo_cli::scan::TWO_PASS_CFG_THRESHOLD {
+        project.write(&format!("src/helper{n}.py"), "x = 1\n");
+        project.write(&format!("src/helper{n}.go"), "package app\n");
+    }
+    assert_eq!(project.reported(&["vocab"]), expected);
+}
+
+/// These programs need a vocab, so they run here instead of in the coverage corpus. The type
+/// of a field is currently lost across Python methods and across Go source files (#18, #279).
+#[test]
+fn gaps_where_another_method_or_file_gives_a_field_its_type() {
+    let py = "import customlib
+
+class Holder:
+    def __init__(self):
+        self.left = customlib.Box()
+        self.right = customlib.Box()
+
+    def check(self):
+        self.left.Put(src())
+        sink(self.left.Get())  #~ report, gap #18
+        sink(self.right.Get())
+";
+    let go = "package app
+func check(h Holder) {
+    h.Left.Put(src())
+    sink(h.Left.Get()) //~ report, gap #18
+    sink(h.Right.Get())
+}
+";
+    let holder = "package app
+import \"customlib\"
+type Holder struct { Left, Right *customlib.Box }
+";
+    assert_found("python", BOX_MODELS, &[("main.py", py)]);
+    assert_found(
+        "go",
+        BOX_MODELS,
+        &[GO_MOD, ("main.go", go), ("holder.go", holder)],
+    );
+}
+
+#[test]
+fn python_field_types_do_not_survive_mutation_through_another_name() {
+    let code = "import customlib
+import other
+
+def replace(h):
+    h.box = other.Box()
+
+def check(h):
+    h.box = customlib.Box()
+    alias = h
+    sink(h.box.Size(src()))
+    alias.box = other.Box()
+    sink(h.box.Size(src()))  # still
+    h.box = customlib.Box()
+    replace(h)
+    sink(h.box.Size(src()))  # still
+";
+    assert_described("python", BOX_MODELS, &[("app.py", code)]);
+}
+
+#[test]
+fn python_unpacking_does_not_give_each_element_the_container_type() {
+    let code = "import customlib
+
+def check():
+    a, b = customlib.Make()
+    sink(a.Size(src()))  # found
+    sink(b.Size(src()))  # found
+    a, b = customlib.Box(), customlib.Box()
+    a.Put(src())
+    sink(a.Get())  # found
+    sink(b.Get())
+";
+    assert_found("python", BOX_MODELS, &[("app.py", code)]);
+}
+
+#[test]
+fn methods_follow_the_same_type_returned_by_different_factories() {
+    let entries = format!(
+        "{BOX_MODELS}  - {{package: other, function: Make, returns: customlib.Box, flows: []}}\n"
+    );
+    let py = "import customlib
+import other
+
+def check(flag):
+    if flag:
+        x = customlib.Make()
+    else:
+        x = other.Make()
+    x.Put(src())
+    sink(x.Get())  # found
+    sink(x.Size())
+";
+    let go = "package app
+import \"customlib\"
+import \"other\"
+func check(flag bool) {
+    x := customlib.Make()
+    if flag { x = other.Make() }
+    x.Put(src())
+    sink(x.Get()) // found
+    sink(x.Size())
+}
+";
+    assert_found("python", &entries, &[("app.py", py)]);
+    assert_found("go", &entries, &[GO_MOD, ("app.go", go)]);
+}
+
+#[test]
+fn python_annotations_apply_to_each_initialization_and_to_imported_objects() {
+    let py = "from customlib import Box, client
+client: Box
+sink(client.Size(src()))
+
+def check(flag):
+    x: Box
+    if flag:
+        x = get_left()
+    else:
+        x = get_right()
+    x.Put(src())
+    sink(x.Get())  # found
+    sink(x.Size())
+    x = unknown()
+    sink(x.Size(src()))  # found
+";
+    assert_found("python", BOX_MODELS, &[("app.py", py)]);
+}
+
+#[test]
+fn go_methods_follow_pointers_and_the_first_result_of_a_factory() {
+    let go = "package app
+import \"customlib\"
+func check() {
+    box, err := customlib.Make()
+    box.Put(src())
+    sink(box.Get()) // found
+    sink(box.Size())
+    sink(err.Size(src())) // found
+    var local, other customlib.Box
+    p := &local
+    p.Put(src())
+    sink(local.Get()) // found
+    sink(other.Get())
+}
+";
+    assert_found("go", BOX_MODELS, &[GO_MOD, ("app.go", go)]);
+}
+
+#[test]
+fn python_default_arguments_keep_their_declared_type() {
+    let py = "from customlib import Box
+
+def check(box: Box = Box()):
+    box.Put(src())
+    sink(box.Get())  # found
+    sink(box.Size())
+";
+    assert_found("python", BOX_MODELS, &[("app.py", py)]);
+}
+
+#[test]
+fn python_finally_does_not_apply_one_exits_type_to_another() {
+    let py = "from customlib import Box
+import other
+
+def check(flag):
+    box = other.Box()
+    try:
+        if flag:
+            return
+        box = Box()
+    finally:
+        sink(box.Size(src()))  # found
+
+def same(flag):
+    box = Box()
+    try:
+        if flag:
+            return
+    finally:
+        sink(box.Size(src()))
+";
+    assert_found("python", BOX_MODELS, &[("app.py", py)]);
 }

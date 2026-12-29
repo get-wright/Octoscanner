@@ -680,7 +680,7 @@ struct CfgBuilder<'a, 'r> {
     /// What becomes [`FunctionCfg::indexes`].
     indexes: FxHashMap<AstNodeId, Vec<Rval>>,
     /// What becomes [`FunctionCfg::full_names`].
-    full_names: BTreeMap<AstNodeId, Box<str>>,
+    full_names: BTreeMap<AstNodeId, octo_core::LibraryName>,
     /// What becomes [`FunctionCfg::one_value_calls`].
     one_value_calls: FxHashSet<AstNodeId>,
 }
@@ -2374,7 +2374,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
 
         if let Some(name) = surely_imported(self.ast, callee_node) {
-            self.full_names.insert(callee_node, name.into());
+            self.full_names
+                .insert(callee_node, octo_core::LibraryName::Imported(name.into()));
             if passes_one_value_at_most(self.ast, &args, &kwargs) {
                 self.one_value_calls.insert(callee_node);
             }
@@ -2410,7 +2411,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
 /// Whether `target` takes the elements of a value: `a, b`, `[a, b]` or `*a`. As they are not told
 /// apart, each part of it gets the whole value.
-fn is_unpacked(ast: &NormalizedAst, target: AstNodeId) -> bool {
+pub(crate) fn is_unpacked(ast: &NormalizedAst, target: AstNodeId) -> bool {
     use ContainerKind::{List, Tuple};
     let node = ast.node(target);
     node.kind == AstNodeKind::Parameter
@@ -2455,7 +2456,7 @@ fn can_raise(value: &Rval) -> bool {
 /// The full name that `callee` stands for, if by the imports it can be nothing else: `a.b.f` for
 /// `b.f` after `from a import b`. The names of identifiers are recorded, and what is read from one
 /// has its name and the attribute.
-fn surely_imported(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
+pub(crate) fn surely_imported(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
     if let (AstNodeKind::Attribute, &[object, attribute]) =
         (ast.node(callee).kind, ast.child_ids(callee))
     {
