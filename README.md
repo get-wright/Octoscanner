@@ -68,7 +68,8 @@ found only under an alias, and a generic call such as `customlib.Count[int](x)` 
 entry that fits no call gives no message yet (#280).
 
 - A name counts only if one import binds it and nothing else may: not where a later `import *`, or
-  an older value of the name, may be what is called.
+  an older value of the name, may be what is called. A program that replaces the function while it
+  runs (`customlib.count = other`) is not seen.
 - Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
 - `parameters: [data, v]` names the parameters in their order. A place can then be such a name, which
   means its position, and a keyword argument is at the position of its name. A keyword of another
