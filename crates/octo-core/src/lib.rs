@@ -29,9 +29,9 @@ pub use ids::{
 pub use ir::{
     BasicBlock, CallInstr, CallTarget, CapturedVar, DirectCallPatternSpec, EdgeKind, FileCfgs,
     FileSymbols, FocusTarget, FunctionCfg, IlInstr, IlInstrKind, ImportedReceiver,
-    IndirectArgConstraint, IndirectSinkHint, Lval, LvalOffset, Nesting, PACK_MARKER, ParamRef,
-    RawSpecMatch, Rval, RvalKind, ScopeInfo, SecondNames, SymbolInfo, Terminator,
-    UNPACKED_ARGS_MARKER, VarBase, is_result_number, without_std_prefix,
+    IndirectArgConstraint, IndirectSinkHint, Input, Lval, LvalOffset, Nesting, PACK_MARKER,
+    ParamRef, RawSpecMatch, Rval, RvalKind, ScopeInfo, SecondNames, SymbolInfo, Terminator,
+    UNPACKED_ARGS_MARKER, VarBase, extract_buffer_lval, is_result_number, without_std_prefix,
 };
 pub use library::{Fill, Flow, LibraryModel, Place, Vocab, Write};
 pub use names::{FullName, ImportedNames, ImportedNamesBuilder, NameId, NameUse};

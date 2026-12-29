@@ -8,23 +8,7 @@ use octo_core::{
 };
 use std::collections::BTreeMap;
 
-/// One value a call passes, by its place in the [`CallInstr`].
-#[derive(Copy, Clone, Debug)]
-pub(crate) enum Input {
-    Receiver,
-    Arg(usize),
-    Kwarg(usize),
-}
-
-impl Input {
-    pub(crate) fn rval(self, call: &CallInstr) -> Option<&Rval> {
-        match self {
-            Self::Receiver => call.receiver.as_ref(),
-            Self::Arg(i) => call.args.get(i),
-            Self::Kwarg(i) => call.kwargs.get(i).map(|(_, value)| value),
-        }
-    }
-}
+pub(crate) use octo_core::{Input, extract_buffer_lval};
 
 /// What a call passes to the parameters of its target.
 pub(crate) struct Actuals<T> {
@@ -313,20 +297,19 @@ impl<'a> LibraryCalls<'a> {
         model: &LibraryModel,
         call: &CallInstr,
     ) -> Vec<(Vec<Place>, WrittenBuffer)> {
-        let parameters = &model.parameters;
         let passes = |from: Place| match from {
             Place::Receiver => call.receiver.is_some(),
-            _ => arguments_at(call, parameters, from).next().is_some(),
+            _ => model.arguments_at(call, from).next().is_some(),
         };
         let flows = model.flows.iter().flatten();
         let mut written: Vec<(Vec<Place>, WrittenBuffer)> = Vec::new();
         for flow in flows.filter(|flow| passes(flow.from)) {
-            for input in arguments_at(call, parameters, flow.to) {
+            for input in model.arguments_at(call, flow.to) {
                 let Some(arg) = input.rval(call) else {
                     continue;
                 };
                 // What only may be written keeps what it held.
-                let write = match is_surely_at(call, parameters, input, flow.to) {
+                let write = match is_surely_at(call, model, input, flow.to) {
                     true => flow.write,
                     false => Write::Part,
                 };
@@ -371,71 +354,22 @@ impl<'a> LibraryCalls<'a> {
     }
 }
 
-/// The arguments of `call` that may be the one at `place`, of a function with these `parameters`.
-fn arguments_at<'a>(
-    call: &'a CallInstr,
-    parameters: &'a [String],
-    place: Place,
-) -> impl Iterator<Item = Input> + 'a {
-    let first = match place {
-        Place::Arg(position) | Place::ArgsFrom(position) => Some(position),
-        Place::Receiver | Place::Result => None,
-    };
-    first.into_iter().flat_map(move |first| {
-        // With `*xs` or `**kw`, any argument may be at any position.
-        let unpacks = call.unpacks_arguments();
-        let is_written = first < call.args.len();
-        // `xs...` at the end also holds the positions after it.
-        let packed = (!is_written && call.packs() > 0).then(|| call.args.len().wrapping_sub(1));
-        let args = (0..call.args.len())
-            .filter(move |&at| unpacks || place.has_arg(at) || packed == Some(at));
-        let keywords = (0..call.kwargs.len()).filter(move |&at| {
-            unpacks
-                || match parameter_position(parameters, &call.kwargs[at].0) {
-                    Some(position) => place.has_arg(position),
-                    // A keyword of another name may be at any position that has no name and is
-                    // not written. Without `parameters`, no position has a name.
-                    None => {
-                        matches!(place, Place::ArgsFrom(_))
-                            || (!is_written && first >= parameters.len())
-                    }
-                }
-        });
-        args.map(Input::Arg).chain(keywords.map(Input::Kwarg))
-    })
-}
-
 /// Whether the argument `input` of `call` is the one at `place`, and not only may be.
-fn is_surely_at(call: &CallInstr, parameters: &[String], input: Input, place: Place) -> bool {
+fn is_surely_at(call: &CallInstr, model: &LibraryModel, input: Input, place: Place) -> bool {
     let position = match input {
         // `xs...` stands for several arguments, and none of them is `xs`.
         Input::Arg(at) if call.packs() > 0 && at + 1 == call.args.len() => None,
         Input::Arg(at) => Some(at),
-        Input::Kwarg(at) => parameter_position(parameters, &call.kwargs[at].0),
+        Input::Kwarg(at) => model.position_of(&call.kwargs[at].0),
         Input::Receiver => None,
     };
     !call.unpacks_arguments() && position.is_some_and(|position| place.has_arg(position))
-}
-
-fn parameter_position(parameters: &[String], name: &str) -> Option<usize> {
-    parameters.iter().position(|parameter| parameter == name)
 }
 
 /// The name of the function or method that `call` names.
 fn callee_name(call: &CallInstr) -> Option<&str> {
     match &call.callee {
         CallTarget::Direct { name, .. } => Some(name),
-        _ => None,
-    }
-}
-
-/// The base buffer of a variable, of a cast or address-of expression, or of pointer arithmetic
-/// (`buf + offset`, `(char *)(buf + len)`).
-pub(crate) fn extract_buffer_lval(rv: &Rval) -> Option<Lval> {
-    match &rv.kind {
-        RvalKind::Var(lv) => Some(lv.clone()),
-        RvalKind::Unary(inner) => extract_buffer_lval(inner),
-        RvalKind::Binary(lhs, _) => extract_buffer_lval(lhs),
         _ => None,
     }
 }
@@ -457,7 +391,7 @@ impl<'a, T> CallValues<'a, T> {
     ) -> impl Iterator<Item = &'a T> + 's {
         let receiver = self.receiver.filter(|_| place == Place::Receiver);
         let (args, kwargs) = (self.args, self.kwargs);
-        let inputs = arguments_at(self.call, &model.parameters, place);
+        let inputs = model.arguments_at(self.call, place);
         let passed = inputs.filter_map(move |input| match input {
             Input::Receiver => None,
             Input::Arg(at) => args.get(at),

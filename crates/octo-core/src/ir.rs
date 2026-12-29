@@ -290,6 +290,35 @@ impl CallInstr {
     }
 }
 
+/// One value a call passes, by its place in the [`CallInstr`].
+#[derive(Copy, Clone, Debug)]
+pub enum Input {
+    Receiver,
+    Arg(usize),
+    Kwarg(usize),
+}
+
+impl Input {
+    pub fn rval(self, call: &CallInstr) -> Option<&Rval> {
+        match self {
+            Self::Receiver => call.receiver.as_ref(),
+            Self::Arg(i) => call.args.get(i),
+            Self::Kwarg(i) => call.kwargs.get(i).map(|(_, value)| value),
+        }
+    }
+}
+
+/// The base buffer of a variable, of a cast or address-of expression, or of pointer arithmetic
+/// (`buf + offset`, `(char *)(buf + len)`).
+pub fn extract_buffer_lval(rv: &Rval) -> Option<Lval> {
+    match &rv.kind {
+        RvalKind::Var(lv) => Some(lv.clone()),
+        RvalKind::Unary(inner) => extract_buffer_lval(inner),
+        RvalKind::Binary(lhs, _) => extract_buffer_lval(lhs),
+        _ => None,
+    }
+}
+
 /// Linearized 3-address instruction payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IlInstrKind {

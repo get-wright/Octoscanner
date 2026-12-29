@@ -477,17 +477,13 @@ impl Reader<'_> {
         let known = place(written).filter(|&place| !self.is_user() || place != Place::Receiver);
         known.or(named.map(Place::Arg)).ok_or_else(|| {
             let written = self.index.slice_span(node.span).unwrap_or_default();
-            let receiver = if self.is_user() { "" } else { "`receiver`, " };
-            let names = parameters.iter().map(|name| format!("`{name}`"));
-            let names = names.collect::<Vec<_>>().join(", ");
-            let ends = match parameters {
-                [] => "or `result`".to_string(),
-                _ => format!("`result` or one of {names}"),
-            };
-            let comma = if parameters.is_empty() { " " } else { ", " };
-            let message = format!(
-                "unknown place `{written}`: a place is {receiver}`argN`, `argN..`{comma}{ends}"
-            );
+            let receiver = (!self.is_user()).then_some("receiver");
+            let allowed = receiver.into_iter().chain(["argN", "argN..", "result"]);
+            let allowed = allowed.chain(parameters.iter().map(String::as_str));
+            let mut allowed: Vec<String> = allowed.map(|place| format!("`{place}`")).collect();
+            let last = allowed.pop().unwrap_or_default();
+            let allowed = allowed.join(", ");
+            let message = format!("unknown place `{written}`: a place is {allowed} or {last}");
             self.error(node, message)
         })
     }

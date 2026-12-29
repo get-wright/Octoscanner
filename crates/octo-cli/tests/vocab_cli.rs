@@ -195,7 +195,7 @@ fn a_mistake_in_a_file_ends_the_scan() {
             models(
                 "  - {package: p, function: f, parameters: [a, b], flows: [{from: c, to: a}]}\n",
             ),
-            "3:66: unknown place `c`: a place is `argN`, `argN..`, `result` or one of `a`, `b`",
+            "3:66: unknown place `c`: a place is `argN`, `argN..`, `result`, `a` or `b`",
         ),
         (
             models("  - {package: p, function: f, parameters: a, flows: []}\n"),
@@ -2181,4 +2181,70 @@ fn watch_follows_what_a_call_writes_like_a_new_scan() {
     agrees(0);
     fs::remove_file(project.root.join("src/customlib.py")).unwrap();
     agrees(1);
+}
+
+/// A call keeps its note if what the entry says is written may not be followed: into a value that
+/// is made at the call, or by a deferred call. A `go` statement has a note of its own.
+#[test]
+fn a_call_keeps_its_note_if_a_write_is_not_followed() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - package: customlib
+    function: named
+    parameters: [target, value]
+    flows: [{from: value, to: target}]
+  - {package: customlib, function: run, flows: [], only_reads: true}
+";
+    let text = "from customlib import fill, named, run
+
+async def two(self, x, y, c, later):
+    fill(x, src())  # explained
+    fill(x[0].b, src())  # explained
+    fill(self.out, src())  # explained
+    fill(\"a\", src())  # explained
+    named(value=src(), target=x)  # explained
+    run([x, y], src())  # explained
+    fill([x, y], src())  # noted
+    fill({x: y}, src())  # noted
+    fill(x.get(), src())  # noted
+    fill(await later, src())  # explained
+    fill(x := y, src())  # explained
+    fill(x if c else y, src())  # noted
+    fill(x or y, src())  # noted
+    fill(lambda: x, src())  # noted
+    fill(*x, src())  # noted
+    named(value=src(), target=[x])  # noted
+
+two(src(), src(), src(), src(), src())
+";
+    let runs: &[&[&str]] = &[&[], &["--report-lost-taint"]];
+    assert_noted("python", entries, "a.py", text, runs);
+
+    let entries =
+        "  - {package: example.com/customlib, function: Fill, flows: [{from: arg1, to: arg0}]}
+  - {package: example.com/customlib, function: Run, flows: [], only_reads: true}
+";
+    let text = "package app
+import \"example.com/customlib\"
+type T struct{ Name string; Out *string }
+func main() {
+\ttwo(src(), T{Name: src()}, &T{Name: src()}, nil)
+}
+func two(o string, t T, p *T, list []string) {
+\tcustomlib.Fill(&o, src()) // explained
+\tcustomlib.Fill(p, src()) // explained
+\tcustomlib.Fill(&t.Name, src()) // explained
+\tcustomlib.Fill(list[1:], src()) // explained
+\tcustomlib.Fill(nil, src()) // explained
+\tcustomlib.Run(&T{Out: &o}, src()) // explained
+\tcustomlib.Fill(&T{Out: &o}, src()) // noted
+\tcustomlib.Fill(any(&o), src()) // noted
+\tcustomlib.Fill(p.get(), src()) // noted
+\tcustomlib.Fill([]any{&o}, src()) // noted
+\tcustomlib.Fill(func() {}, src()) // noted
+\tdefer customlib.Fill(&o, src()) // noted
+\tgo customlib.Fill(&o, src()) // noted
+\tsink(o)
+}
+";
+    assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
 }

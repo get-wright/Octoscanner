@@ -2,7 +2,10 @@
 //! arguments such a call can have. A function of another number of arguments that has the name of
 //! one of them is not that function. The entries come from vocab files (ADR 0006).
 
-use crate::{CallInstr, CallTarget, FunctionCfg, without_std_prefix};
+use crate::{
+    CallInstr, CallTarget, FunctionCfg, Input, Rval, RvalKind, VarBase, extract_buffer_lval,
+    without_std_prefix,
+};
 use rustc_hash::FxHashMap;
 use std::ops::RangeInclusive;
 
@@ -98,15 +101,70 @@ impl LibraryModel {
     }
 
     /// Whether the entry says all that `call` of `cfg` does, so that nothing is left to note. One
-    /// about the result only does so for [a call with one value](FunctionCfg::one_value_calls).
+    /// about the result only does so for [a call with one value](FunctionCfg::one_value_calls),
+    /// and one of a user that says what is written only if that is followed.
     pub fn explains(&self, cfg: &FunctionCfg, call: &CallInstr) -> bool {
-        let has_one_value = match call.callee {
-            CallTarget::Direct { origin_ast, .. } => {
-                origin_ast.is_some_and(|callee| cfg.one_value_calls.contains(&callee))
-            }
-            _ => false,
+        if self.is_about_result {
+            return match call.callee {
+                CallTarget::Direct { origin_ast, .. } => {
+                    origin_ast.is_some_and(|callee| cfg.one_value_calls.contains(&callee))
+                }
+                _ => false,
+            };
+        }
+        // Only a user's entry is found by a full name. The shipped ones write in C, where no call
+        // has one, and where a write that is not followed gets no note.
+        cfg.full_name(call).is_none() || self.writes_are_followed(call)
+    }
+
+    /// Whether every write that the flows say happens at `call` lands in a variable or a part of
+    /// one, or in a literal, which holds nothing. A deferred call of Go passes temporaries.
+    fn writes_are_followed(&self, call: &CallInstr) -> bool {
+        let flows = self.flows.iter().flatten();
+        let mut written = flows.flat_map(|flow| self.arguments_at(call, flow.to));
+        written.all(|input| input.rval(call).is_none_or(is_followed_write))
+    }
+
+    /// The position of the parameter `name`, if the entry names it.
+    pub fn position_of(&self, name: &str) -> Option<usize> {
+        self.parameters
+            .iter()
+            .position(|parameter| parameter == name)
+    }
+
+    /// The arguments of `call` that may be the one at `place`.
+    pub fn arguments_at<'a>(
+        &'a self,
+        call: &'a CallInstr,
+        place: Place,
+    ) -> impl Iterator<Item = Input> + 'a {
+        let first = match place {
+            Place::Arg(position) | Place::ArgsFrom(position) => Some(position),
+            Place::Receiver | Place::Result => None,
         };
-        !self.is_about_result || has_one_value
+        first.into_iter().flat_map(move |first| {
+            // With `*xs` or `**kw`, any argument may be at any position.
+            let unpacks = call.unpacks_arguments();
+            let is_written = first < call.args.len();
+            // `xs...` at the end also holds the positions after it.
+            let last = call.args.len().checked_sub(1);
+            let packed = last.filter(|_| !is_written && call.packs() > 0);
+            let args = (0..call.args.len())
+                .filter(move |&at| unpacks || place.has_arg(at) || packed == Some(at));
+            let keywords = (0..call.kwargs.len()).filter(move |&at| {
+                unpacks
+                    || match self.position_of(&call.kwargs[at].0) {
+                        Some(position) => place.has_arg(position),
+                        // A keyword of another name may be at any position that has no name and
+                        // is not written. Without `parameters`, no position has a name.
+                        None => {
+                            matches!(place, Place::ArgsFrom(_))
+                                || (!is_written && first >= self.parameters.len())
+                        }
+                    }
+            });
+            args.map(Input::Arg).chain(keywords.map(Input::Kwarg))
+        })
     }
 
     /// The flows whose data goes to `place`.
@@ -252,6 +310,15 @@ fn add(entries: &mut FxHashMap<String, LibraryModel>, name: &str, model: Library
         entries.insert(name.to_string(), model);
     }
     is_new
+}
+
+fn is_followed_write(arg: &Rval) -> bool {
+    match arg.kind {
+        RvalKind::Literal => true,
+        // In `a or b`, the write is followed into `a` alone.
+        RvalKind::Binary(..) => false,
+        _ => extract_buffer_lval(arg).is_some_and(|lval| !matches!(lval.base, VarBase::Temp(_))),
+    }
 }
 
 /// [`LibraryModel::passes_more`] for one of the ranges.

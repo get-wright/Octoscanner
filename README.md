@@ -115,7 +115,7 @@ What an entry says about the arguments decides what else is assumed:
   call.
 - **A flow into an argument, or `only_reads: true`:** the entry is complete. The function writes the
   arguments that the flows name and no other (none with `only_reads: true`), and it calls none of
-  them. The call has no note, whatever is passed.
+  them. The call has no note, whatever is passed, as long as what it writes is followed (below).
 
 So name every argument the function writes: an entry that names one of two hides what is in the
 other. And give a function that calls an argument, such as `apply(callback, data)`, neither
@@ -130,10 +130,11 @@ For a function that changes nothing:
     only_reads: true       # changes no argument
 ```
 
-A write is followed into a variable or a part of one. Not followed: a write into a value made at the
-call (`fill([a, b], x)`, `Decode(&T{Out: &o})`) or into a conversion (`Fill(any(&o), x)`), what a
-deferred call writes, and in Python what is written under a second name (after `b = a`,
-`fill(b, x)` does not reach `a`). A complete entry leaves no note in these places.
+A write is followed into a variable or a part of one. It is not followed into a value made at the
+call (`fill([a, b], x)`, `fill(a or b, x)`, `Decode(&T{Out: &o})`), into what a call returns
+(`Fill(any(&o), x)`, `fill(x.get(), y)`), or from a deferred call. There the call keeps its note,
+also with a complete entry. One gap has no note: what is written under a second name of an object
+does not reach the first (after `b = a` in Python, `fill(b, x)` leaves `a` as it was).
 
 A length or size needs no key (there is no `measures`): name in `from` only the arguments whose data
 is passed on. A rule can still use a length as its sink.
