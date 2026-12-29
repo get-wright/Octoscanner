@@ -5,6 +5,8 @@ the Semgrep format, matches code patterns, and follows data from a source to a s
 functions and files of the project. It reads **Python, Go, C and C++**. `scan` reads a project
 once; `watch` stays and reports again when a file changes.
 
+[Benchmark.md](Benchmark.md) compares its speed with Opengrep and Semgrep.
+
 ## Run it
 
 ```sh
