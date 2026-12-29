@@ -118,7 +118,7 @@ fn scan_files_with_limit(kib: usize, language: &str, files: &[(&str, &str)]) -> 
     }];
     let files = InMemoryWatchAdapter::from_files(files.iter().copied());
     let engine = WorkspaceEngine::initialize(config, &rules, &files).unwrap();
-    engine.last_result().report.clone()
+    engine.last_result().report.as_ref().clone()
 }
 
 /// Each variable gets the same 200 origins on a way of its own.

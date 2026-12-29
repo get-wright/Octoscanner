@@ -542,7 +542,8 @@ pub struct EngineStats {
 /// Result of an initial cold load or incremental revision applied to [`WorkspaceEngine`].
 #[derive(Clone, Debug)]
 pub struct RevisionResult {
-    pub report: ScanReport,
+    /// Shared by the caller and the engine so a watch cycle keeps one copy of the diagnostics.
+    pub report: Arc<ScanReport>,
     pub exit_code: ExitCode,
     pub stats: EngineStats,
     /// Set when the revision was abandoned. `report` is then the last completed one and does
@@ -4613,7 +4614,7 @@ impl WorkspaceEngine {
         stats.cache_entries = self.artifacts.len();
 
         RevisionResult {
-            report,
+            report: Arc::new(report),
             exit_code,
             stats,
             aborted: None,
