@@ -72,7 +72,9 @@ Semgrep 4.4 s. That is a third of the time Semgrep needs for all of Django.
 
 ### Each tool on its own
 
-Download a graph and open it in a browser to zoom in and to search.
+GitHub shows the graphs as pictures. To zoom in and to search, download
+[flamegraphs.html](flamegraphs.html) and open it in a browser. It holds both tools and needs no
+other file.
 
 **Octoscanner**: a third of the time goes into parsing Python, which every scanner has to do.
 
