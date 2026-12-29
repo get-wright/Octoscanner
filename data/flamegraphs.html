@@ -97,6 +97,7 @@ function color(n) {
   return `hsl(${h} ${s}% ${n.name === n.group ? l : l + x % 13 - 4}%)`;
 }
 const matches = n => word && n.name.toLowerCase().includes(word);
+const found = () => { const all = [], walk = n => { if (matches(n)) all.push(n); n.kids.forEach(walk); }; walk(roots[view]); return all; };
 const inside = n => { while (n && n !== zoom) n = n.parent; return !!n; };
 function describe(n) {
   info.replaceChildren(); const a = document.createElement('strong'), b = document.createElement('span');
@@ -106,9 +107,10 @@ function describe(n) {
 }
 function summary() {
   if (!word) return describe(zoom);
-  let sum = 0, count = 0; const walk = (n, inside) => { const m = matches(n); if (m) { count++; if (!inside) sum += n.total; } n.kids.forEach(k => walk(k, inside || m)); };
-  walk(zoom, false); info.replaceChildren(); const a = document.createElement('strong'), b = document.createElement('span');
-  a.textContent = count ? `${count} ${count === 1 ? 'block' : 'blocks'} found` : 'Nothing found'; b.textContent = count ? `Together ${time(sum)}, ${share(sum, zoom.total)} of what you see. Press Enter to zoom to the next one.` : 'Try a shorter part of the name.';
+  let sum = 0; const all = found(), walk = n => { if (matches(n)) sum += n.total; else n.kids.forEach(walk); }; walk(zoom);
+  info.replaceChildren(); const a = document.createElement('strong'), b = document.createElement('span');
+  a.textContent = all.length ? `${all.length} ${all.length === 1 ? 'block' : 'blocks'} found` : 'Nothing found';
+  b.textContent = !all.length ? 'Try a shorter part of the name.' : (sum ? `Together ${time(sum)}, ${share(sum, zoom.total)} of what you see. ` : 'None of them is in the part you zoomed into. ') + 'Press Enter to zoom to the next one.';
   info.append(a, b);
 }
 function draw(focus) {
@@ -150,7 +152,7 @@ $('find').addEventListener('input', e => { word = e.target.value.trim().toLowerC
 // Enter goes through all matches of the view, also those too narrow to be drawn
 $('find').addEventListener('keydown', e => {
   if (e.key !== 'Enter' || !word) return;
-  const all = [], walk = n => { if (matches(n)) all.push(n); n.kids.forEach(walk); }; walk(roots[view]);
+  const all = found();
   if (!all.length) return;
   hit = (hit + 1) % all.length; go(all[hit]); describe(all[hit]);
   const c = document.createElement('span'); c.textContent = ` Match ${hit + 1} of ${all.length}.`; info.append(c);
