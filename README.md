@@ -85,8 +85,12 @@ entry that fits no call gives no message yet (#280).
   For a Python file, a file or folder of that name beside it counts too. A scan of the package's
   own folder (`octoscanner scan customlib/`) does not find it under that name.
 - Flows into arguments and user vocab files for C and C++ are not supported yet.
-- A mistake in a file stops the command with exit code 2, before anything is searched. A folder
-  `vocab` in the scanned project counts only if you name it.
+- A folder `vocab` in the scanned project counts only if you name it. A mistake in a file at
+  startup stops the command with exit code 2, before anything is searched.
+- `watch` picks up files added, edited, renamed or removed in any named vocab folder. You can
+  start with an empty folder or one you haven't created yet. If a save breaks the vocab, `watch`
+  reports the error once on stderr and keeps using the last valid set until the files are valid
+  again. For a one-off `scan`, each named folder must contain a vocab file.
 
 ### Methods and returned types
 

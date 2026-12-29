@@ -11,10 +11,19 @@ use std::path::{Path, PathBuf};
 /// The shipped entries, and those of the files in `folders` in place of the shipped ones for the
 /// same functions.
 pub(crate) fn read_vocab_folders(folders: &[PathBuf]) -> Result<Vocabs, String> {
+    read_folders(folders, false)
+}
+
+/// Watch can start before the first file is saved and continue after the last is deleted.
+pub(crate) fn read_watch_vocab_folders(folders: &[PathBuf]) -> Result<Vocabs, String> {
+    read_folders(folders, true)
+}
+
+fn read_folders(folders: &[PathBuf], allow_empty: bool) -> Result<Vocabs, String> {
     // By canonical path and language, so a file that is reached twice is read once.
     let mut files: BTreeMap<(PathBuf, LanguageId), PathBuf> = BTreeMap::new();
     for folder in folders {
-        for (of_file, path) in vocab_files(folder)? {
+        for (of_file, path) in vocab_files(folder, allow_empty)? {
             files.entry(of_file).or_insert(path);
         }
     }
@@ -37,7 +46,13 @@ pub(crate) fn read_vocab_folders(folders: &[PathBuf]) -> Result<Vocabs, String> 
 }
 
 /// The vocab files of one folder by their canonical paths and the languages of their sub-folders.
-fn vocab_files(folder: &Path) -> Result<BTreeMap<(PathBuf, LanguageId), PathBuf>, String> {
+fn vocab_files(
+    folder: &Path,
+    allow_empty: bool,
+) -> Result<BTreeMap<(PathBuf, LanguageId), PathBuf>, String> {
+    if allow_empty && crate::watcher::path_is_missing(folder) {
+        return Ok(BTreeMap::new());
+    }
     let meta = fs::metadata(folder).map_err(|err| {
         format!(
             "failed to access `--vocab` folder `{}`: {err}",
@@ -80,7 +95,7 @@ fn vocab_files(folder: &Path) -> Result<BTreeMap<(PathBuf, LanguageId), PathBuf>
         let of_language = of_language.into_iter();
         files.extend(of_language.map(|(canonical, path)| ((canonical, language), path)));
     }
-    if files.is_empty() {
+    if files.is_empty() && !allow_empty {
         return Err(format!(
             "no vocab file (.yaml/.yml) in `--vocab` folder `{}`",
             folder.display()

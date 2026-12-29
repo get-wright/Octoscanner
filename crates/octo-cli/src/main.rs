@@ -73,7 +73,7 @@ struct ScanArgs {
     #[arg(long = "rules", required = true)]
     rules: Vec<PathBuf>,
     /// Folder with YAML files that say what library functions do, in `python/` and `go/`
-    /// (repeatable). `watch` reads them when it starts.
+    /// (repeatable). `watch` reloads them when they change.
     #[arg(long = "vocab")]
     vocab: Vec<PathBuf>,
     /// Target files or directories to scan (defaults to `.`).

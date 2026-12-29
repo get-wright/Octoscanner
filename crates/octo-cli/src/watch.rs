@@ -13,7 +13,7 @@ use crate::scan::{
     language_for_path, normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots,
     validate_scan_config, warn_of_unused_ignore_files,
 };
-use crate::vocab_folders::read_vocab_folders;
+use crate::vocab_folders::read_watch_vocab_folders;
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher, path_is_missing};
 use globset::GlobSet;
 use ignore::WalkBuilder;
@@ -430,6 +430,7 @@ impl WorkspaceSource for FsWorkspaceSource {
 // =============================================================================
 
 struct WatchClassifier {
+    vocab_dirs: Vec<PathBuf>,
     rule_files: BTreeSet<PathBuf>,
     rule_dirs: Vec<PathBuf>,
     explicit_compile_commands: Option<PathBuf>,
@@ -488,6 +489,12 @@ impl WatchClassifier {
             (parent, name)
         });
         Self {
+            vocab_dirs: config
+                .scan
+                .vocab
+                .iter()
+                .map(|p| crate::watcher::watch_path(p))
+                .collect(),
             rule_files,
             rule_dirs,
             explicit_compile_commands,
@@ -541,6 +548,12 @@ impl WatchClassifier {
         false
     }
 
+    fn is_vocab_path(&self, path: &Path) -> bool {
+        !self.vocab_dirs.is_empty()
+            && is_yaml_file(path)
+            && self.vocab_dirs.iter().any(|dir| path.starts_with(dir))
+    }
+
     fn is_ignore_file(&self, path: &Path) -> bool {
         matches!(
             path.file_name().and_then(|s| s.to_str()),
@@ -564,6 +577,7 @@ impl WatchClassifier {
 
 fn collect_watch_roots(config: &WatchConfig, probe_root: &Path) -> Vec<PathBuf> {
     let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
+    roots.extend(config.scan.vocab.iter().cloned());
     for p in &config.scan.paths {
         roots.insert(p.clone());
     }
@@ -780,6 +794,7 @@ fn exit_after_output_error(err: OutputWriteError) -> ExitCode {
 // =============================================================================
 
 struct PendingBatch {
+    vocab_dirty: bool,
     source_events: Vec<WatchEvent>,
     changed_labels: BTreeSet<String>,
     rules_dirty: bool,
@@ -795,6 +810,7 @@ impl PendingBatch {
             source_events: Vec::new(),
             changed_labels: BTreeSet::new(),
             rules_dirty: false,
+            vocab_dirty: false,
             ignore_dirty: false,
             external_include_dirty: false,
             metadata_paths: BTreeSet::new(),
@@ -805,6 +821,7 @@ impl PendingBatch {
     fn is_empty(&self) -> bool {
         self.source_events.is_empty()
             && !self.rules_dirty
+            && !self.vocab_dirty
             && !self.ignore_dirty
             && !self.external_include_dirty
             && self.metadata_paths.is_empty()
@@ -821,6 +838,7 @@ impl PendingBatch {
         for ev in events {
             match ev {
                 RawWatchEvent::Overflow => {
+                    self.vocab_dirty = !classifier.vocab_dirs.is_empty();
                     self.overflow = true;
                     self.rules_dirty = true;
                     self.ignore_dirty = true;
@@ -848,7 +866,8 @@ impl PendingBatch {
                         continue;
                     }
                     let is_special = |path: &Path| {
-                        classifier.is_rule_path(path)
+                        classifier.is_vocab_path(path)
+                            || classifier.is_rule_path(path)
                             || classifier.is_ignore_file(path)
                             || classifier.is_metadata_file(path)
                             || fs_source
@@ -933,6 +952,10 @@ impl PendingBatch {
     ) {
         if classifier.is_self_output(path) {
             return;
+        }
+        if classifier.is_vocab_path(path) {
+            self.vocab_dirty = true;
+            self.changed_labels.insert("vocab".to_string());
         }
         if classifier.is_rule_path(path) {
             self.rules_dirty = true;
@@ -1020,7 +1043,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         }
     };
 
-    let vocabs = match read_vocab_folders(&config.scan.vocab) {
+    let vocabs = match read_watch_vocab_folders(&config.scan.vocab) {
         Ok(vocabs) => vocabs,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -1076,6 +1099,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         exclude: config.scan.exclude.clone(),
         include_tests: config.scan.include_tests,
         vocabs: Arc::new(vocabs),
+        watch_vocab: !config.scan.vocab.is_empty(),
         strict_complete: config.scan.strict_complete,
         report_lost_taint: config.scan.report_lost_taint,
         jobs: config.scan.jobs,
@@ -1144,6 +1168,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
 
     // Emit initial cycle (cycle 0).
     let mut cycle = 0usize;
+    let mut last_vocab_error = None;
     let init_elapsed = init_start.elapsed();
     let init_changed = vec!["initial scan".to_string()];
     if let Err(err) = emit_cycle_output(
@@ -1299,6 +1324,20 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
                     }
                 }
                 Err(msg) => eprintln!("error: {msg}"),
+            }
+        }
+
+        if batch.vocab_dirty {
+            match read_watch_vocab_folders(&config.scan.vocab) {
+                Ok(vocabs) => {
+                    last_vocab_error = None;
+                    latest_result = Some(engine.apply_vocab_update(vocabs, &fs_source));
+                }
+                Err(msg) if last_vocab_error.as_ref() != Some(&msg) => {
+                    eprintln!("error: {msg}");
+                    last_vocab_error = Some(msg);
+                }
+                Err(_) => {}
             }
         }
 

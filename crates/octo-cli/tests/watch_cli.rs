@@ -2039,3 +2039,151 @@ models:
         watch.expect("the receiver's new type", &cold);
     }
 }
+
+const VOCAB_RULES: &str = r#"rules:
+  - id: flow
+    languages: [python, go]
+    severity: ERROR
+    message: flow
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink($X)
+"#;
+
+#[test]
+fn watch_follows_edits_to_a_vocab_file() {
+    let dir = TempDir::new("vocab_edit");
+    let rules = dir.write("rules.yaml", VOCAB_RULES);
+    let app = dir.write(
+        "src/app.py",
+        "from lib import count\nsink(count(src()))\nsink(src())\n",
+    );
+    let src = app.parent().unwrap();
+    let vocab = dir.path().join("vocab");
+    let args = ["--vocab", vocab.to_str().unwrap(), "--report-lost-taint"];
+    let clean = "version: 1\nmodels:\n  - {package: lib, function: count, flows: []}\n";
+    let file = dir.write("vocab/python/a.yaml", clean);
+    let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
+    assert_eq!(finding_count(&first), 1, "{first}");
+    for (content, expected) in [(clean.replace("count", "other"), 2), (clean.to_owned(), 1)] {
+        fs::write(&file, content).unwrap();
+        let (_, cold) = cold_scan_json(&rules, src, &args);
+        assert_eq!(finding_count(&cold), expected, "{cold}");
+        watch.expect("an edited vocab file", &cold);
+    }
+    dir.write(
+        "replacement/python/a.yaml",
+        &clean.replace("count", "other"),
+    );
+    fs::rename(&vocab, dir.path().join("old")).unwrap();
+    fs::rename(dir.path().join("replacement"), &vocab).unwrap();
+    let (_, replaced) = cold_scan_json(&rules, src, &args);
+    watch.expect("the replaced folder", &replaced);
+    fs::write(file, clean).unwrap();
+    watch.expect("an edit in the replacement folder", &first);
+}
+
+#[test]
+fn watch_follows_a_vocab_folder_that_appears_and_disappears() {
+    for envs in [&[][..], &[("OCTOSCANNER_WATCH_POLL", "1")]] {
+        let dir = TempDir::new("vocab_folder");
+        let rules = dir.write("rules.yaml", VOCAB_RULES);
+        dir.write("src/go.mod", "module example.com/app\n\ngo 1.22\n");
+        let app = dir.write(
+            "src/main.go",
+            "package app\nimport \"lib\"\nfunc main(){sink(lib.Count(src())); sink(src())}\n",
+        );
+        let src = app.parent().unwrap();
+        let vocab = dir.path().join("later/vocab");
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let args = [
+            "--vocab",
+            vocab.to_str().unwrap(),
+            "--vocab",
+            empty.to_str().unwrap(),
+        ];
+        let (watch, first) = Watch::spawn(&rules, src, &args, envs);
+        let (_, no_models) = cold_scan_json(&rules, src, &[]);
+        assert_eq!(first["findings"], no_models["findings"]);
+        for _ in 0..2 {
+            let file = dir.write(
+                "later/vocab/go/a.yaml",
+                "version: 1\nmodels:\n  - {package: lib, function: Count, flows: []}\n",
+            );
+            let (_, cold) = cold_scan_json(&rules, src, &args[..2]);
+            assert_eq!(finding_count(&cold), 1, "{cold}");
+            watch.expect("a new vocab folder", &cold);
+            fs::remove_file(file).unwrap();
+            watch.expect("the last vocab file deleted", &no_models);
+            fs::remove_dir_all(&vocab).unwrap();
+        }
+        let clean = "version: 1\nmodels:\n  - {package: lib, function: Count, flows: []}\n";
+        dir.write("later/vocab/go/a.yaml", clean);
+        let (_, cold) = cold_scan_json(&rules, src, &args[..2]);
+        watch.expect("the folder restored", &cold);
+        dir.write("replacement/go/a.yaml", &clean.replace("Count", "Other"));
+        fs::rename(&vocab, dir.path().join("old")).unwrap();
+        fs::rename(dir.path().join("replacement"), &vocab).unwrap();
+        let (_, replaced) = cold_scan_json(&rules, src, &args[..2]);
+        watch.expect("the replaced folder", &replaced);
+        fs::write(vocab.join("go/a.yaml"), clean).unwrap();
+        watch.expect("an edit in the replacement folder", &cold);
+    }
+}
+
+#[test]
+fn watch_keeps_the_last_good_vocab_until_the_next_valid_save() {
+    let dir = TempDir::new("vocab_recovery");
+    let rules = dir.write("rules.yaml", VOCAB_RULES);
+    let app = dir.write(
+        "src/app.py",
+        "from lib import count\nsink(count(src()))\nsink(src())\n",
+    );
+    let src = app.parent().unwrap();
+    let vocab = dir.path().join("vocab");
+    let args = ["--vocab", vocab.to_str().unwrap(), "--report-lost-taint"];
+    let clean = "version: 1\nmodels:\n  - {package: lib, function: count, flows: []}\n";
+    let file = dir.write("vocab/python/a.yaml", clean);
+    let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
+    let renamed = file.with_file_name("b.yml");
+    fs::rename(&file, &renamed).unwrap();
+    let next = recv_line_timeout(&watch.stdout, Duration::from_secs(8), "renamed vocab");
+    let report: Value = serde_json::from_str(&next).unwrap();
+    assert_eq!(report["findings"], first["findings"]);
+    assert_eq!(report["completeness"], first["completeness"]);
+
+    fs::write(
+        &renamed,
+        "version: 1\nmodels:\n  - {package: lib, function: count}\n",
+    )
+    .unwrap();
+    let error = wait_for_stderr_contains(
+        &watch.stderr,
+        "b.yml:3:5: missing `flows`",
+        Duration::from_secs(8),
+    );
+    assert!(error.contains(renamed.to_str().unwrap()), "{error}");
+    dir.write("vocab/python/c.yaml", "version: 1\nmodels: []\n");
+    // A project directory move asks the watcher to reconcile all inputs.
+    dir.write("fresh/helper.py", "sink(src())\n");
+    fs::rename(dir.path().join("fresh"), src.join("pkg")).unwrap();
+    let backup = dir.write("backup/python/a.yaml", clean);
+    let folders = [
+        "--vocab",
+        backup.parent().unwrap().parent().unwrap().to_str().unwrap(),
+        "--report-lost-taint",
+    ];
+    let (_, last_good) = cold_scan_json(&rules, src, &folders);
+    watch.expect("source edits using the last good vocab", &last_good);
+    fs::write(&renamed, clean.replace("count", "other")).unwrap();
+    let (_, cold) = cold_scan_json(&rules, src, &args);
+    watch.expect("the corrected vocab", &cold);
+    let errors: Vec<_> = watch.stderr.try_iter().collect();
+    assert!(
+        errors.iter().all(|s| !s.contains("missing `flows`")),
+        "{errors:?}"
+    );
+}
