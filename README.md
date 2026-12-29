@@ -64,8 +64,7 @@ An entry holds for every rule, however the function is imported: `import customl
 imported that way. Not followed yet: a module of your project that passes the function on. After
 `from customlib import count` in `util.py`, the entry does not count for `from util import count`.
 In Go, a package whose name is not what its path ends in (leaving out a version, `go-` and `-go`) is
-found only under an alias, and a generic call such as `customlib.Count[int](x)` gets no entry. An
-entry that fits no call gives no message yet (#280).
+found only under an alias, and a generic call such as `customlib.Count[int](x)` gets no entry.
 
 - An entry describes the result and can also describe writes to the receiver of a method.
   Without a receiver write, the scanner still guesses what the function writes to its arguments.
@@ -80,13 +79,33 @@ entry that fits no call gives no message yet (#280).
 - A keyword argument counts for `arg1..`, and for `arg1` if the call passes no second argument by
   position. With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts
   for the positions after it too.
-- If the module or Go package of an entry is in the scan, the entry does not count: its source says
-  what it does. "In the scan" means files that are scanned, so a copy in `vendor/` does not count.
-  For a Python file, a file or folder of that name beside it counts too. A scan of the package's
-  own folder (`octoscanner scan customlib/`) does not find it under that name.
 - Flows into arguments and user vocab files for C and C++ are not supported yet.
 - A mistake in a file stops the command with exit code 2, before anything is searched. A folder
   `vocab` in the scanned project counts only if you name it.
+
+### Which entry counts
+
+A user entry replaces the entire shipped entry for that function. Two user entries for the same
+function in one language are an error. The message names both places and the command exits with
+code 2, regardless of the order of the folders.
+
+The scanner uses source in the scan ahead of a user entry and warns when it does so. A scanned
+module or Go package of the same name is enough. A copy excluded from the scan, such as one in
+`vendor/`, does not count. In Python a file or folder of that name beside the caller also counts.
+Scanning the package's own folder (`octoscanner scan customlib/`) does not find it under that name.
+
+To describe calls to a function even when its source is in the scan, add `override: true` to
+that entry. Findings inside the function are still reported.
+
+```yaml
+version: 1
+models:
+  - {package: customlib, function: count, override: true, flows: []}
+```
+
+With a user vocab, the report counts unused entries. Pass `--list-unused-vocab` to see which
+ones, with the YAML file and line. JSON gives the count in `vocab.unused_count` and the optional
+list in `vocab.unused`. Text and SARIF show notes. Unused entries do not change the exit code.
 
 ### Methods and returned types
 

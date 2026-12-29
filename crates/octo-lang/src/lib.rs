@@ -94,7 +94,7 @@ pub use index::{
 };
 pub use names::{
     FollowedFile, FollowedImports, ImportFacts, ImportTargets, Meanings, RulesThatTell,
-    follow_imports,
+    ScannedPackages, follow_imports,
 };
 pub use nesting::InnerCall;
 pub use python_index::{

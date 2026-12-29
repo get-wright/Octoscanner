@@ -5,6 +5,7 @@
 use crate::{CallInstr, CallTarget, FunctionCfg, without_std_prefix};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 /// Where data is taken from or written to in a call.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -66,9 +67,17 @@ pub struct Fill {
     pub write: Write,
 }
 
+/// Where a user describes a function and whether the entry takes precedence over its source.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct UserEntry {
+    pub location: crate::YamlLocation,
+    pub overrides: bool,
+}
+
 /// What a vocab says about one function.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LibraryModel {
+    pub user: Option<Arc<UserEntry>>,
     /// How many arguments a call of it can have, as one or several ranges. Empty: any number.
     pub arguments: Vec<RangeInclusive<usize>>,
     /// All that it does with the data it is given. `None` if the function is known and what it
@@ -83,6 +92,10 @@ pub struct LibraryModel {
 }
 
 impl LibraryModel {
+    pub fn overrides(&self) -> bool {
+        self.user.as_ref().is_some_and(|entry| entry.overrides)
+    }
+
     /// Whether a call passes more arguments than the function can have. `written` counts the
     /// arguments of the call, of which `packs` are `xs...`: each passes any number, also none.
     pub fn passes_more(&self, written: usize, packs: usize) -> bool {
@@ -153,13 +166,30 @@ impl LibraryModel {
     }
 }
 
-/// The packages which must be outside the project for a call to be explained by the vocab.
+/// The entry that could describe a call, and the packages that might take precedence over it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LibraryPackages(Vec<Box<str>>);
+pub struct LibraryPackages {
+    packages: Vec<Box<str>>,
+    pub user: Option<Arc<UserEntry>>,
+    explains: bool,
+}
 
 impl LibraryPackages {
     pub fn all_external(&self, own: &crate::OwnPackages, file: crate::FileId) -> bool {
-        self.0.iter().all(|p| !own.holds(p, file))
+        self.explains && self.shadowed_by(own, file).is_none()
+    }
+
+    pub fn shadowed_by<'a>(
+        &self,
+        own: &'a crate::OwnPackages,
+        file: crate::FileId,
+    ) -> Option<&'a str> {
+        self.packages.iter().find_map(|p| own.source(p, file))
+    }
+
+    pub fn overrides(&self, own: &crate::OwnPackages, file: crate::FileId) -> bool {
+        self.user.as_ref().is_some_and(|entry| entry.overrides)
+            && self.shadowed_by(own, file).is_none()
     }
 }
 
@@ -200,6 +230,25 @@ impl Vocab {
         self.packages.keys().map(String::as_str)
     }
 
+    pub fn user_entries(&self) -> impl Iterator<Item = (&str, &str, &UserEntry)> {
+        self.packages.iter().flat_map(|(package, entries)| {
+            entries.iter().filter_map(|(name, model)| {
+                Some((package.as_str(), name.as_str(), model.user.as_deref()?))
+            })
+        })
+    }
+
+    /// An override replaces this function's source, but cannot justify a receiver type inferred
+    /// from a separate factory whose description the project shadows.
+    pub fn required_packages<'a>(
+        cfg: &'a FunctionCfg,
+        call: &'a CallInstr,
+        model: &LibraryModel,
+    ) -> impl Iterator<Item = &'a str> {
+        cfg.library_packages(call)
+            .skip(usize::from(model.overrides()))
+    }
+
     /// The entry that says what `call` of `cfg` does, found by the full name of what it calls. It
     /// is surely meant, so it counts whatever it says, unless its flows are unknown.
     pub fn of_full_name(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<&LibraryModel> {
@@ -224,9 +273,16 @@ impl Vocab {
         call: &CallInstr,
     ) -> Option<Box<LibraryPackages>> {
         let model = self.of_full_name(cfg, call)?;
-        model.explains(cfg, call).then(|| {
-            let packages = cfg.library_packages(call).map(Box::from).collect();
-            Box::new(LibraryPackages(packages))
+        let explains = model.explains(cfg, call);
+        (explains || model.user.is_some()).then(|| {
+            let packages = Self::required_packages(cfg, call, model)
+                .map(Box::from)
+                .collect();
+            Box::new(LibraryPackages {
+                packages,
+                user: model.user.clone(),
+                explains,
+            })
         })
     }
 

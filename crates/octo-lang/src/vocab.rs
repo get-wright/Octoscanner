@@ -1,12 +1,13 @@
 //! Reads vocab files, which say what library functions do (ADR 0006), and holds those that are
 //! built in. A file of a user can say less than a shipped one: see [`Author::User`].
 
+use octo_core::library::UserEntry;
 use octo_core::yaml::{SourceIndex, as_str};
 use octo_core::{Fill, Flow, LanguageId, LibraryModel, Place, Vocab, Write, YamlLocation};
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 use saphyr_parser::Marker;
 use std::ops::RangeInclusive;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use thiserror::Error;
 
 /// The format of the files that are read.
@@ -198,6 +199,7 @@ impl Reader<'_> {
             "type",
             "function",
             "returns",
+            "override",
             "arguments",
             "unknown_receiver",
             "flows",
@@ -216,6 +218,7 @@ impl Reader<'_> {
             of_type,
             function,
             returns,
+            overrides,
             arguments,
             unknown_receiver,
             flows_at,
@@ -231,7 +234,20 @@ impl Reader<'_> {
         let arguments = arguments.map(|node| self.arguments(node));
         let fills = fills_at.map(|node| self.fills(node));
         let returns = returns.map(|node| self.returned_type(node, package));
+        let overrides = match overrides {
+            None => false,
+            Some(node) => match node.data {
+                YamlData::Value(Scalar::Boolean(value)) => value,
+                _ => return Err(self.error(node, "`override` must be true or false")),
+            },
+        };
         let mut model = LibraryModel {
+            user: self.is_user().then(|| {
+                Arc::new(UserEntry {
+                    location: self.index.location_from_span(function.span),
+                    overrides,
+                })
+            }),
             arguments: arguments.transpose()?.unwrap_or_default(),
             flows: self.flows(flows_at)?,
             fills: fills.transpose()?.unwrap_or_default(),
@@ -247,8 +263,13 @@ impl Reader<'_> {
                 }
                 let method = format!("{type_name}.{name}");
                 if !vocab.add_in_package(package, &method, model) {
-                    let message = format!("the method `{package}.{method}` has an entry already");
-                    return Err(self.error(function, message));
+                    let earlier = vocab.in_package(package, &method);
+                    return Err(self.duplicate(
+                        function,
+                        "method",
+                        &format!("{package}.{method}"),
+                        earlier,
+                    ));
                 }
                 Ok(())
             }
@@ -344,10 +365,24 @@ impl Reader<'_> {
             None => (vocab.add_function(name, model), name.to_string()),
         };
         if !is_new {
-            let message = format!("the function `{full_name}` has an entry already");
-            return Err(self.error(function, message));
+            let earlier = package.and_then(|package| vocab.in_package(package, name));
+            return Err(self.duplicate(function, "function", &full_name, earlier));
         }
         Ok(())
+    }
+
+    fn duplicate(
+        &self,
+        function: &MarkedYaml<'_>,
+        kind: &str,
+        full_name: &str,
+        earlier: Option<&LibraryModel>,
+    ) -> VocabError {
+        let mut message = format!("the {kind} `{full_name}` has an entry already");
+        if let Some(entry) = earlier.and_then(|model| model.user.as_ref()) {
+            message.push_str(&format!(" at {}", entry.location));
+        }
+        self.error(function, message)
     }
 
     /// Checks the keys that say what a method is one of. Only the name of the method is looked

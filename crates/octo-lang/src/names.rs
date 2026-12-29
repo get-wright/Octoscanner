@@ -260,12 +260,20 @@ pub type RulesThatTell<'a> = dyn Fn(LanguageId, &BTreeSet<&str>) -> Vec<RuleId> 
 /// What following the imports of a project's files into its other files gives.
 #[derive(Debug, Default)]
 pub struct FollowedImports {
+    /// Source available to vocab entries, even in a scan without taint rules.
+    pub packages: ScannedPackages,
     /// The files in which some rule can tell the difference.
     pub files: FxHashMap<FileId, FollowedFile>,
     /// Files with an import that leads to more names than are followed.
     pub exceeded: BTreeSet<FileId>,
     /// Paths of files that are not scanned and whose coming or going may change all this.
     pub asked: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct ScannedPackages {
+    pub python: Arc<octo_core::OwnPackages>,
+    pub go_dirs: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -324,12 +332,25 @@ pub fn follow_imports<'a>(
             followed.files.insert(file, found.file);
         }
     };
-    follow_python(&python_files, python, &mut probe, rules_that_tell, pool)
-        .into_iter()
-        .for_each(&mut add);
-    follow_go(&go_files, go, &mut probe, rules_that_tell)
-        .into_iter()
-        .for_each(&mut add);
+    follow_python(
+        &python_files,
+        python,
+        &mut probe,
+        rules_that_tell,
+        pool,
+        &mut followed.packages.python,
+    )
+    .into_iter()
+    .for_each(&mut add);
+    follow_go(
+        &go_files,
+        go,
+        &mut probe,
+        rules_that_tell,
+        &mut followed.packages.go_dirs,
+    )
+    .into_iter()
+    .for_each(&mut add);
     followed.asked = probe.asked;
     followed
 }
@@ -379,6 +400,7 @@ fn follow_go(
     metadata: &GoWorkspaceMetadata,
     probe: &mut dyn PathExistenceProbe,
     rules_that_tell: &RulesThatTell<'_>,
+    scanned_dirs: &mut BTreeSet<String>,
 ) -> Vec<(FileId, Following)> {
     let dir_of = |rel_path: &'_ str| rel_path.rfind('/').unwrap_or(0);
     let mut packages: BTreeMap<String, &str> = BTreeMap::new();
@@ -406,7 +428,9 @@ fn follow_go(
         }
         (file, found.finish(LanguageId::Go, rules_that_tell))
     };
-    files.iter().map(follow).collect()
+    let results = files.iter().map(follow).collect();
+    *scanned_dirs = dirs;
+    results
 }
 
 fn follow_python(
@@ -415,6 +439,7 @@ fn follow_python(
     probe: &mut dyn PathExistenceProbe,
     rules_that_tell: &RulesThatTell<'_>,
     pool: Option<&rayon::ThreadPool>,
+    scanned: &mut Arc<octo_core::OwnPackages>,
 ) -> Vec<(FileId, Following)> {
     let by_path = files
         .iter()
@@ -430,6 +455,7 @@ fn follow_python(
             .map(|&(_, file, imports)| (file, &*imports.exports))
             .collect(),
     };
+    *scanned = project.modules.own.clone();
     let follow = |&(_, file, imports): &(&str, FileId, &PythonImports)| {
         let found = project.follow_file(file, imports);
         (file, found.finish(LanguageId::Python, rules_that_tell))

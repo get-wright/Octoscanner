@@ -49,7 +49,10 @@ EOF
 "$scanner" scan --rules rules/ --vocab vocab .
 ```
 
-An entry is about the result. What the function writes into its arguments is still guessed.
+With this entry the scanner still guesses what the function writes into its arguments.
+Source in the scan takes precedence unless an entry has `override: true`. Check the warnings
+and use `--list-unused-vocab` to see which entries did not apply. Unused entries do not change
+the exit code. Duplicate user entries for the same function in one language cause exit 2.
 
 [The README](../README.md#library-functions) has the format. A change that can edit the folder can
 hide its own finding with it, so review changes to it as you review changes to the rules.

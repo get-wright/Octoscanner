@@ -2,11 +2,162 @@
 //! describes library functions (ADR 0006).
 
 use crate::watch::{collect_yaml_files, is_yaml_file, sorted_entries};
-use octo_core::{LanguageId, Vocab};
+use octo_core::library::LibraryPackages;
+use octo_core::{CallSiteKey, LanguageId, ProgramModel, UnusedVocabEntry, Vocab, VocabReport};
 use octo_lang::vocab::{self, Author, Vocabs};
-use std::collections::BTreeMap;
+use octo_lang::{FileIndexSummary, GoFileIndexSummary, GoWorkspaceMetadata, ScannedPackages};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Use the indexed calls, even for functions the solver can skip for every rule. This also
+/// works with two-pass scans where the original CFGs have already been dropped.
+pub(crate) struct VocabUsage<'a> {
+    packages: &'a ScannedPackages,
+    report: VocabReport,
+    has_entries: bool,
+}
+
+impl VocabUsage<'_> {
+    pub fn new(packages: &ScannedPackages, list: bool) -> VocabUsage<'_> {
+        VocabUsage {
+            packages,
+            report: VocabReport {
+                unused_count: 0,
+                unused: list.then(Vec::new),
+            },
+            has_entries: false,
+        }
+    }
+
+    pub fn python<'a>(
+        &mut self,
+        vocab: &Vocab,
+        model: &ProgramModel,
+        files: impl Iterator<Item = &'a FileIndexSummary>,
+    ) {
+        let calls = files.flat_map(|file| {
+            file.funcs.iter().flat_map(move |func| {
+                func.calls.iter().filter_map(move |call| {
+                    let key = CallSiteKey::new(file.file_id, func.callable, call.instr);
+                    Some((key, call.explained_by.as_deref()?))
+                })
+            })
+        });
+        let packages = self.packages;
+        self.collect(LanguageId::Python, vocab, model, calls, |name| {
+            packages.python.named_source(name).map(str::to_owned)
+        });
+    }
+
+    pub fn go<'a>(
+        &mut self,
+        vocab: &Vocab,
+        model: &ProgramModel,
+        metadata: &GoWorkspaceMetadata,
+        files: impl Iterator<Item = &'a GoFileIndexSummary>,
+    ) {
+        let calls = files
+            .filter(|file| file.build_eval.active)
+            .flat_map(|file| {
+                file.funcs.iter().flat_map(move |func| {
+                    func.calls.iter().filter_map(move |call| {
+                        let key = CallSiteKey::new(file.file_id, func.callable, call.instr);
+                        Some((key, call.explained_by.as_deref()?))
+                    })
+                })
+            });
+        let packages = self.packages;
+        self.collect(LanguageId::Go, vocab, model, calls, |name| {
+            let dir = metadata.package_dir(name)?;
+            if !packages.go_dirs.contains(&dir) {
+                return None;
+            }
+            Some(if dir.is_empty() { ".".to_owned() } else { dir })
+        });
+    }
+
+    fn collect<'a>(
+        &mut self,
+        language: LanguageId,
+        vocab: &Vocab,
+        model: &ProgramModel,
+        calls: impl Iterator<Item = (CallSiteKey, &'a LibraryPackages)>,
+        named_source: impl Fn(&str) -> Option<String>,
+    ) {
+        if vocab.user_entries().next().is_none() {
+            return;
+        }
+        self.has_entries = true;
+        let mut used = HashSet::new();
+        let mut shadowed = HashMap::new();
+        for (key, packages) in calls {
+            let Some(user) = packages.user.as_deref() else {
+                continue;
+            };
+            let source = packages.shadowed_by(&model.own_packages, key.file);
+            if let Some(path) = source {
+                // File IDs can depend on edit order in watch. Keep the same path as a cold scan.
+                let first = shadowed.entry(user).or_insert(path);
+                *first = (*first).min(path);
+            } else if model.call_graph.site(&key).is_none_or(|site| {
+                site.resolution.is_overridden() || site.resolution.targets().is_empty()
+            }) {
+                used.insert(user);
+            }
+        }
+        let mut warnings = Vec::new();
+        for (package, name, entry) in vocab.user_entries() {
+            let source = shadowed.get(entry).copied().map(str::to_owned).or_else(|| {
+                if entry.overrides {
+                    return None;
+                }
+                model
+                    .own_packages
+                    .named_source(package)
+                    .map(str::to_owned)
+                    .or_else(|| named_source(package))
+            });
+            if let Some(path) = &source {
+                warnings.push((package, name, &entry.location, path.clone()));
+            }
+            if used.contains(entry) {
+                continue;
+            }
+            self.report.unused_count += 1;
+            let Some(unused) = &mut self.report.unused else {
+                continue;
+            };
+            unused.push(UnusedVocabEntry {
+                language: language.to_string(),
+                function: format!("{package}.{name}"),
+                file: entry.location.file.clone(),
+                line: entry.location.line,
+                shadowed_by: source,
+            });
+        }
+        warnings.sort_by_key(|(package, name, ..)| (*package, *name));
+        for (package, name, location, path) in warnings {
+            eprintln!(
+                "warning: {location}: source in `{path}` takes precedence over the {language} vocab entry for `{package}.{name}`"
+            );
+        }
+    }
+
+    pub fn report(mut self) -> Option<VocabReport> {
+        if let Some(unused) = &mut self.report.unused {
+            unused.sort_by(|a, b| {
+                (&a.language, &a.function, &a.file, a.line).cmp(&(
+                    &b.language,
+                    &b.function,
+                    &b.file,
+                    b.line,
+                ))
+            });
+        }
+        self.has_entries.then_some(self.report)
+    }
+}
 
 /// The shipped entries, and those of the files in `folders` in place of the shipped ones for the
 /// same functions.

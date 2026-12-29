@@ -70,6 +70,7 @@ models:
     .unwrap();
     let flow = |from, to, write| Flow { from, to, write };
     let sprintf = LibraryModel {
+        user: None,
         returns: None,
         arguments: std::iter::once(2..=usize::MAX).collect(),
         flows: Some(vec![

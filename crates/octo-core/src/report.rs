@@ -194,6 +194,22 @@ fn notes(report: &ScanReport) -> Vec<(&'static str, String)> {
     if let Some(skipped) = &report.completeness.lost_taint_not_checked {
         notes.push(("LOST_TAINT_NOT_CHECKED", lost_taint_note(&skipped.flag)));
     }
+    if let Some(vocab) = &report.vocab {
+        notes.push((
+            "UNUSED_VOCAB_SUMMARY",
+            format!("Unused vocab entries: {}", vocab.unused_count),
+        ));
+        for entry in vocab.unused.iter().flatten() {
+            let mut text = format!(
+                "{}:{} — unused {} entry `{}`",
+                entry.file, entry.line, entry.language, entry.function
+            );
+            if let Some(path) = &entry.shadowed_by {
+                text.push_str(&format!(" (the scan includes `{path}`)"));
+            }
+            notes.push(("UNUSED_VOCAB_ENTRY", text));
+        }
+    }
     notes
 }
 
@@ -220,6 +236,26 @@ pub struct ReportHeader {
     pub rules: Vec<RuleDescriptor>,
 }
 
+/// A user entry which did not describe any call in this scan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct UnusedVocabEntry {
+    pub language: String,
+    pub function: String,
+    pub file: String,
+    pub line: usize,
+    /// The source in the scan that took precedence, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
+}
+
+/// Unused entries are information about a shared vocab, independent of completeness.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VocabReport {
+    pub unused_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unused: Option<Vec<UnusedVocabEntry>>,
+}
+
 /// Deterministic, worker-count-independent scan report.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScanReport {
@@ -227,6 +263,8 @@ pub struct ScanReport {
     pub header: ReportHeader,
     pub findings: Vec<Finding>,
     pub completeness: CompletenessReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vocab: Option<VocabReport>,
 }
 
 /// Up to this many steps, comparing a new one with each is cheaper than an index.
@@ -527,6 +565,7 @@ pub fn build_scan_report(
         schema_version: JSON_SCHEMA_VERSION.to_string(),
         header,
         findings,
+        vocab: None,
         completeness: CompletenessReport {
             complete,
             has_degradation,

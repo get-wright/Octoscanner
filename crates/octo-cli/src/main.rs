@@ -76,6 +76,9 @@ struct ScanArgs {
     /// (repeatable). `watch` reads them when it starts.
     #[arg(long = "vocab")]
     vocab: Vec<PathBuf>,
+    /// List unused user vocab entries with their file and line in the report.
+    #[arg(long)]
+    list_unused_vocab: bool,
     /// Target files or directories to scan (defaults to `.`).
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
@@ -169,9 +172,14 @@ struct ScanArgs {
 fn build_scan_config(args: ScanArgs) -> (Vec<PathBuf>, ScanConfig) {
     let default_jobs = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let rules = args.rules;
+    // Keep duplicate diagnostics stable when several paths name the same file.
+    let mut vocab = args.vocab;
+    vocab.sort();
+    vocab.dedup();
     let config = ScanConfig {
         paths: args.paths,
-        vocab: args.vocab,
+        vocab,
+        list_unused_vocab: args.list_unused_vocab,
         format: args.format,
         output: args.output,
         jobs: args.jobs.unwrap_or(default_jobs),

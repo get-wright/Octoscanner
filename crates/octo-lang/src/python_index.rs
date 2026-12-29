@@ -1792,7 +1792,16 @@ fn resolve_file_calls_with_resolver(
             if let Some(theirs) = overrides(&call_ctx, call, resolver) {
                 resolved = add_targets(&call_ctx, call, resolved, theirs, resolver);
             }
-            let (resolution, self_args) = resolved;
+            let (mut resolution, self_args) = resolved;
+            if call
+                .explained_by
+                .as_ref()
+                .is_some_and(|entry| entry.overrides(&resolver.modules.own, s.file_id))
+            {
+                let code = IncompleteCode::DynamicDispatchOrReflection;
+                report(call, code, resolver);
+                resolution = resolution.with_override(code);
+            }
             out_sites.push((
                 site_key,
                 CallSiteMeta {
@@ -2635,7 +2644,10 @@ fn report(call: &PyCallHint, code: IncompleteCode, resolver: &mut PyResolver<'_>
     let own = &resolver.modules.own;
     let explained = call.explained_by.as_deref();
     let is_explained = explained.is_some_and(|package| package.all_external(own, call.origin.file));
-    if is_explained && code != IncompleteCode::PolymorphicTargetBudgetExceeded {
+    let overridden = explained.is_some_and(|package| package.overrides(own, call.origin.file));
+    if code != IncompleteCode::PolymorphicTargetBudgetExceeded
+        && (is_explained || (overridden && code != IncompleteCode::DynamicDispatchOrReflection))
+    {
         return;
     }
     let site = IncompleteSiteKey::new(call.origin.file, call.origin.range, code, None);

@@ -52,6 +52,7 @@ fn run_json_reporting(
     let cfg = ScanConfig {
         paths: vec![root.to_path_buf()],
         vocab: Vec::new(),
+        list_unused_vocab: false,
         format: OutputFormat::Json,
         output: Some(out_path.clone()),
         jobs,
