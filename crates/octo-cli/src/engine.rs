@@ -803,6 +803,7 @@ pub struct WorkspaceEngine {
     python_index_state: Option<PythonIndexState>,
     /// Files whose coming or going may change where imports lead.
     asked_for_imports: BTreeSet<String>,
+    scanned_packages: octo_lang::ScannedPackages,
     go_metadata: GoWorkspaceMetadata,
     go_metadata_errors: Vec<(PathBuf, String)>,
     go_metadata_dirty: bool,
@@ -885,6 +886,7 @@ impl WorkspaceEngine {
             program_model: ProgramModel::default(),
             python_index_state: None,
             asked_for_imports: BTreeSet::new(),
+            scanned_packages: octo_lang::ScannedPackages::default(),
             go_metadata: GoWorkspaceMetadata::default(),
             go_metadata_errors: Vec::new(),
             go_metadata_dirty: true,
@@ -3520,6 +3522,7 @@ impl WorkspaceEngine {
             self.pool.as_ref(),
         );
         self.asked_for_imports = std::mem::take(&mut project.asked);
+        self.scanned_packages = project.packages;
 
         let mut changed: Vec<(FileId, BTreeSet<String>)> = Vec::new();
         for (&fid, rec) in &mut self.files {
@@ -4474,27 +4477,27 @@ impl WorkspaceEngine {
         report
             .completeness
             .note_lost_taint_skipped(python_skipped || !self.lost_taint_skipped.is_empty());
-        let mut vocab_usage = crate::vocab_folders::VocabUsage::default();
+        let mut vocab_usage = crate::vocab_folders::VocabUsage::new(
+            &self.scanned_packages,
+            self.config.list_unused_vocab,
+        );
+        let has_taint = rule_meta.iter().any(|rule| rule.mode == RuleMode::Taint);
         vocab_usage.python(
             &self.config.vocabs.python,
             &self.program_model,
             self.files
                 .values()
-                .filter_map(|file| file.py_summary.as_ref()),
+                .filter_map(|file| file.py_summary.as_ref().filter(|_| has_taint)),
         );
         vocab_usage.go(
             &self.config.vocabs.go,
             &self.go_program_model,
+            &self.go_metadata,
             self.files
                 .values()
-                .filter_map(|file| file.go_summary.as_ref()),
+                .filter_map(|file| file.go_summary.as_ref().filter(|_| has_taint)),
         );
-        if let Some(unused) = vocab_usage.unused() {
-            report.vocab = Some(octo_core::VocabReport::new(
-                unused,
-                self.config.list_unused_vocab,
-            ));
-        }
+        report.vocab = vocab_usage.report();
         let exit_code = classify_exit_code(&report, self.config.strict_complete);
 
         let (hits, misses, evictions) = self.artifacts.drain_stats();

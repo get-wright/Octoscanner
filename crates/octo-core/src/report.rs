@@ -256,15 +256,6 @@ pub struct VocabReport {
     pub unused: Option<Vec<UnusedVocabEntry>>,
 }
 
-impl VocabReport {
-    pub fn new(unused: Vec<UnusedVocabEntry>, list: bool) -> Self {
-        Self {
-            unused_count: unused.len(),
-            unused: list.then_some(unused),
-        }
-    }
-}
-
 /// Deterministic, worker-count-independent scan report.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScanReport {

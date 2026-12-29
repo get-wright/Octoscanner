@@ -2268,6 +2268,7 @@ enum CallResolutionKeys {
     PolymorphicMayTaint(Vec<(FileId, CallableId)>),
     FireAndForget(Vec<(FileId, CallableId)>),
     Guessed(Vec<(FileId, CallableId)>, bool),
+    Overridden(Vec<(FileId, CallableId)>, IncompleteCode),
     Unresolved(IncompleteCode),
 }
 
@@ -2508,6 +2509,13 @@ fn translate_call_resolution(
                 .filter_map(|fid| cur_keys.get(fid).copied())
                 .collect(),
             *certain,
+        ),
+        CallResolution::Overridden { targets, code } => CallResolutionKeys::Overridden(
+            targets
+                .iter()
+                .filter_map(|fid| cur_keys.get(fid).copied())
+                .collect(),
+            *code,
         ),
         CallResolution::Unresolved(code) => CallResolutionKeys::Unresolved(*code),
     }
@@ -4964,6 +4972,14 @@ impl<'a> InterprocTransferCtx<'a> {
                                 captured: captured.collect(),
                             };
                             let ttd = self.trace_data_map.get(&target_fid);
+                            if site_meta.resolution.is_overridden() {
+                                passed_on.push(Passed {
+                                    actuals,
+                                    summary: tsum,
+                                    traces: ttd,
+                                });
+                                continue;
+                            }
                             let mut target_ret = SymShape::bot();
 
                             // What the body gives to unknown code, and arguments that match no
@@ -5234,26 +5250,32 @@ impl<'a> InterprocTransferCtx<'a> {
                         // 4. param -> sink
                         self.pass_to_sinks(&passed_on, &call_step)?;
 
-                        joined_ret.join(&kept, self.max_shape_depth, self.depth_exceeded);
-                        if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
-                            let function = env.value(VarBase::Local(var));
-                            let returned = function.read_shape(
-                                &[result()],
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                            joined_ret.join(&returned, self.max_shape_depth, self.depth_exceeded);
-                        }
-                        if matches!(callee, CallTarget::Inner { .. }) {
-                            joined_ret = SymShape::function(joined_ret);
-                        }
-                        if site_meta.resolution.may_be_external() {
-                            guessed_ret = Some(joined_ret);
-                        } else {
-                            if let Some(d) = dst {
-                                self.write_to(d, joined_ret, env);
+                        if !site_meta.resolution.is_overridden() {
+                            joined_ret.join(&kept, self.max_shape_depth, self.depth_exceeded);
+                            if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
+                                let function = env.value(VarBase::Local(var));
+                                let returned = function.read_shape(
+                                    &[result()],
+                                    self.max_shape_depth,
+                                    self.depth_exceeded,
+                                );
+                                joined_ret.join(
+                                    &returned,
+                                    self.max_shape_depth,
+                                    self.depth_exceeded,
+                                );
                             }
-                            return ControlFlow::Continue(());
+                            if matches!(callee, CallTarget::Inner { .. }) {
+                                joined_ret = SymShape::function(joined_ret);
+                            }
+                            if site_meta.resolution.may_be_external() {
+                                guessed_ret = Some(joined_ret);
+                            } else {
+                                if let Some(d) = dst {
+                                    self.write_to(d, joined_ret, env);
+                                }
+                                return ControlFlow::Continue(());
+                            }
                         }
                     }
                 }

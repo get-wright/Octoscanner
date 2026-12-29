@@ -2006,6 +2006,53 @@ fn watch_equals_a_scan_after_the_module_of_a_vocab_entry_comes_or_goes() {
 }
 
 #[test]
+fn watch_counts_unused_vocab_after_the_last_taint_rule_is_removed() {
+    let dir = TempDir::new("vocab_rules");
+    let search = "rules:
+  - id: search
+    languages: [python, go]
+    severity: ERROR
+    message: search
+    pattern: sink($X)
+";
+    let rules = dir.write(
+        "rules.yaml",
+        &format!(
+            "{search}  - id: flow
+    languages: [python, go]
+    severity: ERROR
+    message: flow
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink($X)
+"
+        ),
+    );
+    for language in ["python", "go"] {
+        dir.write(
+            &format!("vocab/{language}/a.yaml"),
+            "version: 1\nmodels:\n  - {package: lib, function: Count, flows: []}\n",
+        );
+    }
+    dir.write("src/app.py", "import lib\nsink(lib.Count(src()))\n");
+    dir.write(
+        "src/app.go",
+        "package app\nimport \"lib\"\nfunc f() { sink(lib.Count(src())) }\n",
+    );
+    let src = dir.path().join("src");
+    let vocab = dir.path().join("vocab");
+    let args = ["--vocab", vocab.to_str().unwrap(), "--list-unused-vocab"];
+    let (watch, first) = Watch::spawn(&rules, &src, &args, &[]);
+    assert_eq!(first["vocab"]["unused_count"], 0);
+    fs::write(&rules, search).unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &args);
+    assert_eq!(cold["vocab"]["unused_count"], 2);
+    watch.expect("after removing the last taint rule", &cold);
+}
+
+#[test]
 fn watch_rechecks_library_methods_when_the_receiver_changes_type() {
     let dir = TempDir::new("vocab_method");
     let rules = dir.write(

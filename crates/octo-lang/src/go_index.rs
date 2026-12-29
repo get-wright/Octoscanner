@@ -574,6 +574,17 @@ pub struct GoWorkspaceMetadata {
 }
 
 impl GoWorkspaceMetadata {
+    /// A package's own module path, even if no file imports it. This is only for reporting
+    /// source shadowing: an actual import also depends on the importing file and replacements.
+    pub fn package_dir(&self, path: &str) -> Option<String> {
+        let (module, suffix) = match_best_module(self.modules.iter(), path)?;
+        let dir = join_and_normalize_dir(&module.dir, suffix);
+        let nested = self
+            .modules
+            .iter()
+            .any(|other| other.dir.len() > module.dir.len() && is_in_dir(&dir, &other.dir));
+        (!nested).then_some(dir)
+    }
     pub fn has_any(&self) -> bool {
         !self.modules.is_empty() || !self.workspaces.is_empty()
     }
@@ -2332,28 +2343,22 @@ pub fn build_go_program_model_from_summaries(
                 continue;
             };
 
-            // An override has no project targets. Keep the normal external-call
-            // diagnostics for effects the entry does not describe.
-            let (raw_resolution, receiver_binds_self, diag) = if call
+            let (raw_resolution, receiver_binds_self, diag) =
+                resolver.resolve_call(s, f, &env, &var_types, call, full_name);
+            let overridden = call
                 .explained_by
                 .as_ref()
                 .is_some_and(|entry| entry.overrides(&model.own_packages, s.file_id))
-            {
-                (
-                    CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                    false,
-                    None,
-                )
-            } else {
-                resolver.resolve_call(s, f, &env, &var_types, call, full_name)
-            };
+                && !resolver.same_package_binding(s, call, full_name);
 
             let own = &model.own_packages;
             let explained = call.explained_by.as_deref();
             let is_explained = explained
                 .is_some_and(|package| package.all_external(own, s.file_id))
-                && matches!(raw_resolution, CallResolution::Unresolved(_));
-            if let Some(code) = diag.filter(|_| !is_explained) {
+                && (overridden || matches!(raw_resolution, CallResolution::Unresolved(_)));
+            if let Some(code) = diag.filter(|code| {
+                !is_explained || *code == IncompleteCode::PolymorphicTargetBudgetExceeded
+            }) {
                 incomplete_set.insert(IncompleteSiteKey::new(
                     s.file_id,
                     call.origin.range,
@@ -2362,7 +2367,13 @@ pub fn build_go_program_model_from_summaries(
                 ));
             }
 
-            let final_resolution = if call.is_fire_and_forget {
+            let final_resolution = if overridden {
+                let code = match raw_resolution {
+                    CallResolution::Unresolved(code) => code,
+                    _ => IncompleteCode::UnsupportedLanguageConstruct,
+                };
+                raw_resolution.with_override(code)
+            } else if call.is_fire_and_forget {
                 match raw_resolution {
                     CallResolution::Resolved(ts)
                     | CallResolution::PolymorphicMayTaint(ts)
@@ -2396,6 +2407,22 @@ pub fn build_go_program_model_from_summaries(
     model.probed_missing_paths = probed_missing;
     model.incomplete = incomplete_set.into_iter().collect();
     model
+}
+
+/// A call on an external receiver can dispatch dynamically. A call through
+/// an imported package or a chained expression gets no such diagnostic.
+fn external_call(
+    call: &GoCallHint,
+    env: &FileImportEnv,
+) -> (CallResolution, bool, Option<IncompleteCode>) {
+    let dynamic = call.has_receiver
+        && call
+            .receiver_expr
+            .as_ref()
+            .is_some_and(|prefix| !prefix.contains('(') && !env.external_named.contains(prefix));
+    let diag = dynamic.then_some(IncompleteCode::DynamicDispatchOrReflection);
+    let code = diag.unwrap_or(IncompleteCode::UnsupportedLanguageConstruct);
+    (CallResolution::Unresolved(code), call.has_receiver, diag)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2631,6 +2658,21 @@ struct GoResolver<'a> {
 }
 
 impl<'a> GoResolver<'a> {
+    /// A single dot import gives an unqualified name only a provisional package
+    /// until the declarations in the other files of this package are known.
+    fn same_package_binding(
+        &self,
+        file: &GoFileIndexSummary,
+        call: &GoCallHint,
+        name: &str,
+    ) -> bool {
+        call.receiver_expr.is_none()
+            && self
+                .packages
+                .get(&file.pkg_dir)
+                .is_some_and(|pkg| pkg.funcs.contains_key(name) || pkg.types.contains_key(name))
+    }
+
     fn env_for_type(&self, ty: &IndexedType) -> Option<&'a FileImportEnv> {
         ty.file_id
             .and_then(|fid| self.file_imports.get(&fid))
@@ -3152,24 +3194,7 @@ impl<'a> GoResolver<'a> {
                 }
             }
 
-            // 1d. Untyped/external receiver variable or field chain (e.g. `w.Write(x)` where `w`
-            //     is returned from an external call). Skip stdlib/external package function calls
-            //     like `exec.Command(...)` (`has_receiver == false`) and chained call expressions.
-            if call.has_receiver && !prefix.contains('(') && !env.external_named.contains(prefix) {
-                return (
-                    CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-                    true,
-                    Some(IncompleteCode::DynamicDispatchOrReflection),
-                );
-            }
-
-            // External / stdlib package function call (`exec.Command`, `os.ReadFile`, `html.EscapeString`, ...).
-            let _ = full_name;
-            return (
-                CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                call.has_receiver,
-                None,
-            );
+            return external_call(call, env);
         }
 
         // Case 2: Unqualified call `fn(...)`

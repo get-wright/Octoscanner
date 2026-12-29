@@ -49,11 +49,27 @@ pub enum CallResolution {
     /// the call may also go to code outside the project, and then behaves like an unresolved one
     /// as well. Without targets, it may mean a function of the project, but none that is known fits.
     Guessed { targets: Vec<FuncId>, certain: bool },
+    /// A user entry supplies the caller-visible effects. Keep the project targets for
+    /// findings inside them and the external-call diagnostic for undescribed effects.
+    Overridden {
+        targets: Vec<FuncId>,
+        code: IncompleteCode,
+    },
     /// Unresolved call carrying an ADR 0003 completeness code (no repo-wide name-only spraying).
     Unresolved(IncompleteCode),
 }
 
 impl CallResolution {
+    pub fn is_overridden(&self) -> bool {
+        matches!(self, Self::Overridden { .. })
+    }
+
+    /// Preserve argument binding into the callee even when a user describes the effects.
+    pub fn with_override(mut self, code: IncompleteCode) -> Self {
+        let targets = self.targets_mut().map(std::mem::take).unwrap_or_default();
+        Self::Overridden { targets, code }
+    }
+
     /// Whether the call may go to code outside the project as well as to the project.
     pub fn may_be_external(&self) -> bool {
         matches!(self, Self::Guessed { certain: false, .. })
@@ -65,6 +81,7 @@ impl CallResolution {
             Self::Resolved(ts)
             | Self::PolymorphicMayTaint(ts)
             | Self::FireAndForget(ts)
+            | Self::Overridden { targets: ts, .. }
             | Self::Guessed { targets: ts, .. } => ts.as_slice(),
             Self::Unresolved(_) => &[],
         }
@@ -75,6 +92,7 @@ impl CallResolution {
             Self::Resolved(ts)
             | Self::PolymorphicMayTaint(ts)
             | Self::FireAndForget(ts)
+            | Self::Overridden { targets: ts, .. }
             | Self::Guessed { targets: ts, .. } => Some(ts),
             Self::Unresolved(_) => None,
         }

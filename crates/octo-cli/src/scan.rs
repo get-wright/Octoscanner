@@ -1761,7 +1761,7 @@ pub fn run_scan_with_cfg_threshold(
         lost_taint_skipped: &mut lost_taint_skipped,
     };
 
-    let mut vocab_usage = VocabUsage::default();
+    let mut vocab_usage = VocabUsage::new(&followed.packages, config.list_unused_vocab);
     if has_taint_rules && !worker_result.taint_files.is_empty() {
         let mut taint_files = worker_result.taint_files;
         taint_files.sort_unstable_by_key(|f| f.file_id);
@@ -1860,7 +1860,7 @@ pub fn run_scan_with_cfg_threshold(
             .map(|f| IndexedFileSummary::Go(f.summary.clone()))
             .collect();
         let go_config = GoIndexConfig {
-            metadata: go_metadata,
+            metadata: go_metadata.clone(),
             max_polymorphic_targets: config.max_polymorphic_targets,
         };
         let mut probe = FsPathProbe::new(probe_root.clone());
@@ -1874,6 +1874,7 @@ pub fn run_scan_with_cfg_threshold(
         vocab_usage.go(
             &vocabs.go,
             &program_model,
+            &go_metadata,
             go_files.iter().map(|file| &file.summary),
         );
         let all_raw_specs: Vec<(FileId, &[RawSpecMatch])> = go_files
@@ -1929,7 +1930,12 @@ pub fn run_scan_with_cfg_threshold(
             );
         }
     } else {
-        vocab_usage.go(&vocabs.go, &ProgramModel::default(), std::iter::empty());
+        vocab_usage.go(
+            &vocabs.go,
+            &ProgramModel::default(),
+            &go_metadata,
+            std::iter::empty(),
+        );
     }
     if has_c_taint_rules && !worker_result.c_taint_files.is_empty() {
         let mut c_taint_files = worker_result.c_taint_files;
@@ -2052,12 +2058,7 @@ pub fn run_scan_with_cfg_threshold(
         &rule_names,
     );
 
-    if let Some(unused) = vocab_usage.unused() {
-        report.vocab = Some(octo_core::VocabReport::new(
-            unused,
-            config.list_unused_vocab,
-        ));
-    }
+    report.vocab = vocab_usage.report();
     report
         .completeness
         .note_lost_taint_skipped(lost_taint_skipped);
