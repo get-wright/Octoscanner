@@ -1723,3 +1723,200 @@ def second():
 ";
     assert_found("python", entries, &[("a.py", main)]);
 }
+
+#[test]
+fn replace_cleans_a_whole_python_variable_and_nothing_else() {
+    let entries = "  - package: customlib
+    function: replace
+    parameters: [target, value]
+    flows: [{from: value, to: target, write: replace}]
+  - {package: customlib, function: unnamed, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: customlib, function: part, flows: [{from: arg1, to: arg0, write: part}]}
+  - {package: customlib, function: append, flows: [{from: arg1, to: arg0, write: append}]}
+  - {package: customlib, function: none, flows: [{from: arg1, to: arg0}]}
+";
+    let main = "from customlib import append, none, part, replace, unnamed
+
+def positional():
+    a = src()
+    replace(a, \"x\")
+    sink(a)
+
+def keywords():
+    b = src()
+    replace(value=\"x\", target=b)
+    sink(b)
+
+def tainted():
+    c = src()
+    replace(c, src())
+    sink(c)  # found
+
+def other_writes():
+    d = src()
+    part(d, \"x\")
+    sink(d)  # found
+    e = src()
+    append(e, \"x\")
+    sink(e)  # found
+    f = src()
+    none(f, \"x\")
+    sink(f)  # found
+    g = src()
+    replace(g)
+    sink(g)  # found
+
+def one_path(flag, many):
+    h = src()
+    i = src()
+    if flag:
+        replace(h, \"x\")
+    for x in many:
+        replace(i, \"x\")
+    sink(h)  # found
+    sink(i)  # found
+
+def a_part(self, o, d, xs):
+    o.f = src()
+    replace(o.g, \"x\")
+    sink(o.f)  # found
+    self.out = src()
+    replace(self.out, \"x\")
+    sink(self.out)  # found
+    d[\"k\"] = src()
+    replace(d[\"j\"], \"x\")
+    sink(d[\"k\"])  # found
+    xs = src()
+    replace(xs[1:], \"x\")
+    sink(xs)  # found
+
+def another_name():
+    j = src()
+    k = j
+    replace(j, \"x\")
+    sink(j)
+    sink(k)  # found
+
+def may_be_another_argument(vals):
+    m = src()
+    replace(m, *vals)
+    sink(m)  # found
+    n = src()
+    unnamed(target=n, value=\"x\")
+    sink(n)  # found
+    o = src()
+    unnamed(o, value=\"x\")
+    sink(o)
+
+def inner():
+    p = src()
+    def clean():
+        replace(p, \"x\")
+    sink(p)  # found
+
+def called(flag):
+    q = src()
+    def clean():
+        if flag:
+            replace(q, \"x\")
+    clean()
+    sink(q)  # found
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+#[test]
+fn replace_cleans_a_whole_go_variable_and_nothing_else() {
+    let entries = "  - {package: p, function: Set, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: p, function: Add, flows: [{from: arg1, to: arg0, write: append}]}
+";
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+type S struct{ f string }
+func address() {
+\to := src()
+\tp.Set(&o, \"x\")
+\tsink(o)
+}
+func variable() {
+\tb := src()
+\tp.Set(b, \"x\")
+\tsink(b)
+}
+func appended() {
+\to := src()
+\tp.Add(&o, \"x\")
+\tsink(o) // found
+}
+func part() {
+\tvar s S
+\ts.f = src()
+\tp.Set(&s.f, \"x\")
+\tsink(s.f) // found
+}
+func slice() {
+\tb := src()
+\tp.Set(b[1:], \"x\")
+\tsink(b) // found
+}
+func index(m map[string]string) {
+\tm[\"a\"] = src()
+\tp.Set(m[\"b\"], \"x\")
+\tsink(m[\"a\"]) // found
+}
+func anotherName() {
+\tc := &T{Name: src()}
+\td := c
+\tp.Set(c, \"x\")
+\tsink(c.Name)
+\tsink(d.Name) // found
+}
+func mayPointElsewhere(flag bool) {
+\to := src()
+\tr := \"y\"
+\tq := &o
+\tif flag {
+\t\tq = &r
+\t}
+\tp.Set(q, \"x\")
+\tsink(o) // found
+}
+func deferred() {
+\to := src()
+\tdefer p.Set(&o, \"x\")
+\tsink(o) // found
+}
+func started() {
+\to := src()
+\tgo p.Set(&o, \"x\")
+\tsink(o) // found
+}
+func literals(flag bool) {
+	o := src()
+	go func() { p.Set(&o, \"x\") }()
+	sink(o) // found
+	i := src()
+	defer func() { p.Set(&i, \"x\") }()
+	sink(i) // found
+	j := src()
+	clean := func() { p.Set(&j, \"x\") }
+	sink(j) // found
+	clean()
+	k := src()
+	run := func() {
+		if flag {
+			p.Set(&k, \"x\")
+		}
+	}
+	run()
+	sink(k) // found
+}
+func unpacked(vals []any) {
+\to := src()
+\tp.Set(&o, vals...)
+\tsink(o)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
