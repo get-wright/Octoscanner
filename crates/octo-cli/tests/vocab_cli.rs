@@ -4024,11 +4024,10 @@ func temporary() {
                 found,
                 "{language}, override: {flag}"
             );
-            assert_eq!(
-                project.noted(&["--vocab", "vocab"]),
-                noted,
-                "{language}, override: {flag}"
-            );
+            // What the bodies hand to unknown code has notes of its own.
+            let mut of_callers = project.noted(&["--report-lost-taint", "--vocab", "vocab"]);
+            of_callers.retain(|place| place.starts_with("app."));
+            assert_eq!(of_callers, noted, "{language}, override: {flag}");
         }
     }
 }
