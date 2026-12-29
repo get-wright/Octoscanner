@@ -2020,3 +2020,81 @@ func sanitizer() {
         assert_eq!(project.reported(&["vocab"]), found.collect(), "{language}");
     }
 }
+
+/// A flow into an argument and `only_reads` say all that a call does with what is passed: also
+/// that it calls none of it. So the note goes even for a function among the arguments, and stays
+/// only with an entry about the result.
+#[test]
+fn a_complete_entry_leaves_no_note_also_for_a_function_that_is_passed() {
+    let entries = "  - {package: customlib, function: join, flows: [{from: arg0.., to: result}], only_reads: true}
+  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, function: run, flows: [], only_reads: true}
+  - {package: customlib, function: apply, flows: []}
+";
+    let text = "import customlib
+
+def cb(x):
+    sink(x)
+
+def two(out, base, name):
+    customlib.join(base, name)  # explained
+    customlib.fill(out, base)  # explained
+    customlib.run(cb, src())  # explained
+    customlib.apply(cb, src())  # noted
+    customlib.apply(out, base)  # noted
+
+two(src(), src(), src())
+";
+    let runs: &[&[&str]] = &[&[], &["--report-lost-taint"]];
+    assert_noted("python", entries, "a.py", text, runs);
+
+    let entries =
+        "  - {package: example.com/customlib, function: Fill, flows: [{from: arg1, to: arg0}]}
+  - {package: example.com/customlib, function: Run, flows: [], only_reads: true}
+  - {package: example.com/customlib, function: Apply, flows: []}
+";
+    let text = "package app
+import \"example.com/customlib\"
+func cb(x string) { sink(x) }
+func main() {
+\ttwo(\"\", src(), src())
+}
+func two(out string, base string, name string) {
+\tcustomlib.Fill(&out, base) // explained
+\tcustomlib.Run(cb, src()) // explained
+\tcustomlib.Apply(cb, src()) // noted
+\tcustomlib.Apply(&out, base) // noted
+}
+";
+    assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
+}
+
+/// With complete entries for all its calls, a scan is complete.
+#[test]
+fn complete_entries_let_a_strict_scan_pass() {
+    let project = Project::new();
+    let entries = "  - {package: customlib, function: join, flows: [], only_reads: true}
+  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+";
+    project.write("vocab/python/a.yaml", &models(entries));
+    let main = "from customlib import fill, join
+
+def main(out, base):
+    join(base, src())
+    fill(out, src())
+
+main(src(), src())
+";
+    project.write("src/a.py", main);
+    let scan = [
+        "scan",
+        "--rules",
+        "rules.yaml",
+        "--strict-complete",
+        "--report-lost-taint",
+        "src",
+    ];
+    assert_eq!(project.run(&scan).status.code(), Some(3));
+    let described = [&scan[..], &["--vocab", "vocab"]].concat();
+    assert_eq!(project.run(&described).status.code(), Some(0));
+}
