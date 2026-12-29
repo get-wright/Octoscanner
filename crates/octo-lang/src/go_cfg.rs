@@ -9,7 +9,7 @@
 //! before return/exit), `AmbiguousCallOrCast`, and `Opaque` nodes (emitting
 //! `PrecisionTierGap` on unmodeled concurrency/closure constructs).
 
-use crate::chain::{names_in, subtree, unfollowed_index};
+use crate::chain::{names_in, passes_one_value_at_most, subtree, unfollowed_index};
 use crate::go_lower::is_other_or_punctuated_type;
 use crate::go_pointers::{Pointee, Pointers, PointsTo};
 use crate::nesting::owner;
@@ -18,8 +18,8 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
     FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, Lval,
-    LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
-    SecondNames, SymbolId, SymbolInfo, TempId, Terminator, VarBase,
+    LvalOffset, Nesting, NormalizedAst, OriginSpan, PACK_MARKER, Rval, RvalKind, ScopeId,
+    ScopeInfo, SecondNames, SymbolId, SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -371,6 +371,8 @@ struct SymbolResolver<'a> {
     pkg_scope: ScopeId,
     /// The path of each imported package, by the name the file uses for it.
     imports: FxHashMap<String, String>,
+    /// See [`only_dot_import`](crate::go_index::only_dot_import).
+    dot_import: Option<String>,
     /// Names that stand for variables of a function literal or a loop whose scopes do not exist yet.
     hidden: FxHashSet<AstNodeId>,
     /// The parameters whose type is a pointer, slice or map.
@@ -386,6 +388,7 @@ impl<'a> SymbolResolver<'a> {
             current: ScopeId(0),
             pkg_scope: ScopeId(0),
             imports: crate::go_index::named_imports(ast),
+            dot_import: crate::go_index::only_dot_import(ast),
             hidden: FxHashSet::default(),
             reference_params: FxHashSet::default(),
         }
@@ -693,6 +696,10 @@ struct CfgBuilder<'a, 'r> {
     pointees: FxHashMap<IlNodeId, SecondNames>,
     /// See [`FunctionCfg::address_args`].
     address_args: FxHashSet<AstNodeId>,
+    /// What becomes [`FunctionCfg::full_names`].
+    full_names: BTreeMap<AstNodeId, Box<str>>,
+    /// What becomes [`FunctionCfg::one_value_calls`].
+    one_value_calls: FxHashSet<AstNodeId>,
     /// The variables that the function literals so far use.
     captured: BTreeSet<SymbolId>,
     /// What each captured pointer may point to in every literal so far that uses it.
@@ -769,6 +776,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             second_names: FxHashMap::default(),
             pointees: FxHashMap::default(),
             address_args: FxHashSet::default(),
+            full_names: BTreeMap::new(),
+            one_value_calls: FxHashSet::default(),
             captured: BTreeSet::new(),
             targets_in_literals: BTreeMap::new(),
             assigned_in_literals: BTreeMap::new(),
@@ -1312,6 +1321,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
+            full_names: self.full_names,
+            one_value_calls: self.one_value_calls,
             chain_bases: self.addresses,
             indexes: self.indexes,
             staged: self.staged,
@@ -2947,8 +2958,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     let element = Rval::new(Some(fn_node), origin, RvalKind::Var(element));
                     return (CallTarget::Dynamic(Box::new(element)), None);
                 }
+                let name = self.ast.node_text(fn_node).to_string();
+                // A dot import brings only exported names, which start with a capital.
+                if var.is_none()
+                    && name.starts_with(char::is_uppercase)
+                    && let Some(path) = &self.resolver.dot_import
+                {
+                    let full_name = format!("\"{path}\".{name}");
+                    self.full_names.insert(fn_node, full_name.into());
+                }
                 let callee = CallTarget::Direct {
-                    name: self.ast.node_text(fn_node).to_string(),
+                    name,
                     origin_ast: Some(fn_node),
                     origin,
                 };
@@ -3118,6 +3138,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 }
                 let (callee, receiver) = self.lower_callee(&kids);
                 let mut args = Vec::with_capacity(kids.len() - 1);
+                let mut kwargs = Vec::new();
                 for &arg_node in &kids[1..] {
                     // Skip generic type argument list `[T]`.
                     if self.is_type_args(arg_node) {
@@ -3127,6 +3148,27 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         self.address_args.insert(arg_node);
                     }
                     args.push(self.lower_expr(arg_node, false));
+                    let node = self.ast.node(arg_node);
+                    let splat = AstNodeDetail::Container(ContainerKind::ListSplat);
+                    // `f(g())` passes every result of `g`, so a lone call may stand for several.
+                    let is_lone_call = kids.len() == 2
+                        && matches!(
+                            node.kind,
+                            AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast
+                        );
+                    if node.detail == splat || is_lone_call {
+                        let marker = Rval::new(None, origin, RvalKind::Literal);
+                        kwargs.push((PACK_MARKER.to_string(), marker));
+                    }
+                }
+                if let CallTarget::Direct {
+                    name, origin_ast, ..
+                } = &callee
+                    && let Some(node) = *origin_ast
+                    && (name.starts_with('"') || self.full_names.contains_key(&node))
+                    && passes_one_value_at_most(self.ast, &args, &kwargs)
+                {
+                    self.one_value_calls.insert(node);
                 }
                 let tmp = self.fresh_temp();
                 let dst_lval = Lval::temp(tmp, Some(id), origin);
@@ -3140,7 +3182,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         callee,
                         receiver,
                         args,
-                        kwargs: Vec::new(),
+                        kwargs,
                     })),
                 );
                 Rval::new(Some(id), origin, RvalKind::Var(dst_lval))

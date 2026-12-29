@@ -8,6 +8,7 @@ use crate::solve::{
     BoundFile, LostTaint, RawFile, cfgs_by_function, solve_bound_rules, solve_each, solve_rules,
     worker_pool,
 };
+use crate::vocab_folders::read_vocab_folders;
 use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -58,6 +59,8 @@ pub enum OutputFormat {
 #[derive(Debug)]
 pub struct ScanConfig {
     pub paths: Vec<PathBuf>,
+    /// The folders of `--vocab`.
+    pub vocab: Vec<PathBuf>,
     pub format: OutputFormat,
     pub output: Option<PathBuf>,
     pub jobs: usize,
@@ -905,6 +908,14 @@ pub fn run_scan_with_cfg_threshold(
         }
     };
 
+    let vocabs = match read_vocab_folders(&config.vocab) {
+        Ok(vocabs) => vocabs,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
     let cancel = install_cancel_handler();
 
     let discovery_opts = DiscoveryOptions {
@@ -1427,6 +1438,7 @@ pub fn run_scan_with_cfg_threshold(
                                 &target.rel_path,
                                 &lowered,
                                 &file_cfgs,
+                                &vocabs.python,
                             );
                             file_cfgs.drop_symbols();
                             let (cfgs, rule_endpoints) = if py_two_pass {
@@ -1451,6 +1463,7 @@ pub fn run_scan_with_cfg_threshold(
                                 &lowered.ast,
                                 &file_cfgs,
                                 &go_target,
+                                &vocabs.go,
                             );
                             file_cfgs.drop_symbols();
                             let (cfgs, rule_endpoints) = if go_two_pass {
@@ -1801,7 +1814,7 @@ pub fn run_scan_with_cfg_threshold(
                 &two_pass_files,
                 &relower,
                 two_pass_threshold.max(1),
-                vocab::python(),
+                &vocabs.python,
                 &mut interproc_acc,
             ) {
                 eprintln!("cancelled: scan interrupted by signal");
@@ -1821,7 +1834,7 @@ pub fn run_scan_with_cfg_threshold(
                 &program_model,
                 &entries,
                 &all_raw_specs,
-                vocab::python(),
+                &vocabs.python,
                 LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );
@@ -1874,7 +1887,7 @@ pub fn run_scan_with_cfg_threshold(
                 &two_pass_files,
                 &relower,
                 two_pass_threshold.max(1),
-                vocab::go(),
+                &vocabs.go,
                 &mut interproc_acc,
             ) {
                 eprintln!("cancelled: scan interrupted by signal");
@@ -1894,7 +1907,7 @@ pub fn run_scan_with_cfg_threshold(
                 &program_model,
                 &entries,
                 &all_raw_specs,
-                vocab::go(),
+                &vocabs.go,
                 LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );

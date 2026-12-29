@@ -21,10 +21,11 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind,
     IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan, PathExistenceProbe,
-    ProgramModel, RvalKind, SelfArg,
+    ProgramModel, RvalKind, SelfArg, Vocab,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 // =============================================================================
 // Target configuration & build constraints
@@ -934,6 +935,9 @@ pub struct GoCallHint {
     /// When `callee_name` is `pkg.Func` or `recv.Method`, holds `(prefix, member)`.
     pub receiver_expr: Option<String>,
     pub member_name: Option<String>,
+    /// The package of an entry of the vocab that says all the call does. See
+    /// [`Vocab::explaining_package`].
+    pub explained_by: Option<Box<Box<str>>>,
 }
 
 /// Callable summary extracted from one Go file.
@@ -988,6 +992,7 @@ pub fn extract_go_file_summary(
     ast: &NormalizedAst,
     cfgs: &FileCfgs,
     target: &GoTargetConfig,
+    vocab: &Vocab,
 ) -> GoFileIndexSummary {
     let norm_rel = rel_path.replace('\\', "/");
     let pkg_dir = parent_dir(&norm_rel);
@@ -1046,7 +1051,7 @@ pub fn extract_go_file_summary(
                     && let Some(&cfg) = cfg_by_id.get(&cid)
                 {
                     seen_funcs.insert(cid);
-                    funcs.push(extract_go_func_summary(ast, cfgs, kid, cfg));
+                    funcs.push(extract_go_func_summary(ast, cfgs, kid, cfg, vocab));
                 }
             }
             _ => {}
@@ -1060,11 +1065,11 @@ pub fn extract_go_file_summary(
             if let Some(literal) = cfg.origin_ast
                 && ast.node(literal).kind == AstNodeKind::Lambda
             {
-                funcs.push(extract_go_func_summary(ast, cfgs, literal, cfg));
+                funcs.push(extract_go_func_summary(ast, cfgs, literal, cfg, vocab));
                 continue;
             }
             let is_module = cfg.name.as_deref() == Some("<init>") || cfg.name.is_none();
-            let calls = extract_go_cfg_calls(ast, cfg);
+            let calls = extract_go_cfg_calls(ast, cfg, vocab);
             let mut bindings = Vec::new();
             if is_module {
                 for &kid in &root_children {
@@ -1163,23 +1168,50 @@ pub(crate) fn extract_imports(ast: &NormalizedAst, node_id: AstNodeId, out: &mut
     }
 }
 
-/// The path of each package `ast` imports, by the name it is used under.
-pub(crate) fn named_imports(ast: &NormalizedAst) -> FxHashMap<String, String> {
+/// The path of the package that `ast` imports with a dot, if there is just one. With several, a
+/// name could be from any of them.
+pub(crate) fn only_dot_import(ast: &NormalizedAst) -> Option<String> {
+    let mut dotted = file_imports(ast)
+        .into_iter()
+        .filter(|import| matches!(import.alias, GoImportAlias::Dot));
+    let first = dotted.next()?;
+    dotted.next().is_none().then_some(first.path)
+}
+
+/// What the import statements of `ast` import.
+fn file_imports(ast: &NormalizedAst) -> Vec<GoImport> {
     let mut imports = Vec::new();
     for &id in ast.child_ids(ast.root) {
         if ast.node(id).kind == AstNodeKind::Import {
             extract_imports(ast, id, &mut imports);
         }
     }
-    let named = imports.into_iter().filter_map(|import| {
-        let name = match import.alias {
-            GoImportAlias::Named(name) => name,
-            GoImportAlias::Default => default_import_qualifier(&import.path),
-            GoImportAlias::Dot | GoImportAlias::Blank => return None,
-        };
-        Some((name, import.path))
-    });
-    named.collect()
+    imports
+}
+
+/// The path of each package `ast` imports, by the name it is used under. A name that is written
+/// wins over one that is guessed from a path, and two guesses of one name say nothing.
+pub(crate) fn named_imports(ast: &NormalizedAst) -> FxHashMap<String, String> {
+    let (mut written, mut guessed) = (FxHashMap::default(), FxHashMap::default());
+    for import in file_imports(ast) {
+        match import.alias {
+            GoImportAlias::Named(name) => {
+                written.insert(name, import.path);
+            }
+            GoImportAlias::Default => {
+                let name = default_import_qualifier(&import.path);
+                let path = (!guessed.contains_key(&name)).then_some(import.path);
+                guessed.insert(name, path);
+            }
+            GoImportAlias::Dot | GoImportAlias::Blank => {}
+        }
+    }
+    let guessed = guessed.into_iter();
+    let mut named: FxHashMap<_, _> = guessed
+        .filter_map(|(name, path)| Some((name, path?)))
+        .collect();
+    named.extend(written);
+    named
 }
 
 fn unquote_go_string(s: &str) -> String {
@@ -1443,6 +1475,7 @@ fn extract_go_func_summary(
     cfgs: &FileCfgs,
     fn_id: AstNodeId,
     cfg: &octo_core::FunctionCfg,
+    vocab: &Vocab,
 ) -> GoFuncSummary {
     let kids = ast.child_ids(fn_id);
     let is_method = ast.node(fn_id).kind == AstNodeKind::FunctionDef
@@ -1564,7 +1597,7 @@ fn extract_go_func_summary(
         collect_binding_facts_recursive(ast, b, &mut bindings);
     }
 
-    let calls = extract_go_cfg_calls(ast, cfg);
+    let calls = extract_go_cfg_calls(ast, cfg, vocab);
 
     GoFuncSummary {
         callable: cfg.callable,
@@ -1842,7 +1875,11 @@ fn go_conversion(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> Option<G
     is_type.then_some(GoConversion::Type)
 }
 
-fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Vec<GoCallHint> {
+fn extract_go_cfg_calls(
+    ast: &NormalizedAst,
+    cfg: &octo_core::FunctionCfg,
+    vocab: &Vocab,
+) -> Vec<GoCallHint> {
     let mut calls = Vec::new();
     for bb in &cfg.blocks {
         for instr in &bb.instrs {
@@ -1885,6 +1922,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                         is_fire_and_forget,
                         receiver_expr,
                         member_name,
+                        explained_by: vocab.explaining_package(cfg, call),
                     });
                 }
                 CallTarget::Dynamic(_) => {
@@ -1904,6 +1942,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                         is_fire_and_forget,
                         receiver_expr: None,
                         member_name: None,
+                        explained_by: None,
                     });
                 }
             }
@@ -2135,23 +2174,27 @@ pub fn build_go_program_model_from_summaries(
                 probe,
                 &mut probed_missing,
             ) {
-                ImportResolveResult::Local(target_dir) => match &imp.alias {
-                    GoImportAlias::Default => {
-                        let qual = pkg_names
-                            .get(&target_dir)
-                            .filter(|n| !n.is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| default_import_qualifier(&imp.path));
-                        env.named.insert(qual, target_dir);
+                ImportResolveResult::Local(target_dir) => {
+                    let own = Arc::make_mut(&mut model.own_packages);
+                    own.names.insert(imp.path.clone());
+                    match &imp.alias {
+                        GoImportAlias::Default => {
+                            let qual = pkg_names
+                                .get(&target_dir)
+                                .filter(|n| !n.is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| default_import_qualifier(&imp.path));
+                            env.named.insert(qual, target_dir);
+                        }
+                        GoImportAlias::Named(a) => {
+                            env.named.insert(a.clone(), target_dir);
+                        }
+                        GoImportAlias::Dot => {
+                            env.dot.push(target_dir);
+                        }
+                        GoImportAlias::Blank => {}
                     }
-                    GoImportAlias::Named(a) => {
-                        env.named.insert(a.clone(), target_dir);
-                    }
-                    GoImportAlias::Dot => {
-                        env.dot.push(target_dir);
-                    }
-                    GoImportAlias::Blank => {}
-                },
+                }
                 ImportResolveResult::MissingLocal => match &imp.alias {
                     GoImportAlias::Default => {
                         env.missing_local_named
@@ -2282,7 +2325,11 @@ pub fn build_go_program_model_from_summaries(
             let (raw_resolution, receiver_binds_self, diag) =
                 resolver.resolve_call(s, f, &env, &var_types, call, full_name);
 
-            if let Some(code) = diag {
+            let own = &model.own_packages;
+            let explained = call.explained_by.as_deref();
+            let is_explained = explained.is_some_and(|package| !own.holds(package, s.file_id))
+                && matches!(raw_resolution, CallResolution::Unresolved(_));
+            if let Some(code) = diag.filter(|_| !is_explained) {
                 incomplete_set.insert(IncompleteSiteKey::new(
                     s.file_id,
                     call.origin.range,

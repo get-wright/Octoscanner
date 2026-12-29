@@ -201,7 +201,7 @@ pub enum RvalKind {
 /// unpacked expressions stay in [`CallInstr::args`].
 pub const UNPACKED_ARGS_MARKER: &str = "*";
 
-/// Like [`UNPACKED_ARGS_MARKER`], for a C++ pack, `xs...`: one for each in the call. It only says
+/// Like [`UNPACKED_ARGS_MARKER`], for `xs...` of C++ and Go: one for each in the call. It only says
 /// that the number of arguments is not the number written.
 pub const PACK_MARKER: &str = "...";
 
@@ -281,6 +281,12 @@ impl CallInstr {
     pub fn packs(&self) -> usize {
         let marks = self.kwargs.iter().filter(|(name, _)| name == PACK_MARKER);
         marks.count()
+    }
+
+    /// Whether the call unpacks arguments, as `*xs` and `**kw` of Python do.
+    pub fn unpacks_arguments(&self) -> bool {
+        let mut names = self.kwargs.iter().map(|(name, _)| name);
+        names.any(|name| name == UNPACKED_ARGS_MARKER)
     }
 }
 
@@ -370,6 +376,10 @@ pub struct FunctionCfg {
     pub live_out: Vec<u64>,
     /// Locally resolved indirect function-pointer / struct-field call targets per `IlNodeId`.
     pub indirect_call_targets: std::collections::BTreeMap<IlNodeId, Vec<String>>,
+    /// What calls surely call by their full names, by the node of the callee, where the name of the
+    /// call does not say it: in Python by what is imported, and in Go after a dot import. Read it
+    /// with [`Self::full_name`].
+    pub full_names: std::collections::BTreeMap<AstNodeId, Box<str>>,
     /// `chain node -> (base node, base span)` for every field, subscript and dereference read,
     /// so a spec matching a base expression still binds after the chain collapses into one [`Lval`].
     pub chain_bases: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
@@ -390,6 +400,9 @@ pub struct FunctionCfg {
     /// `f(&p)` after `p := &x`. A function that [writes through both](Self::written_deeper) changes
     /// that.
     pub pointees: FxHashMap<IlNodeId, SecondNames>,
+    /// Calls that have a [full name](Self::full_name), by their callees, in which at most one of
+    /// the values written as arguments is not a literal.
+    pub one_value_calls: FxHashSet<AstNodeId>,
     /// Call arguments of Go that are an address, `&x`, or a pointer that surely has the address of
     /// something that this callable made. A call that cannot be followed may write there.
     pub address_args: FxHashSet<AstNodeId>,
@@ -412,6 +425,26 @@ pub struct FunctionCfg {
     /// The spans are those of the AST nodes.
     pub unreached: Vec<ByteSpan>,
     pub nesting: Nesting,
+}
+
+impl FunctionCfg {
+    /// The package and the name of the function that `call` surely calls, as far as the file
+    /// tells.
+    pub fn full_name<'a>(&'a self, call: &'a CallInstr) -> Option<(&'a str, &'a str)> {
+        let CallTarget::Direct {
+            name, origin_ast, ..
+        } = &call.callee
+        else {
+            return None;
+        };
+        // The Go lowering writes the path of a package in quotes. No other name has any.
+        let name = match name.starts_with('"') {
+            true => name.as_str(),
+            false => self.full_names.get(&(*origin_ast)?)?,
+        };
+        let (package, function) = name.rsplit_once('.')?;
+        Some((package.trim_matches('"'), function))
+    }
 }
 
 /// What links a callable to the functions around and inside it.
@@ -728,6 +761,7 @@ impl FileCfgs {
             bytes = bytes.saturating_add(
                 (cfg.whole_args.capacity())
                     .saturating_add(cfg.address_args.capacity())
+                    .saturating_add(cfg.one_value_calls.capacity())
                     .saturating_add(cfg.changed_since_base.capacity())
                     .saturating_add(cfg.staged.capacity())
                     .saturating_add(cfg.imported_receivers.capacity())
@@ -755,6 +789,9 @@ impl FileCfgs {
                     .capacity()
                     .saturating_mul(size_of::<ByteSpan>()),
             );
+            for name in cfg.full_names.values() {
+                bytes = bytes.saturating_add(name.len().saturating_add(32));
+            }
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes

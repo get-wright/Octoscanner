@@ -2,7 +2,9 @@
 #
 # An entry, with the parts it can have:
 #
-#   - function: name       # as C code calls it; `std::` may be left out
+#   - package: os.path     # the Python module or the Go import path; left out for a built-in and
+#                          # for a function of C or C++, also one of `std`
+#     function: name       # the name alone; a call of C++ may write `std::` before it
 #     arguments: 2..       # how many a call can have: `3`, `2..3`, `2..` (two or more), or a list
 #                          # of these, such as `[1, 3..4]`
 #     flows:               # all that it does with the data it is given; must be there
@@ -14,6 +16,9 @@
 #
 # Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it. A
 # flow comes from an argument or from `receiver`, and goes to an argument, `receiver` or `result`.
+# A keyword argument has no position: it counts for `argN..`, and for `argN` if nothing is passed
+# at N by position. With `*xs` or `**kw` every argument counts for any position, and `xs...` counts
+# for the positions after it too.
 # Data gets from the receiver to the result only by a flow that says so.
 #
 # `write` says what is left of what the destination held. `part`, which counts if it is missing, and
@@ -26,9 +31,18 @@
 #
 # `fills` counts only if a rule names the call as a taint source. It makes no function a source.
 #
-# A method is named with its type:
+# An entry with a `package` is found by the full name of the function, whatever the file calls the
+# package. It is surely meant, and counts whatever it says, unless its flows are unknown, or the
+# scan holds the package: then its source says what the function does. An entry without is found
+# by the name alone, which a function of the project may have too.
 #
-#   - function: list.append
+# A file of `--vocab` has entries with `package`, `function` and `flows` to `result` only. An entry
+# is about the result. What the function writes into its arguments is still guessed.
+#
+# An entry with a `type` describes a method:
+#
+#   - type: list
+#     function: append
 #     unknown_receiver: true  # also applies where the type of the object is not known
 #     flows: [{from: arg0.., to: receiver, write: append}]
 #
@@ -38,8 +52,7 @@
 # `from a import ops` the entry says what is stored in `ops`, and the result is guessed.
 #
 # The `fills` of a method do not count yet. A method without `unknown_receiver: true` is not
-# supported yet: if no flow has `receiver`, the entry is taken for that of a function, and no call of
-# a method finds it.
+# supported yet.
 #
 # A write with `replace` always leaves a complete value: the function ends the string it writes, so
 # nothing that was there can still be read as part of it. Without it the taint the buffer had

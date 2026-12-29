@@ -1,7 +1,7 @@
 //! Python `FileSymbols` side-table overlay and `NormalizedAst -> FunctionCfg` lowering
 //! (Public IR Seam #2 per ADR 0004).
 
-use crate::chain::{names_in, subtree, unfollowed_index};
+use crate::chain::{names_in, passes_one_value_at_most, subtree, unfollowed_index};
 use crate::python_index::imported_names;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -11,7 +11,8 @@ use octo_core::{
     Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator,
     UNPACKED_ARGS_MARKER, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 
 struct LoweringCtx<'a> {
     ast: &'a NormalizedAst,
@@ -678,6 +679,10 @@ struct CfgBuilder<'a, 'r> {
     imported_receivers: FxHashMap<IlNodeId, ImportedReceiver>,
     /// What becomes [`FunctionCfg::indexes`].
     indexes: FxHashMap<AstNodeId, Vec<Rval>>,
+    /// What becomes [`FunctionCfg::full_names`].
+    full_names: BTreeMap<AstNodeId, Box<str>>,
+    /// What becomes [`FunctionCfg::one_value_calls`].
+    one_value_calls: FxHashSet<AstNodeId>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -724,6 +729,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             unreached: Vec::new(),
             imported_receivers: Default::default(),
             indexes: Default::default(),
+            full_names: Default::default(),
+            one_value_calls: Default::default(),
         }
     }
 
@@ -909,6 +916,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
+            full_names: self.full_names,
+            one_value_calls: self.one_value_calls,
             chain_bases: Default::default(),
             indexes: self.indexes,
             staged: Default::default(),
@@ -2364,6 +2373,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             kwargs.push((UNPACKED_ARGS_MARKER.to_string(), marker));
         }
 
+        if let Some(name) = surely_imported(self.ast, callee_node) {
+            self.full_names.insert(callee_node, name.into());
+            if passes_one_value_at_most(self.ast, &args, &kwargs) {
+                self.one_value_calls.insert(callee_node);
+            }
+        }
+
         let t = self.fresh_temp();
         let instr = self.push_instr(
             Some(call_id),
@@ -2434,6 +2450,25 @@ fn can_raise(value: &Rval) -> bool {
         RvalKind::Container(parts) | RvalKind::Results(parts) => parts.iter().any(can_raise),
         RvalKind::Unary(_) | RvalKind::Binary(..) | RvalKind::Format(_) => true,
     }
+}
+
+/// The full name that `callee` stands for, if by the imports it can be nothing else: `a.b.f` for
+/// `b.f` after `from a import b`. The names of identifiers are recorded, and what is read from one
+/// has its name and the attribute.
+fn surely_imported(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
+    if let (AstNodeKind::Attribute, &[object, attribute]) =
+        (ast.node(callee).kind, ast.child_ids(callee))
+    {
+        let object = surely_imported(ast, object)?;
+        // Sized to fit: the name is kept without what a `format!` would leave over.
+        return Some([&object, ".", ast.node_text(attribute)].concat());
+    }
+    // One import may give several names: where a module of the project passes it on.
+    let mut names = ast.names.of(callee);
+    let (Some(name), None) = (names.next(), names.next()) else {
+        return None;
+    };
+    ast.names.is_sure(callee).then(|| ast.names.text(name.name))
 }
 
 fn dotted_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {

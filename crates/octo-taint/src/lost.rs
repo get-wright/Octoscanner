@@ -20,8 +20,7 @@ use crate::solver::{Stop, TaintLimits};
 use octo_core::{
     ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
-    ParamRef, Place, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator,
-    UNPACKED_ARGS_MARKER, VarBase, Vocab,
+    ParamRef, Place, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator, VarBase, Vocab,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -336,7 +335,7 @@ impl<'a> LostTaintPass<'a> {
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
                     let library = LibraryCalls {
                         vocab: self.library_models,
-                        call_graph: &model.call_graph,
+                        model,
                         cfg,
                     };
                     let mut function = Function {
@@ -802,7 +801,7 @@ impl Function<'_> {
                     .map(|(_, value)| self.eval(value, env))
                     .collect();
                 let model = self.library.model(instr.id, call);
-                let result_model = self.library.result_model(instr.id, model);
+                let result_model = self.library.result_model(instr.id, call, model);
                 for (number, place) in self.library.exposed_places(instr.id, call) {
                     let others = args.iter().enumerate();
                     let others = others.filter(|(idx, _)| *idx != number);
@@ -833,10 +832,7 @@ impl Function<'_> {
                     if let Some(site) = site
                         && !targets.is_empty()
                     {
-                        let unpacked = call
-                            .kwargs
-                            .iter()
-                            .any(|(name, _)| name == UNPACKED_ARGS_MARKER);
+                        let unpacked = call.unpacks_arguments();
                         let passed = |input: &Input| match *input {
                             Input::Receiver => receiver.unwrap_or(0),
                             Input::Arg(i) => args.get(i).copied().unwrap_or(0),
@@ -977,12 +973,14 @@ impl Function<'_> {
                             );
                         if let Some(code) = unresolved
                             && !on_literal
-                            && (result_model.is_none() || is_unfit)
+                            && (result_model.is_none_or(|model| !model.explains(self.cfg, call))
+                                || is_unfit)
                             && !is_covered()
                         {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);
                         }
                         let values = CallValues {
+                            call,
                             receiver: receiver.as_ref(),
                             args: &args,
                             kwargs: &kwargs,

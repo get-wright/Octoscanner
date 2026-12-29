@@ -21,7 +21,7 @@ use octo_core::{
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FileSymbols, FuncId,
     FuncMeta, FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
     LanguageId, LoopKind, NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval,
-    RvalKind, ScopeId, SelfArg, SelfArgs, SymbolId, VarBase,
+    RvalKind, ScopeId, SelfArg, SelfArgs, SymbolId, VarBase, Vocab,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -328,6 +328,9 @@ pub struct PyCallHint {
     pub receiver_is_self_attr: Option<String>,
     pub receiver_dotted: Option<Arc<DottedName>>,
     pub method_name: Option<String>,
+    /// The package of an entry of the vocab that says all the call does. See
+    /// [`Vocab::explaining_package`].
+    pub explained_by: Option<Box<Box<str>>>,
 }
 
 /// Normalizes a path string to forward slashes without leading `./` or trailing `/`.
@@ -349,6 +352,7 @@ pub fn extract_file_index_summary(
     rel_path: &str,
     lowered: &LoweredFile,
     cfgs: &FileCfgs,
+    vocab: &Vocab,
 ) -> FileIndexSummary {
     let ast = &lowered.ast;
     let exports = match &lowered.imports {
@@ -378,7 +382,7 @@ pub fn extract_file_index_summary(
         incomplete: cfgs.incomplete.clone(),
     };
 
-    let names = CalleeNames::new(lowered, cfgs, &cfg_by_span);
+    let names = CalleeNames::new(lowered, cfgs, &cfg_by_span, vocab);
     summary.module_aliases = names.of_module();
     let mut seen_funcs: FxHashSet<CallableId> = FxHashSet::default();
     let root_children = ast.child_ids(ast.root).to_vec();
@@ -948,6 +952,8 @@ struct CalleeNames<'a> {
     symbols: &'a FileSymbols,
     /// The functions and lambdas of the file, by where they are written.
     cfg_by_span: &'a FxHashMap<ByteSpan, CallableId>,
+    /// What is known of library functions.
+    vocab: &'a Vocab,
 }
 
 impl<'a> CalleeNames<'a> {
@@ -955,8 +961,10 @@ impl<'a> CalleeNames<'a> {
         lowered: &'a LoweredFile,
         cfgs: &'a FileCfgs,
         cfg_by_span: &'a FxHashMap<ByteSpan, CallableId>,
+        vocab: &'a Vocab,
     ) -> Self {
         Self {
+            vocab,
             cfg_by_span,
             ast: &lowered.ast,
             meanings: &lowered.meanings,
@@ -1275,6 +1283,7 @@ fn extract_cfg_facts(
                         receiver_is_self_attr: recv_self_attr,
                         receiver_dotted,
                         method_name,
+                        explained_by: names.vocab.explaining_package(cfg, call),
                     });
                 }
                 IlInstrKind::Assign { dst, src } => {
@@ -1963,6 +1972,8 @@ fn build_program_model_with_state_inner(
         python_roots,
     );
 
+    model.own_packages = modules.own.clone();
+
     // 3. Assign global FuncIds and ClassIds deterministically (sorted by path, CallableId).
 
     let mut classes: Vec<GlobalClassInfo> = Vec::new();
@@ -2620,6 +2631,13 @@ fn add_targets(
 }
 
 fn report(call: &PyCallHint, code: IncompleteCode, resolver: &mut PyResolver<'_>) {
+    // A call that an entry of the vocab explains is no call that could not be resolved.
+    let own = &resolver.modules.own;
+    let explained = call.explained_by.as_deref();
+    let is_explained = explained.is_some_and(|package| !own.holds(package, call.origin.file));
+    if is_explained && code != IncompleteCode::PolymorphicTargetBudgetExceeded {
+        return;
+    }
     let site = IncompleteSiteKey::new(call.origin.file, call.origin.range, code, None);
     resolver.incomplete.insert(site);
 }

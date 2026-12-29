@@ -2,7 +2,7 @@
 //! arguments such a call can have. A function of another number of arguments that has the name of
 //! one of them is not that function. The entries come from vocab files (ADR 0006).
 
-use crate::without_std_prefix;
+use crate::{CallInstr, CallTarget, FunctionCfg, without_std_prefix};
 use rustc_hash::FxHashMap;
 use std::ops::RangeInclusive;
 
@@ -75,6 +75,9 @@ pub struct LibraryModel {
     /// does is not said: that is guessed as for any other call.
     pub flows: Option<Vec<Flow>>,
     pub fills: Vec<Fill>,
+    /// Nothing is said of what the function does with its arguments beside the result, which is
+    /// guessed as without the entry. So are the entries of users.
+    pub is_about_result: bool,
 }
 
 impl LibraryModel {
@@ -89,6 +92,18 @@ impl LibraryModel {
     pub fn may_take(&self, written: usize, packs: usize) -> bool {
         let may = |takes| may_take(takes, written, packs);
         self.arguments.is_empty() || self.arguments.iter().any(may)
+    }
+
+    /// Whether the entry says all that `call` of `cfg` does, so that nothing is left to note. One
+    /// about the result only does so for [a call with one value](FunctionCfg::one_value_calls).
+    pub fn explains(&self, cfg: &FunctionCfg, call: &CallInstr) -> bool {
+        let has_one_value = match call.callee {
+            CallTarget::Direct { origin_ast, .. } => {
+                origin_ast.is_some_and(|callee| cfg.one_value_calls.contains(&callee))
+            }
+            _ => false,
+        };
+        !self.is_about_result || has_one_value
     }
 
     /// The flows whose data goes to `place`.
@@ -136,18 +151,55 @@ impl LibraryModel {
     }
 }
 
-/// The library models of a language: those of functions, by their names, and those of methods.
+/// The library models of a language: those of functions and those of methods.
 #[derive(Clone, Debug, Default)]
 pub struct Vocab {
+    /// Functions of no package, by their plain names: built-ins, C and `std` functions.
     functions: FxHashMap<String, LibraryModel>,
+    /// Functions of packages, by the package and then the name.
+    packages: FxHashMap<String, FxHashMap<String, LibraryModel>>,
     /// By the name of the method alone, whatever the type of the object is.
     methods: FxHashMap<String, LibraryModel>,
 }
 
 impl Vocab {
-    /// The entry of the function `name`, which may be written with `std::` or `::`.
+    /// The entry of the function `name` of no package, which may be written with `std::` or `::`.
     pub fn function(&self, name: &str) -> Option<&LibraryModel> {
         self.functions.get(without_std_prefix(name))
+    }
+
+    /// The entry of the function `name` of `package`.
+    pub fn in_package(&self, package: &str, name: &str) -> Option<&LibraryModel> {
+        self.packages.get(package)?.get(name)
+    }
+
+    /// The packages that have entries.
+    pub fn packages(&self) -> impl Iterator<Item = &str> {
+        self.packages.keys().map(String::as_str)
+    }
+
+    /// The entry that says what `call` of `cfg` does, found by the full name of what it calls. It
+    /// is surely meant, so it counts whatever it says, unless its flows are unknown.
+    pub fn of_full_name(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<&LibraryModel> {
+        // The shipped entries for Python have no package: nothing to look up without `--vocab`.
+        if self.packages.is_empty() {
+            return None;
+        }
+        let (package, function) = cfg.full_name(call)?;
+        let model = self.in_package(package, function)?;
+        // With more arguments than the function takes, it is another one.
+        let fits = !model.passes_more(call.args.len(), call.packs());
+        (model.flows.is_some() && fits).then_some(model)
+    }
+
+    /// The package of the entry that says all `call` of `cfg` does: unless the scan holds it, the
+    /// call is not one that could not be resolved.
+    ///
+    /// Boxed twice: every call of a project keeps one, and a thin pointer is half as large.
+    pub fn explaining_package(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<Box<Box<str>>> {
+        let model = self.of_full_name(cfg, call)?;
+        let (package, _) = cfg.full_name(call).filter(|_| model.explains(cfg, call))?;
+        Some(Box::new(package.into()))
     }
 
     /// The entry for a method called `name`, whatever the type of the object is.
@@ -155,15 +207,28 @@ impl Vocab {
         self.methods.get(name)
     }
 
-    /// Adds the entry of the function `name`, stored as [`Self::function`] looks it up, or
-    /// returns false if it has one.
+    /// Adds the entry of the function `name` of no package, or returns false if it has one.
     pub fn add_function(&mut self, name: &str, model: LibraryModel) -> bool {
-        add(&mut self.functions, without_std_prefix(name), model)
+        add(&mut self.functions, name, model)
+    }
+
+    /// Adds the entry of the function `name` of `package`, or returns false if it has one.
+    pub fn add_in_package(&mut self, package: &str, name: &str, model: LibraryModel) -> bool {
+        let functions = self.packages.entry(package.to_string()).or_default();
+        add(functions, name, model)
     }
 
     /// Adds the entry for methods called `name`, or returns false if there is one.
     pub fn add_method(&mut self, name: &str, model: LibraryModel) -> bool {
         add(&mut self.methods, name, model)
+    }
+
+    /// Takes over the functions of packages that `newer` has, each in place of the entry of the
+    /// same function.
+    pub fn add_packages_of(&mut self, newer: Self) {
+        for (package, functions) in newer.packages {
+            self.packages.entry(package).or_default().extend(functions);
+        }
     }
 
     pub fn functions(&self) -> impl Iterator<Item = (&str, &LibraryModel)> {

@@ -33,13 +33,34 @@ esac
   send a large report to standard output, where all of it is held in memory: a SARIF report of
   1.4 GiB took 2.7 GiB of memory that way, and 0.7 GiB to a file.
 
+### Your libraries
+
+The scanner does not see into a library, and takes the result of a function there to carry what
+the arguments carry. `--vocab` says otherwise. This says that nothing of what `customlib.count`
+gets is in what it returns:
+
+```sh
+mkdir -p vocab/python
+cat > vocab/python/customlib.yaml <<'EOF'
+version: 1
+models:
+  - {package: customlib, function: count, flows: []}
+EOF
+"$scanner" scan --rules rules/ --vocab vocab .
+```
+
+An entry is about the result. What the function writes into its arguments is still guessed.
+
+[The README](../README.md#library-functions) has the format. A change that can edit the folder can
+hide its own finding with it, so review changes to it as you review changes to the rules.
+
 ## Exit codes
 
 | Code | Meaning | The job should |
 |---|---|---|
 | 0 | No finding, and nothing hit a limit or an error | pass |
 | 1 | Findings. The analysis may also be incomplete | fail, or as your policy says |
-| 2 | The command, a rule or the configuration is wrong, or the report was not written | fail |
+| 2 | The command, a rule, a vocab file or the configuration is wrong, or the report was not written | fail |
 | 3 | No finding, but something was not analysed | not call it clean |
 | 137 | The scanner was killed, mostly for lack of memory (`OOMKilled`) | fail, and give it more |
 

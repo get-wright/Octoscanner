@@ -70,6 +70,8 @@ pub struct ImportedNames {
     repeated: Vec<AstNodeId>,
     /// The names that can only be a module. Sorted.
     modules: Vec<AstNodeId>,
+    /// The names that one import binds, and nothing else may. Sorted.
+    sure: Vec<AstNodeId>,
 }
 
 /// Collects the entries of an [`ImportedNames`].
@@ -112,6 +114,11 @@ impl ImportedNamesBuilder {
         self.0.modules.push(node);
     }
 
+    /// Records that one import binds `node`, and nothing else may.
+    pub fn insert_sure(&mut self, node: AstNodeId) {
+        self.0.sure.push(node);
+    }
+
     pub fn finish(self) -> ImportedNames {
         let mut table = self.0;
         table.repeated.sort_unstable();
@@ -120,6 +127,9 @@ impl ImportedNamesBuilder {
         table.modules.sort_unstable();
         table.modules.dedup();
         table.modules.shrink_to_fit();
+        table.sure.sort_unstable();
+        table.sure.dedup();
+        table.sure.shrink_to_fit();
         table.uses.sort_unstable();
         table.uses.dedup();
         table.uses.shrink_to_fit();
@@ -144,6 +154,11 @@ impl ImportedNames {
         self.modules.binary_search(&node).is_ok()
     }
 
+    /// Whether one import binds the name at `node`, and nothing else may.
+    pub fn is_sure(&self, node: AstNodeId) -> bool {
+        self.sure.binary_search(&node).is_ok()
+    }
+
     /// The names of `node`.
     pub fn of(&self, node: AstNodeId) -> impl Iterator<Item = NameUse> + Clone + '_ {
         let uses = &self.uses[self.uses.partition_point(|(at, _)| *at < node)..];
@@ -155,7 +170,7 @@ impl ImportedNames {
     pub fn text(&self, name: NameId) -> String {
         let last = self.last_part(name);
         match self.parent(name) {
-            Some(parent) => format!("{}.{last}", self.text(parent)),
+            Some(parent) => [&self.text(parent), ".", last].concat(),
             None => last.to_string(),
         }
     }

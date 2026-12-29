@@ -1852,8 +1852,12 @@ impl<'a> Resolver<'a> {
         self.publish(id, meaning, None);
         // In every state the name can have here.
         let values = was.map_or(values, |was| values.or(was));
-        if self.meaning(at, values).is_only_module() {
+        let in_every_state = self.meaning(at, values);
+        if in_every_state.is_only_module() {
             self.names.insert_module(id);
+        }
+        if in_every_state.is_one_import() {
+            self.names.insert_sure(id);
         }
     }
 

@@ -2,8 +2,8 @@
 //! that they follow the same values.
 
 use octo_core::{
-    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CallTarget, CapturedVar,
-    FunctionCfg, IlNodeId, ImportedReceiver, LibraryModel, Lval, ParamRef, Place, Rval, RvalKind,
+    CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CallTarget, CapturedVar, FunctionCfg,
+    IlNodeId, ImportedReceiver, LibraryModel, Lval, ParamRef, Place, ProgramModel, Rval, RvalKind,
     SecondNames, SelfArg, SymbolId, VarBase, Vocab, Write,
 };
 use std::collections::BTreeMap;
@@ -182,7 +182,7 @@ fn with_second_names(place: Lval, names: Option<&SecondNames>) -> impl Iterator<
 /// the names of library functions, so the name of a call alone does not tell.
 pub(crate) struct LibraryCalls<'a> {
     pub(crate) vocab: &'a Vocab,
-    pub(crate) call_graph: &'a CallGraph,
+    pub(crate) model: &'a ProgramModel,
     pub(crate) cfg: &'a FunctionCfg,
 }
 
@@ -191,19 +191,22 @@ impl<'a> LibraryCalls<'a> {
     /// none that fits, it counts as a call to the library function.
     fn may_go_to_project(&self, instr: IlNodeId) -> bool {
         let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
-        let site = self.call_graph.site(&key);
+        let site = self.model.call_graph.site(&key);
         site.is_some_and(|site| !site.resolution.targets().is_empty())
     }
 
     /// The model that says what `call`, the instruction `instr`, does.
     ///
-    /// An entry that says no more than is guessed of any call gives none, whether its flows are
-    /// unknown or are those of the guess. A function of the project may have its name, and the
-    /// guess is right for both.
+    /// An entry of a plain name or of a method that says no more than is guessed of any call
+    /// gives none, whether its flows are unknown or are those of the guess. A function of the
+    /// project may have its name, and the guess is right for both.
     pub(crate) fn model(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         // A variable that has the name of a library function is not that function.
         if self.cfg.nesting.called.contains_key(&instr) {
             return None;
+        }
+        if let Some(model) = self.described(instr, call) {
+            return Some(model);
         }
         // A function in a module has nothing to do with the method of that name.
         if self.cfg.imported_receivers.get(&instr) == Some(&ImportedReceiver::Module) {
@@ -217,15 +220,29 @@ impl<'a> LibraryCalls<'a> {
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
-    /// The model that says what the call `instr` returns, out of `model`, the one that says what
-    /// it does. None for a call on an [imported receiver](ImportedReceiver), whose result is
-    /// guessed.
+    /// The entry of the library function that `call` surely calls, found by its full name.
+    fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
+        let model = self.vocab.of_full_name(self.cfg, call)?;
+        // Source in the scan wins over an entry: that of its package, and what the call may go to.
+        let (package, _) = self.cfg.full_name(call)?;
+        let own = &self.model.own_packages;
+        let is_own = own.holds(package, self.cfg.file) || self.may_go_to_project(instr);
+        (!is_own).then_some(model)
+    }
+
+    /// The model that says what `call` returns, out of `model`, the one that says what it does.
+    /// None for a call on an [imported receiver](ImportedReceiver) that has no entry of its full
+    /// name: its result is guessed.
     pub(crate) fn result_model(
         &self,
         instr: IlNodeId,
+        call: &CallInstr,
         model: Option<&'a LibraryModel>,
     ) -> Option<&'a LibraryModel> {
-        model.filter(|_| !self.cfg.imported_receivers.contains_key(&instr))
+        match self.cfg.imported_receivers.get(&instr) {
+            None => model,
+            Some(_) => self.described(instr, call),
+        }
     }
 
     /// The entry for what `call` names: that of a method if it has a receiver, or else that of a
@@ -245,6 +262,7 @@ impl<'a> LibraryCalls<'a> {
     pub(crate) fn exposed_places(&self, instr: IlNodeId, call: &CallInstr) -> Vec<(usize, Lval)> {
         let cfg = self.cfg;
         let site = self
+            .model
             .call_graph
             .site(&CallSiteKey::new(cfg.file, cfg.callable, instr));
         let is_followed = site.is_some_and(|site| {
@@ -355,28 +373,50 @@ pub(crate) fn extract_buffer_lval(rv: &Rval) -> Option<Lval> {
 
 /// What each value that a call passes holds.
 pub(crate) struct CallValues<'a, T> {
+    pub(crate) call: &'a CallInstr,
     pub(crate) receiver: Option<&'a T>,
     pub(crate) args: &'a [T],
     pub(crate) kwargs: &'a [T],
 }
 
 impl<'a, T> CallValues<'a, T> {
-    /// The values passed at `place`. Keyword arguments have no position: they are passed after all
-    /// others, so a place that goes on to the last argument has them too.
+    /// The values that may be passed at `place`.
     pub(crate) fn at(&self, place: Place) -> impl Iterator<Item = &'a T> + use<'a, T> {
         let receiver = self.receiver.filter(|_| place == Place::Receiver);
-        let keywords: &[T] = match place {
-            Place::ArgsFrom(_) => self.kwargs,
-            Place::Receiver | Place::Arg(_) | Place::Result => &[],
-        };
-        let args = place.args(self.args);
+        let (args, keywords) = self.arguments_at(place);
         receiver.into_iter().chain(args).chain(keywords)
+    }
+
+    /// The arguments and keyword arguments that may be passed at `place`.
+    fn arguments_at(&self, place: Place) -> (&'a [T], &'a [T]) {
+        let first = match place {
+            Place::Arg(position) | Place::ArgsFrom(position) => position,
+            Place::Receiver | Place::Result => return (&[], &[]),
+        };
+        // With `*xs` or `**kw`, any argument may be at any position.
+        if self.call.unpacks_arguments() {
+            return (self.args, self.kwargs);
+        }
+        let is_written = first < self.args.len();
+        let args = if !is_written && self.call.packs() > 0 {
+            // `xs...` at the end also holds the positions after it.
+            &self.args[self.args.len().saturating_sub(1)..]
+        } else {
+            place.args(self.args)
+        };
+        // A keyword argument has no position: it may be at any that is not written.
+        let may_be_keyword = !is_written || matches!(place, Place::ArgsFrom(_));
+        let keywords = if may_be_keyword { self.kwargs } else { &[] };
+        (args, keywords)
     }
 }
 
 /// Whether `model` says what `call` does, and the variable that it stores in is known.
 pub(crate) fn is_modeled(model: Option<&LibraryModel>, call: &CallInstr) -> bool {
-    model.is_some_and(|model| !model.stores_in_receiver() || filled_receiver(model, call).is_some())
+    model.is_some_and(|model| {
+        !model.is_about_result
+            && (!model.stores_in_receiver() || filled_receiver(model, call).is_some())
+    })
 }
 
 /// The variable a passed value names, directly or behind `&`.

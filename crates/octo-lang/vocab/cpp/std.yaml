@@ -16,11 +16,11 @@ models:
   # Methods of which nothing says yet what they do (#287). As long as methods are not told apart by
   # type, each name holds for every type of `std`. Other than `unknown_receiver` says, the scanner
   # does not use these where the type of the object is unknown.
-  - {function: 'std::string::c_str', unknown_receiver: true, flows: unknown}
-  - {function: 'std::string::data', unknown_receiver: true, flows: unknown}
-  - {function: 'std::string::size', unknown_receiver: true, flows: unknown}
-  - {function: 'std::string::length', unknown_receiver: true, flows: unknown}
-  - {function: 'std::string::empty', unknown_receiver: true, flows: unknown}
-  - {function: 'std::string::begin', unknown_receiver: true, flows: unknown}
-  - {function: 'std::string::end', unknown_receiver: true, flows: unknown}
-  - {function: 'std::string::substr', unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: c_str, unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: data, unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: size, unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: length, unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: empty, unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: begin, unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: end, unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: substr, unknown_receiver: true, flows: unknown}

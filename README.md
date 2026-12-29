@@ -35,13 +35,64 @@ rules:
       - pattern: os.system(...)
 ```
 
+## Library functions
+
+Octoscanner does not see into a library. It takes the result of a function there to carry what the
+arguments carry, which is wrong for a function that returns a count. Describe such a function in a
+YAML file and pass the folder of your files with `--vocab`, which can be repeated. The sub-folder
+says the language: `python/` or `go/`.
+
+```yaml
+# vocab/python/customlib.yaml
+version: 1
+models:
+  - package: customlib   # the module in Python, the import path in Go
+    function: count
+    flows: []            # the result carries no taint
+  - package: customlib
+    function: join
+    flows:               # all that reaches the result
+      - {from: arg1.., to: result}
+```
+
+```sh
+./octoscanner scan --rules /path/to/rules --vocab vocab /path/to/project
+```
+
+An entry holds for every rule, however the function is imported: `import customlib as c`,
+`from customlib import count as n`, a Go package alias, or a dot import if only one package is
+imported that way. Not followed yet: a module of your project that passes the function on. After
+`from customlib import count` in `util.py`, the entry does not count for `from util import count`.
+In Go, a package whose name is not what its path ends in (leaving out a version, `go-` and `-go`) is
+found only under an alias, and a generic call such as `customlib.Count[int](x)` gets no entry. An
+entry that fits no call gives no message yet (#280).
+
+- An entry is about the result. What the function writes into its arguments is still guessed.
+- The note that a call could not be resolved goes only if at most one value written as an argument
+  is not a literal. With two, as in `apply(callback, data)`, `join(base, name)` or `fill([out,
+  data])`, it stays, and `--strict-complete` then ends with exit code 3. In Go it also stays for a
+  call as the only argument (`Count(load())`), for `xs...` and for a deferred call.
+- A name counts only if one import binds it and nothing else may: not where a later `import *`, or
+  an older value of the name, may be what is called.
+- Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
+- A keyword argument counts for `arg1..`, and for `arg1` if the call passes no second argument by
+  position. With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts
+  for the positions after it too.
+- If the module or Go package of an entry is in the scan, the entry does not count: its source says
+  what it does. "In the scan" means files that are scanned, so a copy in `vendor/` does not count.
+  For a Python file, a file or folder of that name beside it counts too. A scan of the package's
+  own folder (`octoscanner scan customlib/`) does not find it under that name.
+- Not supported yet: methods (`type`), flows to anything but `result`, and C and C++.
+- A mistake in a file stops the command with exit code 2, before anything is searched. A folder
+  `vocab` in the scanned project counts only if you name it.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | No finding, and nothing hit a limit or an error. |
 | 1 | Findings. The report says whether the analysis was complete. |
-| 2 | The command, a rule or the configuration is wrong, or the report could not be written. |
+| 2 | The command, a rule, a vocab file or the configuration is wrong, or the report could not be written. |
 | 3 | No finding, but something was not analysed. Do not read this as clean. |
 
 [The guide for CI jobs](https://github.com/get-wright/Octoscanner/blob/main/docs/ci-guide.md)

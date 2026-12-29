@@ -1531,6 +1531,7 @@ pub fn build_c_program_model_from_summaries(
         probed_missing_paths,
         resolved_roots: Vec::new(),
         incomplete: incomplete_set.into_iter().collect(),
+        own_packages: Default::default(),
     }
 }
 

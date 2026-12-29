@@ -126,6 +126,8 @@ impl SlowLoop {
             live_out_words: 0,
             live_out: vec![],
             indirect_call_targets: BTreeMap::new(),
+            full_names: Default::default(),
+            one_value_calls: Default::default(),
             unfollowed: BTreeMap::new(),
             nesting: Default::default(),
             unreached: Vec::new(),

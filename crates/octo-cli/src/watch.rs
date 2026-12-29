@@ -13,6 +13,7 @@ use crate::scan::{
     language_for_path, normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots,
     validate_scan_config, warn_of_unused_ignore_files,
 };
+use crate::vocab_folders::read_vocab_folders;
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher, path_is_missing};
 use globset::GlobSet;
 use ignore::WalkBuilder;
@@ -73,7 +74,7 @@ fn discover_rule_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             })?;
             unique.entry(canon).or_insert_with(|| path.clone());
         } else if meta.is_dir() {
-            collect_yaml_files(path, &mut unique)?;
+            collect_yaml_files(path, "rules", &mut unique)?;
         } else {
             return Err(format!(
                 "`--rules` path `{}` is neither a regular file nor a directory",
@@ -84,13 +85,14 @@ fn discover_rule_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(unique.into_values().collect())
 }
 
-fn collect_yaml_files(dir: &Path, out: &mut BTreeMap<PathBuf, PathBuf>) -> Result<(), String> {
+/// The paths in the folder `dir` of `what`, sorted.
+pub(crate) fn sorted_entries(dir: &Path, what: &str) -> Result<Vec<PathBuf>, String> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|err| format!("failed to read rules directory `{}`: {err}", dir.display()))?
+        .map_err(|err| format!("failed to read {what} directory `{}`: {err}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| {
             format!(
-                "failed to iterate rules directory `{}`: {err}",
+                "failed to iterate {what} directory `{}`: {err}",
                 dir.display()
             )
         })?
@@ -98,12 +100,20 @@ fn collect_yaml_files(dir: &Path, out: &mut BTreeMap<PathBuf, PathBuf>) -> Resul
         .map(|e| e.path())
         .collect();
     entries.sort();
+    Ok(entries)
+}
 
-    for entry in entries {
+/// Adds the YAML files in the folder `dir` of `what` to `out`, by their canonical paths.
+pub(crate) fn collect_yaml_files(
+    dir: &Path,
+    what: &str,
+    out: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<(), String> {
+    for entry in sorted_entries(dir, what)? {
         let meta = fs::metadata(&entry)
             .map_err(|err| format!("failed to access `{}`: {err}", entry.display()))?;
         if meta.is_dir() {
-            collect_yaml_files(&entry, out)?;
+            collect_yaml_files(&entry, what, out)?;
         } else if meta.is_file() && is_yaml_file(&entry) {
             let canon = fs::canonicalize(&entry)
                 .map_err(|err| format!("failed to canonicalize `{}`: {err}", entry.display()))?;
@@ -1010,6 +1020,14 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         }
     };
 
+    let vocabs = match read_vocab_folders(&config.scan.vocab) {
+        Ok(vocabs) => vocabs,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
     // Fail closed on invalid initial rules BEFORE starting the watcher.
     let initial_loaded = match read_rule_files(&config.rules) {
         Ok(loaded) => loaded,
@@ -1057,6 +1075,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         include: config.scan.include.clone(),
         exclude: config.scan.exclude.clone(),
         include_tests: config.scan.include_tests,
+        vocabs: Arc::new(vocabs),
         strict_complete: config.scan.strict_complete,
         report_lost_taint: config.scan.report_lost_taint,
         jobs: config.scan.jobs,

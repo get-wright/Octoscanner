@@ -38,7 +38,8 @@ use octo_lang::{
     extract_go_file_summary, file_name, is_c_header_path, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
     parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
-    preprocess_and_lower_cpp_file, vocab,
+    preprocess_and_lower_cpp_file,
+    vocab::{self, Vocabs},
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
@@ -431,6 +432,9 @@ pub struct EngineConfig {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub include_tests: bool,
+    /// What is known of library functions, the entries of `--vocab` among them. It does not
+    /// change while the engine lives.
+    pub vocabs: Arc<Vocabs>,
     pub strict_complete: bool,
     /// Run the lost-taint pass, as `strict_complete` also does.
     pub report_lost_taint: bool,
@@ -464,6 +468,7 @@ impl Default for EngineConfig {
             include: Vec::new(),
             exclude: Vec::new(),
             include_tests: false,
+            vocabs: Arc::default(),
             strict_complete: false,
             report_lost_taint: false,
             jobs: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
@@ -1989,6 +1994,7 @@ impl WorkspaceEngine {
         let max_file_bytes = self.config.max_file_bytes;
         let c_meta_ref = self.c_build_metadata.as_ref();
         let go_target_ref = &go_target;
+        let go_vocab = &self.config.vocabs.go;
 
         // Compute cold-bulk-load flag BEFORE `parse_one` so Python drops `FileCfgs` immediately
         // inside each worker instead of accumulating all 2,791 `Arc<FileCfgs>` in `parsed_results`.
@@ -2075,8 +2081,14 @@ impl WorkspaceEngine {
                 let (go_summary, cfgs_arc) = if has_taint_rules && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                     match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, &flat_specs));
-                    let summary =
-                        extract_go_file_summary(fid, &rel_path, &lowered.ast, &cfgs, go_target_ref);
+                    let summary = extract_go_file_summary(
+                        fid,
+                        &rel_path,
+                        &lowered.ast,
+                        &cfgs,
+                        go_target_ref,
+                        go_vocab,
+                    );
                     cfgs.drop_symbols();
                     (Some(summary), Some(Arc::new(cfgs)))
                 } else {
@@ -2365,7 +2377,13 @@ impl WorkspaceEngine {
                 let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                 let specs = &match_out.raw_taint_specs;
                 match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
-                let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
+                let summary = extract_file_index_summary(
+                    fid,
+                    &rel_path,
+                    &lowered,
+                    &cfgs,
+                    &self.config.vocabs.python,
+                );
                 cfgs.drop_symbols();
                 if rule_subset.is_none()
                     && let Some(specs_map) = raw_specs.as_deref()
@@ -2653,15 +2671,27 @@ impl WorkspaceEngine {
                 let mut extracted_go = None;
                 if needs_py_summary && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                    let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
+                    let summary = extract_file_index_summary(
+                        fid,
+                        &rel_path,
+                        &lowered,
+                        &cfgs,
+                        &self.config.vocabs.python,
+                    );
                     cfgs.drop_symbols();
                     let sm = FileSpanMap::from_file_cfgs(&cfgs);
                     extracted_py = Some((summary, sm, Arc::new(cfgs)));
                     need_index_rebuild = true;
                 } else if needs_go_summary && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                    let summary =
-                        extract_go_file_summary(fid, &rel_path, &lowered.ast, &cfgs, &go_target);
+                    let summary = extract_go_file_summary(
+                        fid,
+                        &rel_path,
+                        &lowered.ast,
+                        &cfgs,
+                        &go_target,
+                        &self.config.vocabs.go,
+                    );
                     cfgs.drop_symbols();
                     extracted_go = Some((summary, Arc::new(cfgs)));
                     self.go_dirty = true;
@@ -2769,7 +2799,13 @@ impl WorkspaceEngine {
                         }
                     } else {
                         let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                        let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
+                        let summary = extract_file_index_summary(
+                            fid,
+                            &rel_path,
+                            &lowered,
+                            &cfgs,
+                            &self.config.vocabs.python,
+                        );
                         cfgs.drop_symbols();
                         let sm = FileSpanMap::from_file_cfgs(&cfgs);
                         drop(lowered.ast);
@@ -3066,7 +3102,7 @@ impl WorkspaceEngine {
                         cfgs: &cfg_map,
                         raw_specs_by_file: &raw_specs_by_file,
                         rule_id: job.rule_id,
-                        library_models: vocab::python(),
+                        library_models: &self.config.vocabs.python,
                         limits: &taint_limits,
                         dirty_files: dirty_for_rule,
                         changed_span_maps: &changed_span_refs,
@@ -3282,7 +3318,7 @@ impl WorkspaceEngine {
                     self.pool.as_ref(),
                     &self.go_program_model,
                     &files,
-                    vocab::go(),
+                    &self.config.vocabs.go,
                     LostTaint::FoundBySolve,
                     &taint_limits,
                 );
@@ -3731,10 +3767,11 @@ impl WorkspaceEngine {
     ) {
         // Set aside while loading files borrows the engine.
         let model = std::mem::take(&mut self.program_model);
+        let vocabs = Arc::clone(&self.config.vocabs);
         let mut passes: Vec<(RuleId, LostTaintPass<'_>)> = solved
             .iter_mut()
             .map(|(_, rule_id, cache, ..)| {
-                let pass = cache.lost_taint_pass(&model, vocab::python(), *limits, dirty_files);
+                let pass = cache.lost_taint_pass(&model, &vocabs.python, *limits, dirty_files);
                 (*rule_id, pass)
             })
             .collect();

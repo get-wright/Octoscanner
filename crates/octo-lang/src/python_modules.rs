@@ -4,9 +4,10 @@
 //! to the program and in the folders of its path, so the answer depends on who asks.
 
 use crate::python_index::path_to_module_name;
-use octo_core::FileId;
+use octo_core::{FileId, OwnPackages};
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
+use std::sync::Arc;
 
 /// A folder that Python code is imported from.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,6 +62,8 @@ pub(crate) struct PythonModules {
     roots: Vec<PythonRoot>,
     by_name: FxHashMap<String, Vec<Entry>>,
     places: FxHashMap<FileId, ModulePlace>,
+    /// What the scan holds, for the entries of a vocab.
+    pub(crate) own: Arc<OwnPackages>,
 }
 
 impl PythonModules {
@@ -94,6 +97,13 @@ impl PythonModules {
 
     /// `around` are the roots `file` is under.
     fn add(&mut self, rel_path: &str, file: FileId, around: &[usize]) {
+        let folder = &rel_path[..rel_path.rfind('/').map_or(0, |at| at + 1)];
+        let own = Arc::make_mut(&mut self.own);
+        own.folders.insert(file, folder.into());
+        let stem = rel_path.rsplit_once('.').map_or(rel_path, |(stem, _)| stem);
+        let ends = stem.match_indices('/').map(|(at, _)| at);
+        let paths = ends.chain([stem.len()]).map(|end| stem[..end].to_string());
+        own.paths.extend(paths);
         let mut place = None;
         for &root in around {
             let Some((name, is_package)) = path_to_module_name(rel_path, &self.roots[root].dir)
@@ -126,6 +136,9 @@ impl PythonModules {
     fn insert(&mut self, name: &str, root: usize, file: Option<FileId>, is_package: bool) {
         if name.is_empty() && file.is_none() {
             return;
+        }
+        if file.is_some() {
+            Arc::make_mut(&mut self.own).names.insert(name.into());
         }
         let entry = Entry {
             root,

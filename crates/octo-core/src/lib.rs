@@ -39,8 +39,8 @@ pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,
 };
 pub use program::{
-    CallGraph, CallResolution, CallSiteKey, CallSiteMeta, FuncMeta, PathExistenceProbe,
-    ProgramModel, SelfArg, SelfArgs,
+    CallGraph, CallResolution, CallSiteKey, CallSiteMeta, FuncMeta, OwnPackages,
+    PathExistenceProbe, ProgramModel, SelfArg, SelfArgs,
 };
 pub use report::{
     CompletenessReport, CompletenessSummary, ExitCode, Finding, IncompleteDiagnostic,

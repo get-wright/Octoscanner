@@ -1,9 +1,6 @@
 # The predeclared functions of Go and those of `unsafe`. The format is explained at the top of
-# `vocab/c/libc.yaml`. A function of a package is named by the quoted path of the package, as in
-# `"net/http".Get`, whatever the file calls the package. No method is spelled like that, so one of
-# the same name is not mistaken for it. After a dot import (`import . "unsafe"`) the bare name is
-# left, which finds no entry. A function of the project with the name of a predeclared one is what
-# is called instead.
+# `vocab/c/libc.yaml`. A function of the project with the name of a predeclared one is what is
+# called instead.
 version: 1
 models:
   # `copy(dst, src)` writes elements of `dst` and keeps the others.
@@ -14,9 +11,9 @@ models:
     flows: [{from: arg0, to: result}, {from: arg1.., to: result, write: append}]
 
   # These look only at the type of their argument.
-  - {function: '"unsafe".Sizeof', flows: []}
-  - {function: '"unsafe".Alignof', flows: []}
-  - {function: '"unsafe".Offsetof', flows: []}
+  - {package: unsafe, function: Sizeof, flows: []}
+  - {package: unsafe, function: Alignof, flows: []}
+  - {package: unsafe, function: Offsetof, flows: []}
 
   # Known, but nothing says yet what they do.
   - {function: cap, flows: unknown}

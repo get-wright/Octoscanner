@@ -1,11 +1,11 @@
 //! The reader of vocab files, and the shipped ones.
 
 use octo_core::{Fill, Flow, LibraryModel, Place, Vocab, Write};
-use octo_lang::vocab::{self, VocabError};
+use octo_lang::vocab::{self, Author, VocabError};
 
 fn read(source: &str) -> Result<Vocab, VocabError> {
     let mut entries = Vocab::default();
-    vocab::read(&mut entries, "v.yaml", source)?;
+    vocab::read(Author::Shipped, &mut entries, "v.yaml", source)?;
     Ok(entries)
 }
 
@@ -37,6 +37,7 @@ models:
             flow(Place::ArgsFrom(0), Place::Result, Write::Part),
         ]),
         fills: Vec::new(),
+        is_about_result: false,
     };
     assert_eq!(entries.function("std::sprintf"), Some(&sprintf));
     let fgets = entries.function("::fgets").unwrap();
@@ -50,18 +51,46 @@ models:
     assert_eq!(moves.flows, None);
 }
 
-/// `std::` and `::` before a name mean the C function, in an entry as in a call.
+/// `std::` and `::` before the name in a call mean the C function.
 #[test]
-fn a_name_may_be_written_with_std() {
+fn a_call_may_write_std_before_a_name() {
     let source = "version: 1
 models:
-  - {function: 'std::getline', flows: []}
-  - {function: '::abort', flows: []}
+  - {function: getline, flows: []}
+  - {function: abort, flows: []}
 ";
     let entries = read(source).unwrap();
     for name in ["getline", "std::getline", "abort", "::abort"] {
         assert!(entries.function(name).is_some(), "{name}");
     }
+}
+
+/// A function of a package is found by its full name alone, as Python writes it and as a Go call
+/// has it.
+#[test]
+fn a_function_of_a_package_is_found_by_its_full_name() {
+    let entries = read(
+        "version: 1
+models:
+  - {package: os.path, function: join, flows: []}
+  - {package: gopkg.in/yaml.v3, function: Unmarshal, flows: []}
+  - {function: join, flows: []}
+",
+    )
+    .unwrap();
+    for (package, name) in [("os.path", "join"), ("gopkg.in/yaml.v3", "Unmarshal")] {
+        assert!(
+            entries.in_package(package, name).is_some(),
+            "{package} {name}"
+        );
+    }
+    for (package, name) in [("path", "join"), ("os", "path"), ("yaml", "Unmarshal")] {
+        assert!(
+            entries.in_package(package, name).is_none(),
+            "{package} {name}"
+        );
+    }
+    assert!(entries.function("Unmarshal").is_none() && entries.function("os.path.join").is_none());
 }
 
 /// A method with `unknown_receiver` is found by its name alone, whatever its type is, and is not
@@ -71,17 +100,18 @@ fn a_method_is_found_by_its_name() {
     let entries = read(
         "version: 1
 models:
-  - function: list.append
+  - type: list
+    function: append
     unknown_receiver: true
     flows: [{from: arg0.., to: receiver, write: append}]
-  - {function: 'std::string::substr', unknown_receiver: true, flows: unknown}
+  - {type: 'std::string', function: substr, unknown_receiver: true, flows: unknown}
   - {function: append, flows: []}
 ",
     )
     .unwrap();
     assert!(entries.method("append").unwrap().stores_in_receiver());
     assert!(entries.method("substr").is_some());
-    assert!(entries.function("list.append").is_none() && entries.function("substr").is_none());
+    assert!(entries.in_package("list", "append").is_none() && entries.function("substr").is_none());
     assert!(!entries.function("append").unwrap().stores_in_receiver());
 }
 
@@ -158,19 +188,39 @@ fn a_mistake_is_reported_with_its_place() {
             "not valid YAML",
         ),
         (
-            model("    flows: []\n  - function: std::f\n    flows: []\n"),
-            "5:15",
-            "has an entry already",
-        ),
-        (
             model("    flows: []\n  - function: \"\"\n    flows: []\n"),
             "5:15",
             "name of a function",
         ),
         (
-            model("    flows: []\n  - function: \"std::\"\n    flows: []\n"),
+            model("    flows: []\n  - function: std::g\n    flows: []\n"),
             "5:15",
-            "name of a function",
+            "`function` is a name of letters, digits and `_`",
+        ),
+        (
+            model("    flows: []\n  - function: os.getenv\n    flows: []\n"),
+            "5:15",
+            "`function` is a name of letters, digits and `_`",
+        ),
+        (
+            model("    flows: []\n  - function: '\"os\"'\n    flows: []\n"),
+            "5:15",
+            "`function` is a name of letters, digits and `_`",
+        ),
+        (
+            model("    package: \"\"\n    flows: []\n"),
+            "4:14",
+            "expected the name of a package",
+        ),
+        (
+            model("    package: '\"os\"'\n    flows: []\n"),
+            "4:14",
+            "expected the name of a package",
+        ),
+        (
+            model("    package: p\n    flows: []\n  - {package: p, function: f, flows: []}\n"),
+            "6:28",
+            "the function `p.f` has an entry already",
         ),
         (
             model("    arguments: 3..2\n    flows: []\n"),
@@ -236,39 +286,48 @@ fn a_mistake_is_reported_with_its_place() {
             "missing `to`",
         ),
         (
-            model("    unknown_receiver: false\n    flows: []\n"),
-            "4:23",
+            model("    type: list\n    unknown_receiver: false\n    flows: []\n"),
+            "5:23",
             "without `unknown_receiver: true` is not supported yet",
         ),
         (
-            flow("{from: receiver, to: result}"),
-            "3:15",
-            "without `unknown_receiver: true` is not supported yet",
-        ),
-        (
-            flow("{from: arg0, to: receiver}"),
-            "3:15",
+            model("    type: list\n    flows: []\n"),
+            "4:11",
             "without `unknown_receiver: true` is not supported yet",
         ),
         (
             model("    unknown_receiver: true\n    flows: []\n"),
-            "3:15",
-            "a method is named with its type",
+            "4:23",
+            "`unknown_receiver` is for a method, which has a `type`",
         ),
         (
-            "version: 1\nmodels:\n  - {function: 'std::f', unknown_receiver: true, flows: []}\n"
-                .to_string(),
-            "3:16",
-            "a method is named with its type",
+            model("    type: \"\"\n    unknown_receiver: true\n    flows: []\n"),
+            "4:11",
+            "expected the name of a type",
+        ),
+        (
+            model("    package: p\n    type: T\n    unknown_receiver: true\n    flows: []\n"),
+            "5:11",
+            "`package` or `type`, not both",
+        ),
+        (
+            flow("{from: receiver, to: result}"),
+            "3:15",
+            "`receiver` is for a method, which has a `type`",
+        ),
+        (
+            flow("{from: arg0, to: receiver}"),
+            "3:15",
+            "`receiver` is for a method, which has a `type`",
         ),
         (
             "version: 1
 models:
-  - {function: list.append, unknown_receiver: true, flows: []}
-  - {function: deque.append, unknown_receiver: true, flows: []}
+  - {type: list, function: append, unknown_receiver: true, flows: []}
+  - {type: deque, function: append, unknown_receiver: true, flows: []}
 "
             .to_string(),
-            "4:16",
+            "4:29",
             "the method `append` has an entry already",
         ),
     ];
@@ -286,7 +345,7 @@ models:
 fn a_function_of_an_earlier_file_cannot_have_a_second_entry() {
     let entry = "version: 1\nmodels:\n  - {function: f, flows: []}\n";
     let mut entries = read(entry).unwrap();
-    let error = vocab::read(&mut entries, "w.yaml", entry).unwrap_err();
+    let error = vocab::read(Author::Shipped, &mut entries, "w.yaml", entry).unwrap_err();
     assert_eq!(
         error.to_string(),
         "w.yaml:3:16: the function `f` has an entry already"
@@ -332,9 +391,10 @@ fn the_shipped_files_of_python_and_go_load() {
     assert!(python.function("append").is_none() && python.method("len").is_none());
     assert!(go.function("len").is_some_and(|len| len.flows.is_none()));
     assert!(
-        go.function("\"unsafe\".Sizeof")
+        go.in_package("unsafe", "Sizeof")
             .is_some_and(LibraryModel::only_reads)
     );
+    assert!(go.function("Sizeof").is_none());
     let flow = |from, to, write| Flow { from, to, write };
     let append = [
         flow(Place::Arg(0), Place::Result, Write::Part),
