@@ -28,7 +28,7 @@
 # `append` keep its taint, and `replace` does not. For `result` only `append` differs: the value is
 # added as an element. A write to `receiver` always adds. Only an argument that is surely the one
 # written, and is a whole value, is left without what it held, and only if a source of the write is
-# surely passed.
+# surely passed. If several flows write one argument, it is replaced only if all of them say so.
 #
 # `flows: []` passes nothing on. `flows: unknown` does not say: the effect is guessed, as for a
 # function without an entry. An entry with only `{from: arg0.., to: result}` is what is guessed too;
@@ -42,11 +42,13 @@
 # by the name alone, which a function of the project may have too.
 #
 # A file of `--vocab` has entries with `package`, `function`, `flows`, and may have `parameters`
-# and `only_reads`. An entry with a flow into an argument, or with `only_reads: true`, is complete,
-# as the shipped ones are: the function writes the arguments that its flows name and no other, and
-# it calls none of them. Any other entry of a user is about the result: what the function writes
-# into its arguments is still guessed. A call of a complete entry keeps its note if a write that
-# the flows say cannot be followed. `only_reads` beside a flow into an argument is a mistake.
+# and `only_reads`. What such an entry writes is tainted as a whole, and its `replace` counts only
+# where the call surely runs before what follows it. An entry with a flow into an argument, or with
+# `only_reads: true`, is complete, as the shipped ones are: the function writes the arguments that
+# its flows name and no other, and it calls none of them. Any other entry of a user is about the
+# result: what the function writes into its arguments is still guessed. A call of a complete entry
+# keeps its note if a write that the flows say cannot be followed, or if `parameters` does not name
+# one of its keywords. `only_reads` beside a flow into an argument is a mistake.
 #
 # An entry with a `type` describes a method:
 #

@@ -99,12 +99,18 @@ models:
     flows: [{from: data, to: v}]   # v gets what data holds, the error nothing
 ```
 
-`to` is `argN`, `argN..`, a parameter name or `result`. `write` says what is left of what the
-argument held. `part`, which counts if it is missing, and `append` keep its taint. `replace` drops
-it, but only for an argument that is surely the one written and is a variable by itself, or `&x` in
-Go, and only if a source of the write is surely passed. A part (`self.out`, `b[1:]`), another name
-of the object, a keyword without `parameters`, a source that is only `vs...` and a `go` statement
-keep the taint.
+`to` is `argN`, `argN..`, a parameter name or `result`. An entry says that data arrives in an
+argument, not under which name: every part of it gets all that the source holds.
+
+`write` says what is left of what the argument held. `part`, which counts if it is missing, and
+`append` keep its taint. `replace` drops it, but only if all of this is sure:
+
+- The argument is the one written and is a variable by itself, or `&x` in Go. A part (`self.out`,
+  `b[1:]`), another name of the object and a keyword without `parameters` keep the taint.
+- A source of the write is passed. One that is only `vs...` may be none.
+- The call runs before what follows it: it is a statement, or what an assignment or `return` gets,
+  and no `with` or `match` is around it. `err := json.Unmarshal(data, &v)` replaces.
+  `if p.Set(&o, x) != nil`, `ok and repl(o, x)`, a comprehension, `go` and `defer` keep the taint.
 
 What an entry says about the arguments decides what else is assumed:
 
@@ -133,9 +139,21 @@ For a function that changes nothing:
 
 A write is followed into a variable or a part of one. It is not followed into a value made at the
 call (`fill([a, b], x)`, `fill(a or b, x)`, `Decode(&T{Out: &o})`), into what a call returns
-(`Fill(any(&o), x)`, `fill(x.get(), y)`), or from a deferred call. There the call keeps its note,
-also with a complete entry. One gap has no note: what is written under a second name of an object
-does not reach the first (after `b = a` in Python, `fill(b, x)` leaves `a` as it was).
+(`Fill(any(&o), x)`, `fill(x.get(), y)`), into what `*xs`, `**kw` or `xs...` hold, or from a
+deferred call. There the call keeps its note, also with a complete entry. So does a call of a
+complete entry with a keyword that `parameters` does not name.
+
+Two gaps have no note:
+
+- What is written under a second name of an object does not reach the first: after `c = self.cfg`
+  in Python, `fill(c, x)` leaves `self.cfg` as it was, and after `c := &s.Conf` in Go, `Fill(c, x)`
+  leaves `s.Conf`. An assignment to `c.name` is followed no further. So `replace` through one name
+  leaves out what is written later through another: after `b = a`, `repl(a, "x")` and
+  `b.append(src())`, `a` is clean, and so is `a` in Go after `a := s`, `Repl(a, "x")` and
+  `s[0] = src()`.
+- A function of the project that gets the source as its parameter keeps the names that the source is
+  stored under. With `def load_into(o, d): decode(d, o)`, `m["name"] = src()` and `load_into(c, m)`
+  reach `c`, but not `c.name`. A value that is tainted as a whole arrives.
 
 A length or size needs no key (there is no `measures`): name in `from` only the arguments whose data
 is passed on. A rule can still use a length as its sink.
