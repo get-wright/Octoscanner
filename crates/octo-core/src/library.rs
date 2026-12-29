@@ -224,10 +224,10 @@ impl Vocab {
         call: &CallInstr,
     ) -> Option<Box<LibraryPackages>> {
         let model = self.of_full_name(cfg, call)?;
-        let (package, _) = cfg.full_name(call).filter(|_| model.explains(cfg, call))?;
-        let mut packages = vec![package.into()];
-        packages.extend_from_slice(cfg.factory_packages(call));
-        Some(Box::new(LibraryPackages(packages)))
+        model.explains(cfg, call).then(|| {
+            let packages = cfg.library_packages(call).map(Box::from).collect();
+            Box::new(LibraryPackages(packages))
+        })
     }
 
     /// The entry for a method called `name`, whatever the type of the object is.

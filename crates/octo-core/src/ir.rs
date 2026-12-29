@@ -467,7 +467,14 @@ impl FunctionCfg {
     }
 
     /// An in-project factory invalidates its vocab return type as well as its own flows.
-    pub fn factory_packages(&self, call: &CallInstr) -> &[Box<str>] {
+    pub fn library_packages<'a>(&'a self, call: &'a CallInstr) -> impl Iterator<Item = &'a str> {
+        let package = self.full_name(call).map(|(package, _)| package);
+        package
+            .into_iter()
+            .chain(self.factory_packages(call).iter().map(AsRef::as_ref))
+    }
+
+    fn factory_packages(&self, call: &CallInstr) -> &[Box<str>] {
         if let CallTarget::Direct {
             origin_ast: Some(id),
             ..

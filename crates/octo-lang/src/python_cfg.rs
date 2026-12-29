@@ -2411,7 +2411,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
 /// Whether `target` takes the elements of a value: `a, b`, `[a, b]` or `*a`. As they are not told
 /// apart, each part of it gets the whole value.
-fn is_unpacked(ast: &NormalizedAst, target: AstNodeId) -> bool {
+pub(crate) fn is_unpacked(ast: &NormalizedAst, target: AstNodeId) -> bool {
     use ContainerKind::{List, Tuple};
     let node = ast.node(target);
     node.kind == AstNodeKind::Parameter

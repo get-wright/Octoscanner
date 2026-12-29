@@ -139,6 +139,17 @@ impl<'a> Hints<'a> {
         self.qualify(ty)
     }
 
+    /// Lowering wraps the pointee in a unary value when it follows a pointer variable.
+    pub(crate) fn is_pointer(&self, value: &octo_core::Rval) -> bool {
+        value
+            .origin_ast
+            .is_some_and(|id| match self.ast.node(id).kind {
+                AstNodeKind::Identifier => true,
+                AstNodeKind::UnaryOp => matches!(self.ast.op_text(id), "&" | "*"),
+                _ => false,
+            })
+    }
+
     /// The type of a literal, an assertion or the allocation made by the built-in new.
     pub(crate) fn expression(&self, id: AstNodeId) -> Option<String> {
         let ast = self.ast;

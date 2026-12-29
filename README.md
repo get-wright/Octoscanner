@@ -120,7 +120,8 @@ A write to the receiver adds to what it holds and accounts for the call's writes
 In Python the type can also come from `customlib.Box()` or an imported annotation such as
 `def read(box: customlib.Box)`. In Go it can come from a declaration such as `box *lib.Box`,
 a literal such as `&lib.Box{}`, or `new(lib.Box)`. Use the Go import path as `package` and the
-type name without a star as `type`.
+type name without a star as `type`. For a Go factory returning a value and an error, `returns`
+describes the first result only.
 
 A method entry applies only to its package and type. If the type is unknown or control paths
 disagree, the scanner keeps its usual behavior. Type inference follows local assignments and

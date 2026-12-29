@@ -1,22 +1,35 @@
-//! Receiver types declared by Python annotations.
+//! Receiver types declared by Python annotations and the names which may share fields.
 
-use crate::python_cfg::{is_annotation, surely_imported};
-use octo_core::{AstNodeId, AstNodeKind, FileSymbols, FunctionCfg, NormalizedAst};
-use rustc_hash::FxHashMap;
+use crate::python_cfg::{is_annotation, is_unpacked, surely_imported};
+use octo_core::{AstNodeId, AstNodeKind, FileSymbols, FunctionCfg, NormalizedAst, VarBase};
+use rustc_hash::{FxHashMap, FxHashSet};
 
-/// The imported type of each annotated target in this callable, keyed by the declaration.
-pub(crate) fn declarations(
-    ast: &NormalizedAst,
-    cfg: &FunctionCfg,
-    symbols: &FileSymbols,
-) -> FxHashMap<AstNodeId, String> {
-    let mut declared = FxHashMap::default();
+#[derive(Default)]
+pub(crate) struct Hints {
+    pub parameters: FxHashMap<VarBase, String>,
+    pub annotated: FxHashMap<AstNodeId, String>,
+    /// A bare annotation has no instruction. It applies to the first initialization on each path.
+    pub bare: FxHashMap<VarBase, (u32, String)>,
+    /// Lowering copies the whole right side into each target for taint. Only a matching
+    /// element can tell us the target's type, never the iterable's own type.
+    pub unpacked: FxHashMap<AstNodeId, Option<String>>,
+    pub shared: FxHashSet<VarBase>,
+}
+
+pub(crate) fn declarations(ast: &NormalizedAst, cfg: &FunctionCfg, symbols: &FileSymbols) -> Hints {
+    let mut hints = Hints::default();
     let Some(root) = cfg.origin_ast else {
-        return declared;
+        return hints;
     };
-    // `x: T` has no instruction. Attach the type to the first assignment that gives x a value.
-    let mut unassigned = FxHashMap::default();
-    let mut pending: Vec<_> = ast.child_ids(root).iter().rev().copied().collect();
+    let base = |id| {
+        let sym = symbols.symbol_for_node(id)?;
+        Some(if symbols.symbol(sym).is_global {
+            VarBase::Global(sym)
+        } else {
+            VarBase::Local(sym)
+        })
+    };
+    let mut pending = ast.child_ids(root).to_vec();
     while let Some(id) = pending.pop() {
         let children = ast.child_ids(id);
         let kind = ast.node(id).kind;
@@ -26,33 +39,62 @@ pub(crate) fn declarations(
         ) {
             continue;
         }
-        pending.extend(children.iter().rev().copied());
+        pending.extend_from_slice(children);
         if !matches!(kind, AstNodeKind::Parameter | AstNodeKind::Assign) {
             continue;
         }
         let &[target, second, ..] = children else {
             continue;
         };
-        let symbol = symbols.symbol_for_node(target);
-        let previous = symbol.and_then(|sym| unassigned.remove(&sym));
-        let name = if is_annotation(ast, second) {
-            let &[ty] = ast.child_ids(second) else {
+        if kind == AstNodeKind::Assign {
+            let rhs = *children.last().unwrap();
+            if is_unpacked(ast, target) {
+                record_elements(ast, target, Some(rhs), &mut hints);
                 continue;
-            };
-            surely_imported(ast, ty)
-        } else {
-            previous
-        };
-        let Some(name) = name else {
-            continue;
-        };
-        if kind == AstNodeKind::Assign && children.len() == 2 && is_annotation(ast, second) {
-            if let Some(sym) = symbol {
-                unassigned.insert(sym, name);
             }
-        } else {
-            declared.insert(target, name);
+            if let (Some(dst), Some(src)) = (base(target), base(rhs)) {
+                hints.shared.extend([dst, src]);
+            }
+        }
+        if is_annotation(ast, second)
+            && let &[ty] = ast.child_ids(second)
+            && let Some(name) = surely_imported(ast, ty)
+        {
+            match (kind, children.len(), base(target)) {
+                (AstNodeKind::Parameter, _, Some(var)) => {
+                    hints.parameters.insert(var, name);
+                }
+                (AstNodeKind::Assign, 2, Some(var)) => {
+                    hints.bare.insert(var, (ast.node(target).span.start, name));
+                }
+                _ => {
+                    hints.annotated.insert(target, name);
+                }
+            }
         }
     }
-    declared
+    hints
+}
+
+fn record_elements(
+    ast: &NormalizedAst,
+    target: AstNodeId,
+    value: Option<AstNodeId>,
+    hints: &mut Hints,
+) {
+    if is_unpacked(ast, target) {
+        let targets = ast.child_ids(target);
+        let elements = value
+            .filter(|&v| is_unpacked(ast, v))
+            .map(|v| ast.child_ids(v))
+            .filter(|items| items.len() == targets.len());
+        for (index, &part) in targets.iter().enumerate() {
+            record_elements(ast, part, elements.map(|items| items[index]), hints);
+        }
+    } else {
+        let constructor = value
+            .filter(|&id| ast.node(id).kind == AstNodeKind::Call)
+            .and_then(|id| surely_imported(ast, *ast.child_ids(id).first()?));
+        hints.unpacked.insert(target, constructor);
+    }
 }
