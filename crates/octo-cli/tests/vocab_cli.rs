@@ -1463,7 +1463,9 @@ def other_way(out):
 
 #[test]
 fn a_go_entry_says_that_a_function_writes_an_argument() {
-    let entries = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}\n";
+    let entries = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}
+  - {package: p, function: Scan, flows: [{from: arg0, to: arg1..}]}
+";
     let main = "package app
 import \"p\"
 type T struct{ Name string }
@@ -1516,6 +1518,12 @@ func caller() {
 \tvar o string
 \twrite(&o)
 \tsink(o) // found
+}
+func every() {
+\tvar a, b string
+\tp.Scan(src(), &a, &b)
+\tsink(a) // found
+\tsink(b) // found
 }
 func clean() {
 \tvar o string
