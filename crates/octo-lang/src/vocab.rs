@@ -96,7 +96,7 @@ pub struct VocabError {
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum Author {
     Shipped,
-    /// A user describes functions of packages of one language, and says what their results get.
+    /// A user describes functions of packages of one language: what they return and write.
     User(LanguageId),
 }
 
