@@ -350,8 +350,9 @@ impl Reader<'_> {
                 return Err(self.error(item, message));
             }
             // A call does not pass it, so every name after it would stand for the wrong argument.
-            if is_python && is_method && names.is_empty() && matches!(name, "self" | "cls") {
-                let message = format!("leave out `{name}`: a call passes only what comes after it");
+            // `cls` may be an argument: `def register(self, cls, handler)`.
+            if is_python && is_method && names.is_empty() && name == "self" {
+                let message = "leave out `self`: a call passes only what comes after it";
                 return Err(self.error(item, message));
             }
             if names.iter().any(|other| other == name) {

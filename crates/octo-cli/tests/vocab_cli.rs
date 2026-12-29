@@ -453,19 +453,17 @@ fn other_files_in_a_vocab_folder_are_ignored() {
 }
 
 /// Python code names the object in the definition of a method, but a call does not pass it. In Go,
-/// `self` is a name like any other.
+/// and for a function, `self` is a name like any other.
 #[test]
 fn the_parameters_of_a_python_method_leave_out_self() {
-    for name in ["self", "cls"] {
-        let entry = models(&format!(
-            "  - {{package: p, type: T, function: f, parameters: [{name}, x], flows: [{{from: x, to: receiver}}]}}\n"
-        ));
-        let message = format!("3:53: leave out `{name}`: a call passes only what comes after it");
-        assert_refused(&[("vocab/python/a.yaml", &entry)], &["vocab"], &message);
-    }
+    let method = "  - {package: p, type: T, function: f, parameters: [self, x], flows: [{from: x, to: receiver}]}\n";
+    assert_refused(
+        &[("vocab/python/a.yaml", &models(method))],
+        &["vocab"],
+        "3:53: leave out `self`: a call passes only what comes after it",
+    );
     let function =
         "  - {package: p, function: f, parameters: [self, x], flows: [{from: x, to: self}]}\n";
-    let method = "  - {package: p, type: T, function: f, parameters: [self, x], flows: [{from: x, to: receiver}]}\n";
     let project = Project::new();
     project.write("src/a.py", "sink(1)\n");
     project.write("vocab/python/a.yaml", &models(function));
@@ -473,6 +471,27 @@ fn the_parameters_of_a_python_method_leave_out_self() {
     let out = project.run(&["scan", "--rules", "rules.yaml", "--vocab", "vocab", "src"]);
     let errors = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{errors}");
+}
+
+/// `cls` is an argument of `def register(self, cls, out)`.
+#[test]
+fn the_first_parameter_of_a_python_method_may_be_cls() {
+    let entry = "  - {package: customlib, type: Box, function: register, parameters: [cls, out], flows: [{from: cls, to: out}]}\n";
+    let text = "from customlib import Box
+
+def f():
+    box = Box()
+    a = []
+    box.register(cls=src(), out=a)
+    sink(a)  # found
+    b = []
+    box.register(src(), b)
+    sink(b)  # found
+    c = []
+    box.register(\"x\", c)
+    sink(c)
+";
+    assert_found("python", entry, &[("a.py", text)]);
 }
 
 /// Like a rule file, a vocab file that cannot be read is an error, not one to leave out.
