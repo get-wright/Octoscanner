@@ -7,6 +7,8 @@ use octo_lang::vocab::{self, Author, Vocabs};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::SystemTime;
 
 /// The shipped entries, and those of the files in `folders` in place of the shipped ones for the
 /// same functions.
@@ -70,40 +72,74 @@ fn add_file(
     .map_err(|err| err.to_string())
 }
 
-/// The actual inputs to the loader. Compare paths as well as text so a rename counts,
-/// even when the models stay the same. Keep the canonical path for symlink changes.
-#[derive(PartialEq)]
-struct VocabFile {
-    canonical: PathBuf,
-    language: LanguageId,
-    path: PathBuf,
-    source: String,
+/// Reuse unchanged YAML while polling. A replacement can keep the timestamp
+/// and length, so check the file identity and change time where available.
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = fs::metadata(path)
+            .map_err(|err| format!("failed to access `{}`: {err}", path.display()))?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        })
+    }
 }
 
 #[derive(PartialEq)]
-pub(crate) struct VocabFiles(Vec<VocabFile>);
+struct VocabFile {
+    path: PathBuf,
+    stamp: FileStamp,
+    source: Rc<String>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct VocabFiles(BTreeMap<(PathBuf, LanguageId), VocabFile>);
 
 impl VocabFiles {
     /// Watch can start before the first file is saved and continue after the last is deleted.
-    pub(crate) fn for_watch(folders: &[PathBuf]) -> Result<Self, String> {
-        let files = discover_files(folders, true)?;
-        let mut sources = Vec::with_capacity(files.len());
-        for ((canonical, language), path) in files {
-            let source = read_file(&path)?;
-            sources.push(VocabFile {
-                canonical,
-                language,
-                path,
-                source,
-            });
+    pub(crate) fn for_watch(folders: &[PathBuf], previous: Option<&Self>) -> Result<Self, String> {
+        let mut sources = BTreeMap::new();
+        for (key, path) in discover_files(folders, true)? {
+            let stamp = FileStamp::read(&path)?;
+            let source = match previous.and_then(|files| files.0.get(&key)) {
+                Some(old) if stamp.modified.is_some() && old.stamp == stamp && old.path == path => {
+                    Rc::clone(&old.source)
+                }
+                _ => Rc::new(read_file(&path)?),
+            };
+            sources.insert(
+                key,
+                VocabFile {
+                    path,
+                    stamp,
+                    source,
+                },
+            );
         }
         Ok(Self(sources))
     }
 
     pub(crate) fn parse(&self) -> Result<Vocabs, String> {
         let mut entries = UserEntries::default();
-        for file in &self.0 {
-            add_file(&mut entries, file.language, &file.path, &file.source)?;
+        for ((_, language), file) in &self.0 {
+            add_file(&mut entries, *language, &file.path, &file.source)?;
         }
         Ok(entries.finish())
     }

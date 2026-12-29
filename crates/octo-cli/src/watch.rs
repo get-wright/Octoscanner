@@ -1020,7 +1020,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         }
     };
 
-    let mut vocab_files = VocabFiles::for_watch(&config.scan.vocab);
+    let mut vocab_files = VocabFiles::for_watch(&config.scan.vocab, None);
     let vocabs = match vocab_files
         .as_ref()
         .map_err(Clone::clone)
@@ -1200,7 +1200,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         // them by name, independently of the source roots watched by the OS.
         let vocab_changed = || {
             (!config.scan.vocab.is_empty())
-                .then(|| VocabFiles::for_watch(&config.scan.vocab))
+                .then(|| VocabFiles::for_watch(&config.scan.vocab, vocab_files.as_ref().ok()))
                 .filter(|files| files != &vocab_files)
         };
         if initial_events.is_empty() && vocab_changed().is_none() {
