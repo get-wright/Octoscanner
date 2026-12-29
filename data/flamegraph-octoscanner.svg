@@ -1,0 +1,3663 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1400" height="334" onload="init(evt)" viewBox="0 0 1400 334" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:DejaVu Sans, Verdana, sans-serif; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1400.0" height="334.0" fill="url(#background)"  />
+<text id="title" x="700.00" y="24" >Octoscanner 0.1.0: 2.7 s of processor time</text>
+<text id="subtitle" x="700.00" y="48" >Django 5.1.15, 174 rules, one thread</text>
+<text id="details" x="10.00" y="317" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1290.00" y="24" >Search</text>
+<text id="ignorecase" x="1374.00" y="24" >ic</text>
+<text id="matched" x="1290.00" y="317" > </text>
+<g id="frames">
+<g >
+<title>NormalizedAst::child_ids (1,501 us, 0.05%)</title><rect x="380.1" y="141" width="0.7" height="15.0" fill="rgb(238,141,37)" rx="2" ry="2" />
+<text  x="383.08" y="151.5" ></text>
+</g>
+<g >
+<title>Objects::object (2,001 us, 0.07%)</title><rect x="30.9" y="77" width="1.0" height="15.0" fill="rgb(241,75,39)" rx="2" ry="2" />
+<text  x="33.88" y="87.5" ></text>
+</g>
+<g >
+<title>compiler::compile_pattern_scalar (4,002 us, 0.15%)</title><rect x="773.6" y="205" width="2.0" height="15.0" fill="rgb(238,149,36)" rx="2" ry="2" />
+<text  x="776.58" y="215.5" ></text>
+</g>
+<g >
+<title>semantics::align_python_parameter (2,501 us, 0.09%)</title><rect x="559.7" y="109" width="1.3" height="15.0" fill="rgb(240,176,38)" rx="2" ry="2" />
+<text  x="562.72" y="119.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (1,501 us, 0.05%)</title><rect x="50.0" y="77" width="0.8" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="53.00" y="87.5" ></text>
+</g>
+<g >
+<title>CompiledPlan::build (10,004 us, 0.36%)</title><rect x="248.7" y="237" width="5.1" height="15.0" fill="rgb(238,165,37)" rx="2" ry="2" />
+<text  x="251.75" y="247.5" ></text>
+</g>
+<g >
+<title>Sites::inside (3,502 us, 0.13%)</title><rect x="1365.1" y="141" width="1.8" height="15.0" fill="rgb(245,149,44)" rx="2" ry="2" />
+<text  x="1368.09" y="151.5" ></text>
+</g>
+<g >
+<title>semantics::wildcard_container_matches (5,002 us, 0.18%)</title><rect x="550.4" y="109" width="2.5" height="15.0" fill="rgb(238,176,36)" rx="2" ry="2" />
+<text  x="553.41" y="119.5" ></text>
+</g>
+<g >
+<title>NameUse)]::get_unchecked (2,501 us, 0.09%)</title><rect x="556.7" y="61" width="1.3" height="15.0" fill="rgb(245,117,44)" rx="2" ry="2" />
+<text  x="559.70" y="71.5" ></text>
+</g>
+<g >
+<title>relower_relevant_cfgs::call_once (2,500 us, 0.09%)</title><rect x="55.8" y="253" width="1.2" height="15.0" fill="rgb(251,187,51)" rx="2" ry="2" />
+<text  x="58.79" y="263.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (25,512 us, 0.93%)</title><rect x="171.0" y="93" width="12.8" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="174.01" y="103.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (6,002 us, 0.22%)</title><rect x="52.5" y="77" width="3.0" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="55.52" y="87.5" ></text>
+</g>
+<g >
+<title>FxBuildHasher&gt;::insert (2,001 us, 0.07%)</title><rect x="155.4" y="125" width="1.0" height="15.0" fill="rgb(236,160,34)" rx="2" ry="2" />
+<text  x="158.41" y="135.5" ></text>
+</g>
+<g >
+<title>RawTable::find_or_find_insert_index (2,001 us, 0.07%)</title><rect x="1358.8" y="109" width="1.0" height="15.0" fill="rgb(250,133,49)" rx="2" ry="2" />
+<text  x="1361.80" y="119.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (2,501 us, 0.09%)</title><rect x="770.8" y="77" width="1.3" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="773.82" y="87.5" ></text>
+</g>
+<g >
+<title>ImportedNames::has (10,005 us, 0.36%)</title><rect x="552.9" y="109" width="5.1" height="15.0" fill="rgb(230,142,28)" rx="2" ry="2" />
+<text  x="555.93" y="119.5" ></text>
+</g>
+<g >
+<title>Resolver::define (1,500 us, 0.05%)</title><rect x="45.0" y="189" width="0.7" height="15.0" fill="rgb(246,181,46)" rx="2" ry="2" />
+<text  x="47.97" y="199.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (21,012 us, 0.77%)</title><rect x="1294.6" y="253" width="10.6" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="1297.65" y="263.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (40,519 us, 1.48%)</title><rect x="191.1" y="157" width="20.4" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="194.14" y="167.5" ></text>
+</g>
+<g >
+<title>[usize]::binary_search_by (9,005 us, 0.33%)</title><rect x="1362.3" y="173" width="4.6" height="15.0" fill="rgb(234,164,32)" rx="2" ry="2" />
+<text  x="1365.33" y="183.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::with (2,502 us, 0.09%)</title><rect x="773.8" y="141" width="1.3" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="776.83" y="151.5" ></text>
+</g>
+<g >
+<title>ts_parser__external_scanner_scan (7,503 us, 0.27%)</title><rect x="796.7" y="77" width="3.8" height="15.0" fill="rgb(243,121,41)" rx="2" ry="2" />
+<text  x="799.73" y="87.5" ></text>
+</g>
+<g >
+<title>solve_rules::call_once (5,501 us, 0.20%)</title><rect x="1387.2" y="253" width="2.8" height="15.0" fill="rgb(251,184,51)" rx="2" ry="2" />
+<text  x="1390.23" y="263.5" ></text>
+</g>
+<g >
+<title>Sites::inside (1,500 us, 0.05%)</title><rect x="1367.4" y="173" width="0.7" height="15.0" fill="rgb(245,149,44)" rx="2" ry="2" />
+<text  x="1370.36" y="183.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary]::drop_in_place (1,501 us, 0.05%)</title><rect x="14.5" y="221" width="0.8" height="15.0" fill="rgb(252,197,52)" rx="2" ry="2" />
+<text  x="17.53" y="231.5" ></text>
+</g>
+<g >
+<title>Resolver::assigned (3,002 us, 0.11%)</title><rect x="168.5" y="93" width="1.5" height="15.0" fill="rgb(251,181,51)" rx="2" ry="2" />
+<text  x="171.49" y="103.5" ></text>
+</g>
+<g >
+<title>HashSet::extend (5,002 us, 0.18%)</title><rect x="1357.5" y="189" width="2.6" height="15.0" fill="rgb(251,146,51)" rx="2" ry="2" />
+<text  x="1360.55" y="199.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (39,017 us, 1.42%)</title><rect x="171.0" y="125" width="19.6" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="174.01" y="135.5" ></text>
+</g>
+<g >
+<title>RawTable::reserve (2,501 us, 0.09%)</title><rect x="311.6" y="157" width="1.3" height="15.0" fill="rgb(240,133,38)" rx="2" ry="2" />
+<text  x="314.65" y="167.5" ></text>
+</g>
+<g >
+<title>CompiledRuleMeta]::to_vec_in (1,501 us, 0.05%)</title><rect x="237.7" y="237" width="0.7" height="15.0" fill="rgb(240,165,39)" rx="2" ry="2" />
+<text  x="240.68" y="247.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::eval_formula (678,845 us, 24.74%)</title><rect x="313.9" y="205" width="341.4" height="15.0" fill="rgb(226,122,23)" rx="2" ry="2" />
+<text  x="316.91" y="215.5" >OptRuleMatcher::eval_formula</text>
+</g>
+<g >
+<title>Resolver::assigned (6,502 us, 0.24%)</title><rect x="142.8" y="141" width="3.3" height="15.0" fill="rgb(251,181,51)" rx="2" ry="2" />
+<text  x="145.83" y="151.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_call (2,001 us, 0.07%)</title><rect x="116.2" y="93" width="1.0" height="15.0" fill="rgb(230,136,28)" rx="2" ry="2" />
+<text  x="119.16" y="103.5" ></text>
+</g>
+<g >
+<title>BasicBlock]::drop_in_place (7,505 us, 0.27%)</title><rect x="1300.9" y="221" width="3.8" height="15.0" fill="rgb(252,114,52)" rx="2" ry="2" />
+<text  x="1303.94" y="231.5" ></text>
+</g>
+<g >
+<title>Operating system (186,093 us, 6.78%)</title><rect x="661.1" y="269" width="93.6" height="15.0" fill="rgb(231,131,29)" rx="2" ry="2" />
+<text  x="664.12" y="279.5" >Operating s..</text>
+</g>
+<g >
+<title>Sites::of (1,501 us, 0.05%)</title><rect x="1350.2" y="173" width="0.8" height="15.0" fill="rgb(243,149,42)" rx="2" ry="2" />
+<text  x="1353.25" y="183.5" ></text>
+</g>
+<g >
+<title>Objects::bound (2,501 us, 0.09%)</title><rect x="35.9" y="109" width="1.3" height="15.0" fill="rgb(248,75,48)" rx="2" ry="2" />
+<text  x="38.91" y="119.5" ></text>
+</g>
+<g >
+<title>bind::collect_rval_sites (20,010 us, 0.73%)</title><rect x="1333.4" y="189" width="10.1" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="1336.39" y="199.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_pattern_tree (2,501 us, 0.09%)</title><rect x="770.8" y="141" width="1.3" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="773.82" y="151.5" ></text>
+</g>
+<g >
+<title>HashMap::insert (6,003 us, 0.22%)</title><rect x="1345.5" y="109" width="3.0" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="1348.47" y="119.5" ></text>
+</g>
+<g >
+<title>ImportedNames::of (3,001 us, 0.11%)</title><rect x="307.9" y="189" width="1.5" height="15.0" fill="rgb(243,142,42)" rx="2" ry="2" />
+<text  x="310.87" y="199.5" ></text>
+</g>
+<g >
+<title>SymbolResolver::collect_decls_recursive (6,502 us, 0.24%)</title><rect x="124.5" y="157" width="3.2" height="15.0" fill="rgb(238,202,36)" rx="2" ry="2" />
+<text  x="127.47" y="167.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::tick (1,501 us, 0.05%)</title><rect x="448.8" y="109" width="0.7" height="15.0" fill="rgb(236,122,34)" rx="2" ry="2" />
+<text  x="451.77" y="119.5" ></text>
+</g>
+<g >
+<title>compiler::compile_pattern_scalar (1,501 us, 0.05%)</title><rect x="259.8" y="205" width="0.8" height="15.0" fill="rgb(238,149,36)" rx="2" ry="2" />
+<text  x="262.82" y="215.5" ></text>
+</g>
+<g >
+<title>SlotScratch::snapshot (4,503 us, 0.16%)</title><rect x="474.9" y="77" width="2.3" height="15.0" fill="rgb(237,150,36)" rx="2" ry="2" />
+<text  x="477.93" y="87.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_expr (2,001 us, 0.07%)</title><rect x="112.1" y="77" width="1.0" height="15.0" fill="rgb(245,136,44)" rx="2" ry="2" />
+<text  x="115.14" y="87.5" ></text>
+</g>
+<g >
+<title>Entry::or_try_insert_with (1,501 us, 0.05%)</title><rect x="57.3" y="221" width="0.8" height="15.0" fill="rgb(235,132,33)" rx="2" ry="2" />
+<text  x="60.30" y="231.5" ></text>
+</g>
+<g >
+<title>compiler::compile_conjunction (1,501 us, 0.05%)</title><rect x="261.1" y="173" width="0.7" height="15.0" fill="rgb(247,149,46)" rx="2" ry="2" />
+<text  x="264.08" y="183.5" ></text>
+</g>
+<g >
+<title>[usize]::partition_point (4,002 us, 0.15%)</title><rect x="1315.5" y="189" width="2.0" height="15.0" fill="rgb(238,164,36)" rx="2" ry="2" />
+<text  x="1318.53" y="199.5" ></text>
+</g>
+<g >
+<title>semantics::is_container_wildcard (1,501 us, 0.05%)</title><rect x="561.0" y="125" width="0.7" height="15.0" fill="rgb(249,176,49)" rx="2" ry="2" />
+<text  x="563.98" y="135.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary]::drop_in_place (4,002 us, 0.15%)</title><rect x="1276.3" y="237" width="2.0" height="15.0" fill="rgb(252,197,52)" rx="2" ry="2" />
+<text  x="1279.28" y="247.5" ></text>
+</g>
+<g >
+<title>ts_tree_cursor_goto_next_sibling (1,501 us, 0.05%)</title><rect x="772.8" y="109" width="0.8" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="775.83" y="119.5" ></text>
+</g>
+<g >
+<title>CallBucketIndex]::drop_in_place (1,501 us, 0.05%)</title><rect x="297.6" y="205" width="0.7" height="15.0" fill="rgb(252,128,52)" rx="2" ry="2" />
+<text  x="300.56" y="215.5" ></text>
+</g>
+<g >
+<title>ImportedNames::has (5,003 us, 0.18%)</title><rect x="427.9" y="93" width="2.5" height="15.0" fill="rgb(230,142,28)" rx="2" ry="2" />
+<text  x="430.88" y="103.5" ></text>
+</g>
+<g >
+<title>NormalizedAst::slice (3,002 us, 0.11%)</title><rect x="603.5" y="109" width="1.5" height="15.0" fill="rgb(246,141,46)" rx="2" ry="2" />
+<text  x="606.50" y="119.5" ></text>
+</g>
+<g >
+<title>CalleeNames::of_class (1,501 us, 0.05%)</title><rect x="217.6" y="157" width="0.7" height="15.0" fill="rgb(240,128,38)" rx="2" ry="2" />
+<text  x="220.55" y="167.5" ></text>
+</g>
+<g >
+<title>ts_lex (8,004 us, 0.29%)</title><rect x="791.4" y="61" width="4.1" height="15.0" fill="rgb(252,121,52)" rx="2" ry="2" />
+<text  x="794.45" y="71.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (1,501 us, 0.05%)</title><rect x="845.3" y="93" width="0.7" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="848.29" y="103.5" ></text>
+</g>
+<g >
+<title>FileIndex::build (2,000 us, 0.07%)</title><rect x="262.1" y="205" width="1.0" height="15.0" fill="rgb(238,199,37)" rx="2" ry="2" />
+<text  x="265.08" y="215.5" ></text>
+</g>
+<g >
+<title>HashMap::contains_key (2,001 us, 0.07%)</title><rect x="1356.3" y="189" width="1.0" height="15.0" fill="rgb(243,146,42)" rx="2" ry="2" />
+<text  x="1359.29" y="199.5" ></text>
+</g>
+<g >
+<title>FunctionCfg::for_each_read (5,503 us, 0.20%)</title><rect x="65.8" y="189" width="2.8" height="15.0" fill="rgb(241,188,40)" rx="2" ry="2" />
+<text  x="68.85" y="199.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (10,005 us, 0.36%)</title><rect x="110.4" y="125" width="5.0" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="113.38" y="135.5" ></text>
+</g>
+<g >
+<title>compiler::compile_conjunction (2,502 us, 0.09%)</title><rect x="260.6" y="205" width="1.2" height="15.0" fill="rgb(247,149,46)" rx="2" ry="2" />
+<text  x="263.57" y="215.5" ></text>
+</g>
+<g >
+<title>Resolver::held (5,002 us, 0.18%)</title><rect x="143.3" y="125" width="2.5" height="15.0" fill="rgb(241,181,40)" rx="2" ry="2" />
+<text  x="146.33" y="135.5" ></text>
+</g>
+<g >
+<title>Resolver::track_modules (1,501 us, 0.05%)</title><rect x="148.4" y="141" width="0.7" height="15.0" fill="rgb(244,181,43)" rx="2" ry="2" />
+<text  x="151.36" y="151.5" ></text>
+</g>
+<g >
+<title>ts_parser__condense_stack (2,502 us, 0.09%)</title><rect x="829.2" y="109" width="1.2" height="15.0" fill="rgb(242,121,40)" rx="2" ry="2" />
+<text  x="832.18" y="119.5" ></text>
+</g>
+<g >
+<title>matcher::match_file_with_mode (747,377 us, 27.24%)</title><rect x="284.5" y="237" width="375.9" height="15.0" fill="rgb(250,86,49)" rx="2" ry="2" />
+<text  x="287.47" y="247.5" >matcher::match_file_with_mode</text>
+</g>
+<g >
+<title>IlInstr]::drop_in_place (5,004 us, 0.18%)</title><rect x="1301.7" y="205" width="2.5" height="15.0" fill="rgb(252,157,52)" rx="2" ry="2" />
+<text  x="1304.69" y="215.5" ></text>
+</g>
+<g >
+<title>compiler::compile_conjunction (2,501 us, 0.09%)</title><rect x="775.6" y="205" width="1.3" height="15.0" fill="rgb(247,149,46)" rx="2" ry="2" />
+<text  x="778.60" y="215.5" ></text>
+</g>
+<g >
+<title>&gt;::call_mut (1,501 us, 0.05%)</title><rect x="303.6" y="189" width="0.8" height="15.0" fill="rgb(236,166,34)" rx="2" ry="2" />
+<text  x="306.60" y="199.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (106,052 us, 3.87%)</title><rect x="777.6" y="157" width="53.3" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="780.61" y="167.5" >pytho..</text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (2,501 us, 0.09%)</title><rect x="775.6" y="61" width="1.3" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="778.60" y="71.5" ></text>
+</g>
+<g >
+<title>HashMap::insert (2,001 us, 0.07%)</title><rect x="130.3" y="141" width="1.0" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="133.25" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (214,108 us, 7.80%)</title><rect x="456.6" y="157" width="107.7" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="459.57" y="167.5" >OptRuleMatche..</text>
+</g>
+<g >
+<title>follow::match_again&gt;&gt;&gt; (5,003 us, 0.18%)</title><rect x="1291.6" y="253" width="2.5" height="15.0" fill="rgb(242,208,41)" rx="2" ry="2" />
+<text  x="1294.63" y="263.5" ></text>
+</g>
+<g >
+<title>python_index::imported_names (2,001 us, 0.07%)</title><rect x="63.8" y="173" width="1.0" height="15.0" fill="rgb(243,188,42)" rx="2" ry="2" />
+<text  x="66.84" y="183.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (819,412 us, 29.86%)</title><rect x="846.3" y="253" width="412.1" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="849.29" y="263.5" >run_scan_with_cfg_threshold::call_mut</text>
+</g>
+<g >
+<title>CfgBuilder::lower_handler (2,001 us, 0.07%)</title><rect x="121.4" y="93" width="1.1" height="15.0" fill="rgb(245,136,44)" rx="2" ry="2" />
+<text  x="124.45" y="103.5" ></text>
+</g>
+<g >
+<title>ts_subtree_new_leaf (3,502 us, 0.13%)</title><rect x="800.5" y="77" width="1.8" height="15.0" fill="rgb(238,121,36)" rx="2" ry="2" />
+<text  x="803.50" y="87.5" ></text>
+</g>
+<g >
+<title>matcher_opt::match_file_opt_with_mode (745,876 us, 27.18%)</title><rect x="285.2" y="221" width="375.2" height="15.0" fill="rgb(250,86,49)" rx="2" ry="2" />
+<text  x="288.23" y="231.5" >matcher_opt::match_file_opt_with_mode</text>
+</g>
+<g >
+<title>RawTable::get (3,001 us, 0.11%)</title><rect x="1341.4" y="141" width="1.6" height="15.0" fill="rgb(237,133,35)" rx="2" ry="2" />
+<text  x="1344.44" y="151.5" ></text>
+</g>
+<g >
+<title>[usize]::partition_point (9,005 us, 0.33%)</title><rect x="1362.3" y="189" width="4.6" height="15.0" fill="rgb(238,164,36)" rx="2" ry="2" />
+<text  x="1365.33" y="199.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_body (2,001 us, 0.07%)</title><rect x="171.5" y="61" width="1.0" height="15.0" fill="rgb(250,181,49)" rx="2" ry="2" />
+<text  x="174.51" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (1,501 us, 0.05%)</title><rect x="48.7" y="61" width="0.8" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="51.74" y="71.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_call (1,501 us, 0.05%)</title><rect x="61.1" y="173" width="0.7" height="15.0" fill="rgb(230,136,28)" rx="2" ry="2" />
+<text  x="64.07" y="183.5" ></text>
+</g>
+<g >
+<title>names::imported_matches (5,003 us, 0.18%)</title><rect x="427.9" y="109" width="2.5" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="430.88" y="119.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (2,501 us, 0.09%)</title><rect x="775.6" y="77" width="1.3" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="778.60" y="87.5" ></text>
+</g>
+<g >
+<title>semantics::string_content_matches (2,001 us, 0.07%)</title><rect x="539.8" y="61" width="1.1" height="15.0" fill="rgb(238,176,36)" rx="2" ry="2" />
+<text  x="542.85" y="71.5" ></text>
+</g>
+<g >
+<title>semantics::align_loose (4,002 us, 0.15%)</title><rect x="559.0" y="125" width="2.0" height="15.0" fill="rgb(245,176,44)" rx="2" ry="2" />
+<text  x="561.97" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (2,501 us, 0.09%)</title><rect x="544.1" y="93" width="1.3" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="547.12" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::publish (2,001 us, 0.07%)</title><rect x="157.9" y="109" width="1.0" height="15.0" fill="rgb(236,181,34)" rx="2" ry="2" />
+<text  x="160.93" y="119.5" ></text>
+</g>
+<g >
+<title>ts_parser__reduce (36,017 us, 1.31%)</title><rect x="802.3" y="93" width="18.1" height="15.0" fill="rgb(246,121,46)" rx="2" ry="2" />
+<text  x="805.26" y="103.5" ></text>
+</g>
+<g >
+<title>ts_parser__call_main_lex_fn (10,005 us, 0.36%)</title><rect x="790.9" y="77" width="5.1" height="15.0" fill="rgb(244,121,42)" rx="2" ry="2" />
+<text  x="793.94" y="87.5" ></text>
+</g>
+<g >
+<title>chain::record_unfollowed (1,501 us, 0.05%)</title><rect x="72.9" y="109" width="0.7" height="15.0" fill="rgb(245,129,44)" rx="2" ry="2" />
+<text  x="75.89" y="119.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (36,018 us, 1.31%)</title><rect x="192.9" y="61" width="18.1" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="195.90" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::bindings (4,001 us, 0.15%)</title><rect x="146.1" y="141" width="2.0" height="15.0" fill="rgb(240,181,39)" rx="2" ry="2" />
+<text  x="149.10" y="151.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (2,001 us, 0.07%)</title><rect x="121.4" y="61" width="1.1" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="124.45" y="71.5" ></text>
+</g>
+<g >
+<title>ByteSpan, usize)::lt&gt; (5,003 us, 0.18%)</title><rect x="591.7" y="141" width="2.5" height="15.0" fill="rgb(244,156,43)" rx="2" ry="2" />
+<text  x="594.68" y="151.5" ></text>
+</g>
+<g >
+<title>python_cfg::lower_nested_function_defs (2,000 us, 0.07%)</title><rect x="55.8" y="189" width="1.0" height="15.0" fill="rgb(239,188,37)" rx="2" ry="2" />
+<text  x="58.79" y="199.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by (10,005 us, 0.36%)</title><rect x="552.9" y="77" width="5.1" height="15.0" fill="rgb(234,117,32)" rx="2" ry="2" />
+<text  x="555.93" y="87.5" ></text>
+</g>
+<g >
+<title>ImportFacts)]::drop_in_place (1,501 us, 0.05%)</title><rect x="1268.2" y="237" width="0.8" height="15.0" fill="rgb(252,142,52)" rx="2" ry="2" />
+<text  x="1271.23" y="247.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (2,001 us, 0.07%)</title><rect x="544.1" y="77" width="1.0" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="547.12" y="87.5" ></text>
+</g>
+<g >
+<title>python_cfg::lower_file_to_cfgs (2,000 us, 0.07%)</title><rect x="55.8" y="205" width="1.0" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="58.79" y="215.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::switch_to (4,502 us, 0.16%)</title><rect x="115.9" y="125" width="2.3" height="15.0" fill="rgb(238,136,37)" rx="2" ry="2" />
+<text  x="118.91" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (4,502 us, 0.16%)</title><rect x="52.8" y="61" width="2.2" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="55.77" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_loop (8,003 us, 0.29%)</title><rect x="183.8" y="93" width="4.1" height="15.0" fill="rgb(248,181,47)" rx="2" ry="2" />
+<text  x="186.84" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (9,005 us, 0.33%)</title><rect x="177.3" y="61" width="4.5" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="180.30" y="71.5" ></text>
+</g>
+<g >
+<title>MatchHit]::drop_in_place (18,009 us, 0.66%)</title><rect x="343.9" y="189" width="9.0" height="15.0" fill="rgb(252,102,52)" rx="2" ry="2" />
+<text  x="346.85" y="199.5" ></text>
+</g>
+<g >
+<title>RawTable::find_or_find_insert_index (1,501 us, 0.05%)</title><rect x="105.6" y="77" width="0.8" height="15.0" fill="rgb(250,133,49)" rx="2" ry="2" />
+<text  x="108.60" y="87.5" ></text>
+</g>
+<g >
+<title>Parsing (tree-sitter) (1,001,499 us, 36.50%)</title><rect x="754.7" y="269" width="503.7" height="15.0" fill="rgb(245,165,44)" rx="2" ry="2" />
+<text  x="757.71" y="279.5" >Parsing (tree-sitter)</text>
+</g>
+<g >
+<title>octo_lang::lower_file_to_cfgs (2,000 us, 0.07%)</title><rect x="55.8" y="221" width="1.0" height="15.0" fill="rgb(237,196,35)" rx="2" ry="2" />
+<text  x="58.79" y="231.5" ></text>
+</g>
+<g >
+<title>ts_tree_delete (8,504 us, 0.31%)</title><rect x="837.5" y="237" width="4.3" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="840.49" y="247.5" ></text>
+</g>
+<g >
+<title>ImportedNames::of (7,504 us, 0.27%)</title><rect x="615.6" y="61" width="3.8" height="15.0" fill="rgb(243,142,42)" rx="2" ry="2" />
+<text  x="618.58" y="71.5" ></text>
+</g>
+<g >
+<title>BTreeSet::into_iter (1,501 us, 0.05%)</title><rect x="1268.2" y="253" width="0.8" height="15.0" fill="rgb(240,127,38)" rx="2" ry="2" />
+<text  x="1271.23" y="263.5" ></text>
+</g>
+<g >
+<title>compiler::compile_pattern_scalar (5,003 us, 0.18%)</title><rect x="256.5" y="189" width="2.6" height="15.0" fill="rgb(238,149,36)" rx="2" ry="2" />
+<text  x="259.55" y="199.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (35,018 us, 1.28%)</title><rect x="433.9" y="125" width="17.6" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="436.92" y="135.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (28,014 us, 1.02%)</title><rect x="756.7" y="93" width="14.1" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="759.73" y="103.5" ></text>
+</g>
+<g >
+<title>MutexGuard::drop (2,001 us, 0.07%)</title><rect x="1278.3" y="253" width="1.0" height="15.0" fill="rgb(246,112,45)" rx="2" ry="2" />
+<text  x="1281.29" y="263.5" ></text>
+</g>
+<g >
+<title>Sites::of (2,502 us, 0.09%)</title><rect x="1385.5" y="157" width="1.2" height="15.0" fill="rgb(243,149,42)" rx="2" ry="2" />
+<text  x="1388.47" y="167.5" ></text>
+</g>
+<g >
+<title>semantics::align (3,001 us, 0.11%)</title><rect x="449.5" y="109" width="1.5" height="15.0" fill="rgb(244,176,43)" rx="2" ry="2" />
+<text  x="452.52" y="119.5" ></text>
+</g>
+<g >
+<title>ts_parser__shift (19,010 us, 0.69%)</title><rect x="1139.7" y="61" width="9.5" height="15.0" fill="rgb(234,121,32)" rx="2" ry="2" />
+<text  x="1142.66" y="71.5" ></text>
+</g>
+<g >
+<title>NormalizedAst::child_ids (1,501 us, 0.05%)</title><rect x="167.7" y="93" width="0.8" height="15.0" fill="rgb(238,141,37)" rx="2" ry="2" />
+<text  x="170.74" y="103.5" ></text>
+</g>
+<g >
+<title>Scan control and output (93,051 us, 3.39%)</title><rect x="1258.4" y="269" width="46.8" height="15.0" fill="rgb(234,202,31)" rx="2" ry="2" />
+<text  x="1261.41" y="279.5" >Scan..</text>
+</g>
+<g >
+<title>Sites::inside (6,003 us, 0.22%)</title><rect x="1315.3" y="205" width="3.0" height="15.0" fill="rgb(245,149,44)" rx="2" ry="2" />
+<text  x="1318.28" y="215.5" ></text>
+</g>
+<g >
+<title>RawTable)&gt;::find (5,002 us, 0.18%)</title><rect x="1369.1" y="157" width="2.5" height="15.0" fill="rgb(248,133,48)" rx="2" ry="2" />
+<text  x="1372.12" y="167.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by (1,501 us, 0.05%)</title><rect x="651.3" y="109" width="0.8" height="15.0" fill="rgb(234,117,32)" rx="2" ry="2" />
+<text  x="654.31" y="119.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (7,002 us, 0.26%)</title><rect x="52.3" y="157" width="3.5" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="55.27" y="167.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (7,002 us, 0.26%)</title><rect x="52.3" y="189" width="3.5" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="55.27" y="199.5" ></text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (2,501 us, 0.09%)</title><rect x="775.6" y="141" width="1.3" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="778.60" y="151.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_if (3,002 us, 0.11%)</title><rect x="97.8" y="77" width="1.5" height="15.0" fill="rgb(237,136,35)" rx="2" ry="2" />
+<text  x="100.80" y="87.5" ></text>
+</g>
+<g >
+<title>Option&gt;]::drop_in_place (8,005 us, 0.29%)</title><rect x="655.3" y="205" width="4.1" height="15.0" fill="rgb(252,122,52)" rx="2" ry="2" />
+<text  x="658.33" y="215.5" ></text>
+</g>
+<g >
+<title>Resolver::track (27,514 us, 1.00%)</title><rect x="140.8" y="157" width="13.9" height="15.0" fill="rgb(242,181,40)" rx="2" ry="2" />
+<text  x="143.82" y="167.5" ></text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (2,502 us, 0.09%)</title><rect x="773.8" y="93" width="1.3" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="776.83" y="103.5" ></text>
+</g>
+<g >
+<title>names::meant_names (13,007 us, 0.47%)</title><rect x="613.3" y="77" width="6.6" height="15.0" fill="rgb(243,181,42)" rx="2" ry="2" />
+<text  x="616.32" y="87.5" ></text>
+</g>
+<g >
+<title>python_index::resolve_call_site (5,002 us, 0.18%)</title><rect x="35.4" y="125" width="2.5" height="15.0" fill="rgb(240,188,38)" rx="2" ry="2" />
+<text  x="38.41" y="135.5" ></text>
+</g>
+<g >
+<title>FileIndexSummary::clone (7,005 us, 0.26%)</title><rect x="10.0" y="253" width="3.5" height="15.0" fill="rgb(251,199,50)" rx="2" ry="2" />
+<text  x="13.00" y="263.5" ></text>
+</g>
+<g >
+<title>NormalizedAst::node_text (1,501 us, 0.05%)</title><rect x="651.3" y="173" width="0.8" height="15.0" fill="rgb(230,141,27)" rx="2" ry="2" />
+<text  x="654.31" y="183.5" ></text>
+</g>
+<g >
+<title>HashSet::insert (4,002 us, 0.15%)</title><rect x="431.9" y="141" width="2.0" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="434.91" y="151.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (2,001 us, 0.07%)</title><rect x="48.7" y="93" width="1.0" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="51.74" y="103.5" ></text>
+</g>
+<g >
+<title>python_index::build_program_model_from_summaries (46,520 us, 1.70%)</title><rect x="15.3" y="221" width="23.4" height="15.0" fill="rgb(237,188,36)" rx="2" ry="2" />
+<text  x="18.28" y="231.5" >p..</text>
+</g>
+<g >
+<title>Resolver::walk (7,004 us, 0.26%)</title><rect x="173.0" y="61" width="3.5" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="176.02" y="71.5" ></text>
+</g>
+<g >
+<title>nesting::link_inner_functions (10,503 us, 0.38%)</title><rect x="77.4" y="141" width="5.3" height="15.0" fill="rgb(244,197,43)" rx="2" ry="2" />
+<text  x="80.42" y="151.5" ></text>
+</g>
+<g >
+<title>OfClass),)&gt;&gt;::call_once (1,501 us, 0.05%)</title><rect x="217.6" y="173" width="0.7" height="15.0" fill="rgb(251,120,51)" rx="2" ry="2" />
+<text  x="220.55" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_compiled_pattern (28,513 us, 1.04%)</title><rect x="265.6" y="173" width="14.3" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="268.60" y="183.5" ></text>
+</g>
+<g >
+<title>ts_parser__version_status.isra.0 (6,003 us, 0.22%)</title><rect x="1182.2" y="61" width="3.0" height="15.0" fill="rgb(238,121,36)" rx="2" ry="2" />
+<text  x="1185.18" y="71.5" ></text>
+</g>
+<g >
+<title>ts_tree_cursor_goto_sibling_internal (1,501 us, 0.05%)</title><rect x="1231.5" y="141" width="0.7" height="15.0" fill="rgb(229,121,27)" rx="2" ry="2" />
+<text  x="1234.49" y="151.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (11,006 us, 0.40%)</title><rect x="159.7" y="109" width="5.5" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="162.69" y="119.5" ></text>
+</g>
+<g >
+<title>ImportedNames::has (2,001 us, 0.07%)</title><rect x="451.5" y="109" width="1.0" height="15.0" fill="rgb(230,142,28)" rx="2" ry="2" />
+<text  x="454.53" y="119.5" ></text>
+</g>
+<g >
+<title>matcher::match_file_with_mode (41,019 us, 1.49%)</title><rect x="262.1" y="237" width="20.6" height="15.0" fill="rgb(250,86,49)" rx="2" ry="2" />
+<text  x="265.08" y="247.5" ></text>
+</g>
+<g >
+<title>LocalBindingFact]::to_vec_in (1,501 us, 0.05%)</title><rect x="39.9" y="141" width="0.8" height="15.0" fill="rgb(240,167,39)" rx="2" ry="2" />
+<text  x="42.94" y="151.5" ></text>
+</g>
+<g >
+<title>SymbolResolver::resolve_name (1,501 us, 0.05%)</title><rect x="105.6" y="109" width="0.8" height="15.0" fill="rgb(241,202,40)" rx="2" ry="2" />
+<text  x="108.60" y="119.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (7,503 us, 0.27%)</title><rect x="96.3" y="125" width="3.8" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="99.29" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::aborted (1,501 us, 0.05%)</title><rect x="455.8" y="141" width="0.8" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="458.81" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_exact_children (7,504 us, 0.27%)</title><rect x="275.4" y="109" width="3.8" height="15.0" fill="rgb(248,122,47)" rx="2" ry="2" />
+<text  x="278.42" y="119.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_expr (5,500 us, 0.20%)</title><rect x="106.4" y="141" width="2.7" height="15.0" fill="rgb(245,136,44)" rx="2" ry="2" />
+<text  x="109.35" y="151.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (13,006 us, 0.47%)</title><rect x="830.9" y="221" width="6.6" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="833.95" y="231.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_filled (3,002 us, 0.11%)</title><rect x="463.1" y="125" width="1.5" height="15.0" fill="rgb(252,122,52)" rx="2" ry="2" />
+<text  x="466.11" y="135.5" ></text>
+</g>
+<g >
+<title>compiler::compile_positive_formula (36,517 us, 1.33%)</title><rect x="755.2" y="205" width="18.4" height="15.0" fill="rgb(226,149,23)" rx="2" ry="2" />
+<text  x="758.22" y="215.5" ></text>
+</g>
+<g >
+<title>compiler::compile_pattern_scalar (2,501 us, 0.09%)</title><rect x="775.6" y="173" width="1.3" height="15.0" fill="rgb(238,149,36)" rx="2" ry="2" />
+<text  x="778.60" y="183.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (1,501 us, 0.05%)</title><rect x="109.6" y="109" width="0.8" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="112.62" y="119.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (7,004 us, 0.26%)</title><rect x="841.8" y="125" width="3.5" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="844.76" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (7,002 us, 0.26%)</title><rect x="52.3" y="125" width="3.5" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="55.27" y="135.5" ></text>
+</g>
+<g >
+<title>compiler::compile_single_rule (45,520 us, 1.66%)</title><rect x="754.7" y="237" width="22.9" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="757.71" y="247.5" >c..</text>
+</g>
+<g >
+<title>ts_parser_parse_with_options (2,502 us, 0.09%)</title><rect x="773.8" y="77" width="1.3" height="15.0" fill="rgb(244,121,43)" rx="2" ry="2" />
+<text  x="776.83" y="87.5" ></text>
+</g>
+<g >
+<title>bind::select_exact_rval (3,002 us, 0.11%)</title><rect x="1385.2" y="173" width="1.5" height="15.0" fill="rgb(224,129,21)" rx="2" ry="2" />
+<text  x="1388.22" y="183.5" ></text>
+</g>
+<g >
+<title>chain::record_unfollowed (15,008 us, 0.55%)</title><rect x="69.1" y="189" width="7.6" height="15.0" fill="rgb(245,129,44)" rx="2" ry="2" />
+<text  x="72.12" y="199.5" ></text>
+</g>
+<g >
+<title>map::HashMap&gt;&gt; (5,002 us, 0.18%)</title><rect x="1357.5" y="173" width="2.6" height="15.0" fill="rgb(241,99,39)" rx="2" ry="2" />
+<text  x="1360.55" y="183.5" ></text>
+</g>
+<g >
+<title>names::imported_matches (5,503 us, 0.20%)</title><rect x="417.6" y="61" width="2.7" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="420.57" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (7,003 us, 0.26%)</title><rect x="184.3" y="77" width="3.6" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="187.34" y="87.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (3,000 us, 0.11%)</title><rect x="46.2" y="173" width="1.5" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="49.23" y="183.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse (1,501 us, 0.05%)</title><rect x="774.3" y="61" width="0.8" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="777.34" y="71.5" ></text>
+</g>
+<g >
+<title>RustcVacantEntry::insert (1,501 us, 0.05%)</title><rect x="57.3" y="189" width="0.8" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="60.30" y="199.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (2,502 us, 0.09%)</title><rect x="773.8" y="157" width="1.3" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="776.83" y="167.5" ></text>
+</g>
+<g >
+<title>RawTable::get (2,501 us, 0.09%)</title><rect x="1376.9" y="141" width="1.3" height="15.0" fill="rgb(237,133,35)" rx="2" ry="2" />
+<text  x="1379.92" y="151.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (12,506 us, 0.46%)</title><rect x="830.9" y="125" width="6.3" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="833.95" y="135.5" ></text>
+</g>
+<g >
+<title>Sites::inside (15,508 us, 0.57%)</title><rect x="1360.6" y="205" width="7.8" height="15.0" fill="rgb(245,149,44)" rx="2" ry="2" />
+<text  x="1363.56" y="215.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (9,005 us, 0.33%)</title><rect x="841.8" y="205" width="4.5" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="844.76" y="215.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (12,006 us, 0.44%)</title><rect x="830.9" y="77" width="6.1" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="833.95" y="87.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (5,002 us, 0.18%)</title><rect x="48.5" y="125" width="2.5" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="51.49" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (78,539 us, 2.86%)</title><rect x="1191.0" y="141" width="39.5" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="1193.99" y="151.5" >Low..</text>
+</g>
+<g >
+<title>PyCallHint]::drop_in_place (1,501 us, 0.05%)</title><rect x="1277.5" y="221" width="0.8" height="15.0" fill="rgb(252,207,52)" rx="2" ry="2" />
+<text  x="1280.54" y="231.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (2,001 us, 0.07%)</title><rect x="188.1" y="77" width="1.0" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="191.12" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (11,507 us, 0.42%)</title><rect x="471.4" y="93" width="5.8" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="474.41" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (8,003 us, 0.29%)</title><rect x="48.2" y="141" width="4.1" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="51.24" y="151.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (2,501 us, 0.09%)</title><rect x="189.1" y="61" width="1.3" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="192.12" y="71.5" ></text>
+</g>
+<g >
+<title>names::resolve (15,504 us, 0.57%)</title><rect x="44.5" y="221" width="7.8" height="15.0" fill="rgb(244,181,43)" rx="2" ry="2" />
+<text  x="47.47" y="231.5" ></text>
+</g>
+<g >
+<title>FnMut&gt;::call_mut (2,501 us, 0.09%)</title><rect x="43.0" y="125" width="1.2" height="15.0" fill="rgb(236,213,34)" rx="2" ry="2" />
+<text  x="45.96" y="135.5" ></text>
+</g>
+<g >
+<title>follow_python::call_once (5,501 us, 0.20%)</title><rect x="41.7" y="237" width="2.8" height="15.0" fill="rgb(251,208,51)" rx="2" ry="2" />
+<text  x="44.70" y="247.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (4,502 us, 0.16%)</title><rect x="118.9" y="93" width="2.3" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="121.93" y="103.5" ></text>
+</g>
+<g >
+<title>python_index::dotted_path (3,002 us, 0.11%)</title><rect x="152.9" y="93" width="1.5" height="15.0" fill="rgb(240,188,39)" rx="2" ry="2" />
+<text  x="155.89" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (15,508 us, 0.57%)</title><rect x="266.6" y="141" width="7.8" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="269.61" y="151.5" ></text>
+</g>
+<g >
+<title>FunctionCfg::for_each_read (7,504 us, 0.27%)</title><rect x="71.4" y="173" width="3.8" height="15.0" fill="rgb(241,188,40)" rx="2" ry="2" />
+<text  x="74.38" y="183.5" ></text>
+</g>
+<g >
+<title>python_cfg::lower_function_def (1,500 us, 0.05%)</title><rect x="56.0" y="173" width="0.8" height="15.0" fill="rgb(246,188,45)" rx="2" ry="2" />
+<text  x="59.04" y="183.5" ></text>
+</g>
+<g >
+<title>python_index::leads_of (13,508 us, 0.49%)</title><rect x="28.6" y="125" width="6.8" height="15.0" fill="rgb(242,188,41)" rx="2" ry="2" />
+<text  x="31.62" y="135.5" ></text>
+</g>
+<g >
+<title>PlanBuilder::collect_mandatory (1,501 us, 0.05%)</title><rect x="249.3" y="173" width="0.7" height="15.0" fill="rgb(246,181,45)" rx="2" ry="2" />
+<text  x="252.25" y="183.5" ></text>
+</g>
+<g >
+<title>InterprocTransferCtx::visit_block (2,500 us, 0.09%)</title><rect x="1388.7" y="141" width="1.3" height="15.0" fill="rgb(240,180,39)" rx="2" ry="2" />
+<text  x="1391.74" y="151.5" ></text>
+</g>
+<g >
+<title>Sites::of (2,001 us, 0.07%)</title><rect x="1371.6" y="157" width="1.0" height="15.0" fill="rgb(243,149,42)" rx="2" ry="2" />
+<text  x="1374.63" y="167.5" ></text>
+</g>
+<g >
+<title>ts_stack_renumber_version (4,503 us, 0.16%)</title><rect x="824.2" y="93" width="2.2" height="15.0" fill="rgb(247,121,46)" rx="2" ry="2" />
+<text  x="827.15" y="103.5" ></text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (35,517 us, 1.29%)</title><rect x="755.7" y="157" width="17.9" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="758.72" y="167.5" ></text>
+</g>
+<g >
+<title>semantics::is_container_wildcard (3,501 us, 0.13%)</title><rect x="551.2" y="93" width="1.7" height="15.0" fill="rgb(249,176,49)" rx="2" ry="2" />
+<text  x="554.17" y="103.5" ></text>
+</g>
+<g >
+<title>PythonProject::names (4,001 us, 0.15%)</title><rect x="42.5" y="157" width="2.0" height="15.0" fill="rgb(243,204,42)" rx="2" ry="2" />
+<text  x="45.46" y="167.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_with_limits (819,412 us, 29.86%)</title><rect x="846.3" y="237" width="412.1" height="15.0" fill="rgb(233,196,31)" rx="2" ry="2" />
+<text  x="849.29" y="247.5" >octo_lang::parse_and_lower_file_with_limits</text>
+</g>
+<g >
+<title>names::imported_matches (11,506 us, 0.42%)</title><rect x="552.9" y="125" width="5.8" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="555.93" y="135.5" ></text>
+</g>
+<g >
+<title>RawTable::reserve_rehash (1,501 us, 0.05%)</title><rect x="1359.1" y="93" width="0.7" height="15.0" fill="rgb(241,133,40)" rx="2" ry="2" />
+<text  x="1362.05" y="103.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (37,518 us, 1.37%)</title><rect x="192.4" y="93" width="18.9" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="195.39" y="103.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (2,501 us, 0.09%)</title><rect x="775.6" y="125" width="1.3" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="778.60" y="135.5" ></text>
+</g>
+<g >
+<title>python_index::written_names (3,501 us, 0.13%)</title><rect x="235.9" y="221" width="1.8" height="15.0" fill="rgb(243,188,42)" rx="2" ry="2" />
+<text  x="238.92" y="231.5" ></text>
+</g>
+<g >
+<title>bind::is_in_function (3,001 us, 0.11%)</title><rect x="1348.5" y="205" width="1.5" height="15.0" fill="rgb(247,129,46)" rx="2" ry="2" />
+<text  x="1351.49" y="215.5" ></text>
+</g>
+<g >
+<title>Meaning::names_alone (3,001 us, 0.11%)</title><rect x="42.7" y="141" width="1.5" height="15.0" fill="rgb(251,160,50)" rx="2" ry="2" />
+<text  x="45.71" y="151.5" ></text>
+</g>
+<g >
+<title>Rval::for_each_var (2,502 us, 0.09%)</title><rect x="73.9" y="157" width="1.3" height="15.0" fill="rgb(231,170,28)" rx="2" ry="2" />
+<text  x="76.90" y="167.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (819,412 us, 29.86%)</title><rect x="846.3" y="221" width="412.1" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="849.29" y="231.5" >octo_lang::parse_and_lower_file_in_project</text>
+</g>
+<g >
+<title>FxBuildHasher&gt;::get (7,503 us, 0.27%)</title><rect x="1368.9" y="189" width="3.7" height="15.0" fill="rgb(237,160,35)" rx="2" ry="2" />
+<text  x="1371.87" y="199.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (7,002 us, 0.26%)</title><rect x="52.3" y="221" width="3.5" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="55.27" y="231.5" ></text>
+</g>
+<g >
+<title>stack_node_new (3,502 us, 0.13%)</title><rect x="822.1" y="61" width="1.8" height="15.0" fill="rgb(235,156,33)" rx="2" ry="2" />
+<text  x="825.14" y="71.5" ></text>
+</g>
+<g >
+<title>names::follow_imports (1,501 us, 0.05%)</title><rect x="40.9" y="253" width="0.8" height="15.0" fill="rgb(235,181,33)" rx="2" ry="2" />
+<text  x="43.95" y="263.5" ></text>
+</g>
+<g >
+<title>PlanBuilder::intern_pattern_list (7,504 us, 0.27%)</title><rect x="248.7" y="205" width="3.8" height="15.0" fill="rgb(232,181,30)" rx="2" ry="2" />
+<text  x="251.75" y="215.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (11,506 us, 0.42%)</title><rect x="830.9" y="61" width="5.8" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="833.95" y="71.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_expr (4,502 us, 0.16%)</title><rect x="104.1" y="125" width="2.3" height="15.0" fill="rgb(245,136,44)" rx="2" ry="2" />
+<text  x="107.09" y="135.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_if (1,501 us, 0.05%)</title><rect x="50.0" y="109" width="0.8" height="15.0" fill="rgb(237,181,35)" rx="2" ry="2" />
+<text  x="53.00" y="119.5" ></text>
+</g>
+<g >
+<title>ts_parser__set_cached_token (24,512 us, 0.89%)</title><rect x="1127.3" y="61" width="12.4" height="15.0" fill="rgb(245,121,44)" rx="2" ry="2" />
+<text  x="1130.33" y="71.5" ></text>
+</g>
+<g >
+<title>follow_python::call_mut (5,501 us, 0.20%)</title><rect x="41.7" y="221" width="2.8" height="15.0" fill="rgb(236,208,34)" rx="2" ry="2" />
+<text  x="44.70" y="231.5" ></text>
+</g>
+<g >
+<title>[usize]::partition_point (3,502 us, 0.13%)</title><rect x="1365.1" y="157" width="1.8" height="15.0" fill="rgb(238,164,36)" rx="2" ry="2" />
+<text  x="1368.09" y="167.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (7,002 us, 0.26%)</title><rect x="52.3" y="205" width="3.5" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="55.27" y="215.5" ></text>
+</g>
+<g >
+<title>Resolver::enter (3,000 us, 0.11%)</title><rect x="138.3" y="141" width="1.5" height="15.0" fill="rgb(240,181,38)" rx="2" ry="2" />
+<text  x="141.30" y="151.5" ></text>
+</g>
+<g >
+<title>names::follow_python (3,502 us, 0.13%)</title><rect x="282.7" y="253" width="1.8" height="15.0" fill="rgb(248,181,47)" rx="2" ry="2" />
+<text  x="285.71" y="263.5" ></text>
+</g>
+<g >
+<title>matcher_opt::slots_agree (36,020 us, 1.31%)</title><rect x="601.7" y="125" width="18.2" height="15.0" fill="rgb(246,86,46)" rx="2" ry="2" />
+<text  x="604.74" y="135.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (20,509 us, 0.75%)</title><rect x="154.9" y="141" width="10.3" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="157.91" y="151.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (22,009 us, 0.80%)</title><rect x="154.7" y="157" width="11.0" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="157.66" y="167.5" ></text>
+</g>
+<g >
+<title>ByteSpan)::cmp (2,501 us, 0.09%)</title><rect x="1313.0" y="205" width="1.3" height="15.0" fill="rgb(238,156,36)" rx="2" ry="2" />
+<text  x="1316.01" y="215.5" ></text>
+</g>
+<g >
+<title>names::follow_python (3,502 us, 0.13%)</title><rect x="282.7" y="205" width="1.8" height="15.0" fill="rgb(248,181,47)" rx="2" ry="2" />
+<text  x="285.71" y="215.5" ></text>
+</g>
+<g >
+<title>ts_parser__balance_subtree (23,012 us, 0.84%)</title><rect x="1168.6" y="77" width="11.6" height="15.0" fill="rgb(246,121,46)" rx="2" ry="2" />
+<text  x="1171.59" y="87.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (685,346 us, 24.98%)</title><rect x="846.3" y="189" width="344.7" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="849.29" y="199.5" >parser_pool::with_parser</text>
+</g>
+<g >
+<title>map::HashMap&gt;&gt; (5,003 us, 0.18%)</title><rect x="1291.6" y="237" width="2.5" height="15.0" fill="rgb(241,99,39)" rx="2" ry="2" />
+<text  x="1294.63" y="247.5" ></text>
+</g>
+<g >
+<title>Taint tracking (168,581 us, 6.14%)</title><rect x="1305.2" y="269" width="84.8" height="15.0" fill="rgb(243,123,42)" rx="2" ry="2" />
+<text  x="1308.21" y="279.5" >Taint tra..</text>
+</g>
+<g >
+<title>Resolver::walk (8,003 us, 0.29%)</title><rect x="48.2" y="157" width="4.1" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="51.24" y="167.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary::to_vec (6,004 us, 0.22%)</title><rect x="10.5" y="221" width="3.0" height="15.0" fill="rgb(230,197,27)" rx="2" ry="2" />
+<text  x="13.50" y="231.5" ></text>
+</g>
+<g >
+<title>RawTable)&gt;::get (5,002 us, 0.18%)</title><rect x="1369.1" y="173" width="2.5" height="15.0" fill="rgb(237,133,35)" rx="2" ry="2" />
+<text  x="1372.12" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_filled (1,501 us, 0.05%)</title><rect x="463.9" y="93" width="0.7" height="15.0" fill="rgb(252,122,52)" rx="2" ry="2" />
+<text  x="466.86" y="103.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_hit (4,002 us, 0.15%)</title><rect x="280.4" y="189" width="2.1" height="15.0" fill="rgb(232,86,30)" rx="2" ry="2" />
+<text  x="283.45" y="199.5" ></text>
+</g>
+<g >
+<title>ByteSpan::cmp (2,501 us, 0.09%)</title><rect x="1313.0" y="189" width="1.3" height="15.0" fill="rgb(238,156,36)" rx="2" ry="2" />
+<text  x="1316.01" y="199.5" ></text>
+</g>
+<g >
+<title>ts_language_is_wasm (2,001 us, 0.07%)</title><rect x="890.6" y="61" width="1.0" height="15.0" fill="rgb(233,121,30)" rx="2" ry="2" />
+<text  x="893.58" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::join_nested (50,027 us, 1.82%)</title><rect x="594.7" y="157" width="25.2" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="597.70" y="167.5" >O..</text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (1,501 us, 0.05%)</title><rect x="463.9" y="61" width="0.7" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="466.86" y="71.5" ></text>
+</g>
+<g >
+<title>PythonIndexState::resolve_file_calls_into (38,016 us, 1.39%)</title><rect x="18.8" y="173" width="19.1" height="15.0" fill="rgb(245,204,44)" rx="2" ry="2" />
+<text  x="21.81" y="183.5" ></text>
+</g>
+<g >
+<title>HashSet::insert (3,501 us, 0.13%)</title><rect x="311.4" y="205" width="1.8" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="314.39" y="215.5" ></text>
+</g>
+<g >
+<title>ts_language_table_entry (2,001 us, 0.07%)</title><rect x="841.8" y="77" width="1.0" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="844.76" y="87.5" ></text>
+</g>
+<g >
+<title>Sites::inside (2,501 us, 0.09%)</title><rect x="1383.2" y="157" width="1.3" height="15.0" fill="rgb(245,149,44)" rx="2" ry="2" />
+<text  x="1386.21" y="167.5" ></text>
+</g>
+<g >
+<title>HashSet::contains (2,001 us, 0.07%)</title><rect x="1356.3" y="205" width="1.0" height="15.0" fill="rgb(240,146,38)" rx="2" ry="2" />
+<text  x="1359.29" y="215.5" ></text>
+</g>
+<g >
+<title>Resolver::bindings (8,005 us, 0.29%)</title><rect x="166.7" y="109" width="4.1" height="15.0" fill="rgb(240,181,39)" rx="2" ry="2" />
+<text  x="169.73" y="119.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::for_nested (71,539 us, 2.61%)</title><rect x="584.1" y="173" width="36.0" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="587.13" y="183.5" >Opt..</text>
+</g>
+<g >
+<title>map::HashMap&gt;&gt; (7,003 us, 0.26%)</title><rect x="1345.0" y="141" width="3.5" height="15.0" fill="rgb(241,99,39)" rx="2" ry="2" />
+<text  x="1347.97" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (2,001 us, 0.07%)</title><rect x="541.4" y="61" width="1.0" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="544.36" y="71.5" ></text>
+</g>
+<g >
+<title>Objects::is_method (2,001 us, 0.07%)</title><rect x="29.9" y="77" width="1.0" height="15.0" fill="rgb(248,75,47)" rx="2" ry="2" />
+<text  x="32.88" y="87.5" ></text>
+</g>
+<g >
+<title>import_bindings::call_once (2,002 us, 0.07%)</title><rect x="150.9" y="125" width="1.0" height="15.0" fill="rgb(251,126,51)" rx="2" ry="2" />
+<text  x="153.88" y="135.5" ></text>
+</g>
+<g >
+<title>ts_subtree_compress (7,004 us, 0.26%)</title><rect x="1176.6" y="61" width="3.6" height="15.0" fill="rgb(237,121,35)" rx="2" ry="2" />
+<text  x="1179.64" y="71.5" ></text>
+</g>
+<g >
+<title>FileIndex::build (1,501 us, 0.05%)</title><rect x="303.6" y="173" width="0.8" height="15.0" fill="rgb(238,199,37)" rx="2" ry="2" />
+<text  x="306.60" y="183.5" ></text>
+</g>
+<g >
+<title>names::text_matches (11,005 us, 0.40%)</title><rect x="649.8" y="189" width="5.5" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="652.80" y="199.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::with (106,052 us, 3.87%)</title><rect x="777.6" y="205" width="53.3" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="780.61" y="215.5" >Local..</text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (7,504 us, 0.27%)</title><rect x="268.9" y="61" width="3.7" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="271.88" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::enter (10,006 us, 0.36%)</title><rect x="166.0" y="125" width="5.0" height="15.0" fill="rgb(240,181,38)" rx="2" ry="2" />
+<text  x="168.98" y="135.5" ></text>
+</g>
+<g >
+<title>ts_parser__condense_stack (13,508 us, 0.49%)</title><rect x="1180.2" y="77" width="6.8" height="15.0" fill="rgb(242,121,40)" rx="2" ry="2" />
+<text  x="1183.17" y="87.5" ></text>
+</g>
+<g >
+<title>ts_stack_halted_version_count (18,509 us, 0.67%)</title><rect x="806.5" y="77" width="9.3" height="15.0" fill="rgb(238,121,36)" rx="2" ry="2" />
+<text  x="809.54" y="87.5" ></text>
+</g>
+<g >
+<title>IncompleteDiagnostic]::sort_unstable_by (2,001 us, 0.07%)</title><rect x="58.3" y="237" width="1.0" height="15.0" fill="rgb(234,196,32)" rx="2" ry="2" />
+<text  x="61.30" y="247.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (7,004 us, 0.26%)</title><rect x="841.8" y="141" width="3.5" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="844.76" y="151.5" ></text>
+</g>
+<g >
+<title>RustcVacantEntry&gt;::insert (1,501 us, 0.05%)</title><rect x="1371.9" y="109" width="0.7" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="1374.89" y="119.5" ></text>
+</g>
+<g >
+<title>StmtMemoKey::hash (1,501 us, 0.05%)</title><rect x="433.2" y="77" width="0.7" height="15.0" fill="rgb(241,172,40)" rx="2" ry="2" />
+<text  x="436.17" y="87.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_guarded (7,003 us, 0.26%)</title><rect x="118.9" y="125" width="3.6" height="15.0" fill="rgb(250,136,49)" rx="2" ry="2" />
+<text  x="121.93" y="135.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (7,002 us, 0.26%)</title><rect x="52.3" y="237" width="3.5" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="55.27" y="247.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_seq_with_ellipsis (3,002 us, 0.11%)</title><rect x="542.4" y="61" width="1.5" height="15.0" fill="rgb(234,122,32)" rx="2" ry="2" />
+<text  x="545.36" y="71.5" ></text>
+</g>
+<g >
+<title>bind::collect_rval_sites (7,003 us, 0.26%)</title><rect x="1374.7" y="189" width="3.5" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="1377.65" y="199.5" ></text>
+</g>
+<g >
+<title>LineIndex::new (1,501 us, 0.05%)</title><rect x="57.3" y="173" width="0.8" height="15.0" fill="rgb(235,145,33)" rx="2" ry="2" />
+<text  x="60.30" y="183.5" ></text>
+</g>
+<g >
+<title>ByteSpan, usize)::call_mut (2,502 us, 0.09%)</title><rect x="592.9" y="125" width="1.3" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="595.93" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (78,539 us, 2.86%)</title><rect x="1191.0" y="125" width="39.5" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="1193.99" y="135.5" >Low..</text>
+</g>
+<g >
+<title>ts_parser__advance (5,003 us, 0.18%)</title><rect x="842.8" y="61" width="2.5" height="15.0" fill="rgb(251,121,51)" rx="2" ry="2" />
+<text  x="845.77" y="71.5" ></text>
+</g>
+<g >
+<title>CalleeNames::name (1,500 us, 0.05%)</title><rect x="234.2" y="173" width="0.7" height="15.0" fill="rgb(241,128,40)" rx="2" ry="2" />
+<text  x="237.16" y="183.5" ></text>
+</g>
+<g >
+<title>matcher_opt::agree (3,002 us, 0.11%)</title><rect x="605.0" y="109" width="1.5" height="15.0" fill="rgb(246,86,46)" rx="2" ry="2" />
+<text  x="608.01" y="119.5" ></text>
+</g>
+<g >
+<title>python_index::dotted_path (2,001 us, 0.07%)</title><rect x="63.8" y="141" width="1.0" height="15.0" fill="rgb(240,188,39)" rx="2" ry="2" />
+<text  x="66.84" y="151.5" ></text>
+</g>
+<g >
+<title>map_fold::call_mut (2,501 us, 0.09%)</title><rect x="1358.8" y="157" width="1.3" height="15.0" fill="rgb(236,99,34)" rx="2" ry="2" />
+<text  x="1361.80" y="167.5" ></text>
+</g>
+<g >
+<title>ts_parser__external_scanner_deserialize (1,501 us, 0.05%)</title><rect x="796.0" y="77" width="0.7" height="15.0" fill="rgb(245,121,44)" rx="2" ry="2" />
+<text  x="798.97" y="87.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (684,846 us, 24.96%)</title><rect x="846.3" y="125" width="344.4" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="849.29" y="135.5" >python_lower::parse_and_lower_python</text>
+</g>
+<g >
+<title>OptRuleMatcher::run_steps (71,036 us, 2.59%)</title><rect x="384.9" y="93" width="35.7" height="15.0" fill="rgb(240,122,39)" rx="2" ry="2" />
+<text  x="387.86" y="103.5" >Opt..</text>
+</g>
+<g >
+<title>ts_parser_parse (5,003 us, 0.18%)</title><rect x="842.8" y="77" width="2.5" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="845.77" y="87.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (106,052 us, 3.87%)</title><rect x="777.6" y="189" width="53.3" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="780.61" y="199.5" >Local..</text>
+</g>
+<g >
+<title>CfgBuilder::lower_for (9,503 us, 0.35%)</title><rect x="95.8" y="157" width="4.8" height="15.0" fill="rgb(242,136,41)" rx="2" ry="2" />
+<text  x="98.79" y="167.5" ></text>
+</g>
+<g >
+<title>HashMap::insert (1,501 us, 0.05%)</title><rect x="105.6" y="93" width="0.8" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="108.60" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (88,544 us, 3.23%)</title><rect x="383.4" y="109" width="44.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="386.35" y="119.5" >OptR..</text>
+</g>
+<g >
+<title>TextRegex::new (2,501 us, 0.09%)</title><rect x="254.3" y="189" width="1.2" height="15.0" fill="rgb(235,187,33)" rx="2" ry="2" />
+<text  x="257.28" y="199.5" ></text>
+</g>
+<g >
+<title>ImportedMatch::add (1,501 us, 0.05%)</title><rect x="461.6" y="125" width="0.8" height="15.0" fill="rgb(253,142,53)" rx="2" ry="2" />
+<text  x="464.60" y="135.5" ></text>
+</g>
+<g >
+<title>interproc::analyze_function_summary (2,500 us, 0.09%)</title><rect x="1388.7" y="157" width="1.3" height="15.0" fill="rgb(248,164,47)" rx="2" ry="2" />
+<text  x="1391.74" y="167.5" ></text>
+</g>
+<g >
+<title>ts_tree_delete (50,526 us, 1.84%)</title><rect x="1233.0" y="205" width="25.4" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="1236.00" y="215.5" >t..</text>
+</g>
+<g >
+<title>Matching patterns (840,420 us, 30.63%)</title><rect x="237.7" y="269" width="422.7" height="15.0" fill="rgb(242,102,40)" rx="2" ry="2" />
+<text  x="240.68" y="279.5" >Matching patterns</text>
+</g>
+<g >
+<title>Lowerer::lower_children (12,506 us, 0.46%)</title><rect x="830.9" y="109" width="6.3" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="833.95" y="119.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (2,500 us, 0.09%)</title><rect x="46.5" y="157" width="1.2" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="49.48" y="167.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_try (2,501 us, 0.09%)</title><rect x="121.2" y="109" width="1.3" height="15.0" fill="rgb(243,136,42)" rx="2" ry="2" />
+<text  x="124.20" y="119.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (12,506 us, 0.46%)</title><rect x="830.9" y="141" width="6.3" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="833.95" y="151.5" ></text>
+</g>
+<g >
+<title>solve_rules::call_mut (5,501 us, 0.20%)</title><rect x="1387.2" y="237" width="2.8" height="15.0" fill="rgb(236,184,34)" rx="2" ry="2" />
+<text  x="1390.23" y="247.5" ></text>
+</g>
+<g >
+<title>follow_python::call_once (3,502 us, 0.13%)</title><rect x="282.7" y="237" width="1.8" height="15.0" fill="rgb(251,208,51)" rx="2" ry="2" />
+<text  x="285.71" y="247.5" ></text>
+</g>
+<g >
+<title>ast::literal_matches (5,003 us, 0.18%)</title><rect x="545.9" y="109" width="2.5" height="15.0" fill="rgb(238,122,36)" rx="2" ry="2" />
+<text  x="548.88" y="119.5" ></text>
+</g>
+<g >
+<title>report::build_scan_report (1,501 us, 0.05%)</title><rect x="58.6" y="221" width="0.7" height="15.0" fill="rgb(238,175,36)" rx="2" ry="2" />
+<text  x="61.55" y="231.5" ></text>
+</g>
+<g >
+<title>TaintClauseKind::eq (2,501 us, 0.09%)</title><rect x="1318.3" y="205" width="1.3" height="15.0" fill="rgb(240,123,39)" rx="2" ry="2" />
+<text  x="1321.30" y="215.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_call_candidates (102,052 us, 3.72%)</title><rect x="379.8" y="157" width="51.4" height="15.0" fill="rgb(238,122,36)" rx="2" ry="2" />
+<text  x="382.83" y="167.5" >OptRu..</text>
+</g>
+<g >
+<title>semantics::align_call (9,005 us, 0.33%)</title><rect x="422.3" y="77" width="4.6" height="15.0" fill="rgb(230,176,28)" rx="2" ry="2" />
+<text  x="425.35" y="87.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (39,519 us, 1.44%)</title><rect x="191.6" y="125" width="19.9" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="194.64" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (15,008 us, 0.55%)</title><rect x="266.9" y="125" width="7.5" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="269.86" y="135.5" ></text>
+</g>
+<g >
+<title>ts_parser__advance (572,789 us, 20.88%)</title><rect x="880.5" y="77" width="288.1" height="15.0" fill="rgb(251,121,51)" rx="2" ry="2" />
+<text  x="883.51" y="87.5" >ts_parser__advance</text>
+</g>
+<g >
+<title>bind::is_in_function (1,501 us, 0.05%)</title><rect x="1329.1" y="157" width="0.8" height="15.0" fill="rgb(247,129,46)" rx="2" ry="2" />
+<text  x="1332.11" y="167.5" ></text>
+</g>
+<g >
+<title>python_pattern::find_empty_block (3,001 us, 0.11%)</title><rect x="772.1" y="141" width="1.5" height="15.0" fill="rgb(240,188,39)" rx="2" ry="2" />
+<text  x="775.07" y="151.5" ></text>
+</g>
+<g >
+<title>LanguageRegistry::parse_pattern (2,501 us, 0.09%)</title><rect x="775.6" y="157" width="1.3" height="15.0" fill="rgb(247,130,46)" rx="2" ry="2" />
+<text  x="778.60" y="167.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (768,386 us, 28.00%)</title><rect x="846.3" y="205" width="386.5" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="849.29" y="215.5" >python_lower::parse_and_lower_python</text>
+</g>
+<g >
+<title>CfgBuilder::lower_if (4,002 us, 0.15%)</title><rect x="113.1" y="77" width="2.1" height="15.0" fill="rgb(237,136,35)" rx="2" ry="2" />
+<text  x="116.15" y="87.5" ></text>
+</g>
+<g >
+<title>PyCallHint]::to_vec_in (2,002 us, 0.07%)</title><rect x="12.5" y="189" width="1.0" height="15.0" fill="rgb(240,207,39)" rx="2" ry="2" />
+<text  x="15.52" y="199.5" ></text>
+</g>
+<g >
+<title>bind::has_value (4,002 us, 0.15%)</title><rect x="1380.2" y="205" width="2.0" height="15.0" fill="rgb(245,129,44)" rx="2" ry="2" />
+<text  x="1383.19" y="215.5" ></text>
+</g>
+<g >
+<title>TaintFileData]::drop_in_place (5,503 us, 0.20%)</title><rect x="1279.5" y="253" width="2.8" height="15.0" fill="rgb(252,123,52)" rx="2" ry="2" />
+<text  x="1282.55" y="263.5" ></text>
+</g>
+<g >
+<title>all (2,743,835 us, 100%)</title><rect x="10.0" y="285" width="1380.0" height="15.0" fill="rgb(255,230,55)" rx="2" ry="2" />
+<text  x="13.00" y="295.5" ></text>
+</g>
+<g >
+<title>PlanBuilder::compile_formula (7,504 us, 0.27%)</title><rect x="248.7" y="221" width="3.8" height="15.0" fill="rgb(226,181,23)" rx="2" ry="2" />
+<text  x="251.75" y="231.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (106,052 us, 3.87%)</title><rect x="777.6" y="221" width="53.3" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="780.61" y="231.5" >parse..</text>
+</g>
+<g >
+<title>matcher_opt::written_equal (3,502 us, 0.13%)</title><rect x="609.5" y="93" width="1.8" height="15.0" fill="rgb(224,86,21)" rx="2" ry="2" />
+<text  x="612.54" y="103.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::switch_to (2,001 us, 0.07%)</title><rect x="114.2" y="61" width="1.0" height="15.0" fill="rgb(238,136,37)" rx="2" ry="2" />
+<text  x="117.15" y="71.5" ></text>
+</g>
+<g >
+<title>bind::collect_sites (36,018 us, 1.31%)</title><rect x="1330.4" y="205" width="18.1" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="1333.37" y="215.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (3,001 us, 0.11%)</title><rect x="60.8" y="189" width="1.5" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="63.82" y="199.5" ></text>
+</g>
+<g >
+<title>Resolver::enter (1,500 us, 0.05%)</title><rect x="158.9" y="109" width="0.8" height="15.0" fill="rgb(240,181,38)" rx="2" ry="2" />
+<text  x="161.93" y="119.5" ></text>
+</g>
+<g >
+<title>PlanBuilder::intern_pattern_list (1,500 us, 0.05%)</title><rect x="238.7" y="205" width="0.7" height="15.0" fill="rgb(232,181,30)" rx="2" ry="2" />
+<text  x="241.68" y="215.5" ></text>
+</g>
+<g >
+<title>relower_relevant_cfgs::call_mut (2,500 us, 0.09%)</title><rect x="55.8" y="237" width="1.2" height="15.0" fill="rgb(236,187,34)" rx="2" ry="2" />
+<text  x="58.79" y="247.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary]::drop_in_place (3,502 us, 0.13%)</title><rect x="1280.6" y="237" width="1.7" height="15.0" fill="rgb(252,197,52)" rx="2" ry="2" />
+<text  x="1283.55" y="247.5" ></text>
+</g>
+<g >
+<title>ts_lex_keywords (2,002 us, 0.07%)</title><rect x="788.9" y="77" width="1.0" height="15.0" fill="rgb(241,121,39)" rx="2" ry="2" />
+<text  x="791.93" y="87.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by_key (2,001 us, 0.07%)</title><rect x="451.5" y="93" width="1.0" height="15.0" fill="rgb(243,117,42)" rx="2" ry="2" />
+<text  x="454.53" y="103.5" ></text>
+</g>
+<g >
+<title>Option]::into (2,001 us, 0.07%)</title><rect x="475.4" y="61" width="1.0" height="15.0" fill="rgb(245,122,44)" rx="2" ry="2" />
+<text  x="478.44" y="71.5" ></text>
+</g>
+<g >
+<title>python_index::extract_file_index_summary (49,521 us, 1.80%)</title><rect x="212.8" y="237" width="24.9" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="215.77" y="247.5" >p..</text>
+</g>
+<g >
+<title>names::imported_matches (2,001 us, 0.07%)</title><rect x="451.5" y="125" width="1.0" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="454.53" y="135.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_env (25,514 us, 0.93%)</title><rect x="637.0" y="173" width="12.8" height="15.0" fill="rgb(237,86,35)" rx="2" ry="2" />
+<text  x="639.97" y="183.5" ></text>
+</g>
+<g >
+<title>ts_tree_delete (2,001 us, 0.07%)</title><rect x="755.7" y="125" width="1.0" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="758.72" y="135.5" ></text>
+</g>
+<g >
+<title>semantics::statement_alternatives (2,000 us, 0.07%)</title><rect x="453.8" y="141" width="1.0" height="15.0" fill="rgb(237,176,35)" rx="2" ry="2" />
+<text  x="456.80" y="151.5" ></text>
+</g>
+<g >
+<title>PlanBuilder::compile_formula (1,500 us, 0.05%)</title><rect x="238.7" y="221" width="0.7" height="15.0" fill="rgb(226,181,23)" rx="2" ry="2" />
+<text  x="241.68" y="231.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (7,504 us, 0.27%)</title><rect x="173.0" y="77" width="3.8" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="176.02" y="87.5" ></text>
+</g>
+<g >
+<title>LanguageRegistry::parse_pattern (1,501 us, 0.05%)</title><rect x="259.8" y="189" width="0.8" height="15.0" fill="rgb(247,130,46)" rx="2" ry="2" />
+<text  x="262.82" y="199.5" ></text>
+</g>
+<g >
+<title>CallGraph::insert_site (4,502 us, 0.16%)</title><rect x="19.1" y="157" width="2.2" height="15.0" fill="rgb(240,128,38)" rx="2" ry="2" />
+<text  x="22.06" y="167.5" ></text>
+</g>
+<g >
+<title>compiled_plan::canonicalize_node (4,002 us, 0.15%)</title><rect x="250.0" y="173" width="2.0" height="15.0" fill="rgb(250,149,49)" rx="2" ry="2" />
+<text  x="253.01" y="183.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (1,501 us, 0.05%)</title><rect x="109.6" y="77" width="0.8" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="112.62" y="87.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (12,506 us, 0.46%)</title><rect x="830.9" y="157" width="6.3" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="833.95" y="167.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse_with_options (28,014 us, 1.02%)</title><rect x="756.7" y="61" width="14.1" height="15.0" fill="rgb(244,121,43)" rx="2" ry="2" />
+<text  x="759.73" y="71.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by_key (10,005 us, 0.36%)</title><rect x="552.9" y="93" width="5.1" height="15.0" fill="rgb(243,117,42)" rx="2" ry="2" />
+<text  x="555.93" y="103.5" ></text>
+</g>
+<g >
+<title>compiler::compile_taint_clauses (2,502 us, 0.09%)</title><rect x="260.6" y="221" width="1.2" height="15.0" fill="rgb(239,149,37)" rx="2" ry="2" />
+<text  x="263.57" y="231.5" ></text>
+</g>
+<g >
+<title>PyCallHint]::drop_in_place (3,002 us, 0.11%)</title><rect x="1280.8" y="221" width="1.5" height="15.0" fill="rgb(252,207,52)" rx="2" ry="2" />
+<text  x="1283.81" y="231.5" ></text>
+</g>
+<g >
+<title>RawTableInner::drop_elements (1,500 us, 0.05%)</title><rect x="377.6" y="109" width="0.7" height="15.0" fill="rgb(238,133,36)" rx="2" ry="2" />
+<text  x="380.56" y="119.5" ></text>
+</g>
+<g >
+<title>ts_parser__advance (86,542 us, 3.15%)</title><rect x="782.9" y="109" width="43.5" height="15.0" fill="rgb(251,121,51)" rx="2" ry="2" />
+<text  x="785.89" y="119.5" >ts_p..</text>
+</g>
+<g >
+<title>names::resolve (117,052 us, 4.27%)</title><rect x="132.0" y="189" width="58.9" height="15.0" fill="rgb(244,181,43)" rx="2" ry="2" />
+<text  x="135.01" y="199.5" >names:..</text>
+</g>
+<g >
+<title>python_names::name_alone (2,001 us, 0.07%)</title><rect x="43.2" y="93" width="1.0" height="15.0" fill="rgb(251,188,50)" rx="2" ry="2" />
+<text  x="46.21" y="103.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary]::to_vec_in (4,003 us, 0.15%)</title><rect x="38.9" y="189" width="2.0" height="15.0" fill="rgb(240,197,39)" rx="2" ry="2" />
+<text  x="41.93" y="199.5" ></text>
+</g>
+<g >
+<title>bind::select_exact_instrs (4,001 us, 0.15%)</title><rect x="1383.2" y="173" width="2.0" height="15.0" fill="rgb(236,129,34)" rx="2" ry="2" />
+<text  x="1386.21" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (10,004 us, 0.36%)</title><rect x="274.9" y="157" width="5.0" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="277.91" y="167.5" ></text>
+</g>
+<g >
+<title>Entry::or_insert_with (1,501 us, 0.05%)</title><rect x="57.3" y="237" width="0.8" height="15.0" fill="rgb(235,132,33)" rx="2" ry="2" />
+<text  x="60.30" y="247.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_loop_common (9,503 us, 0.35%)</title><rect x="95.8" y="141" width="4.8" height="15.0" fill="rgb(253,136,53)" rx="2" ry="2" />
+<text  x="98.79" y="151.5" ></text>
+</g>
+<g >
+<title>HashMap::get (2,501 us, 0.09%)</title><rect x="1376.9" y="157" width="1.3" height="15.0" fill="rgb(237,146,35)" rx="2" ry="2" />
+<text  x="1379.92" y="167.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_if (14,007 us, 0.51%)</title><rect x="176.8" y="77" width="7.0" height="15.0" fill="rgb(237,181,35)" rx="2" ry="2" />
+<text  x="179.80" y="87.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (127,562 us, 4.65%)</title><rect x="777.6" y="253" width="64.2" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="780.61" y="263.5" >octo_la..</text>
+</g>
+<g >
+<title>LanguageRegistry::parse_pattern (35,517 us, 1.29%)</title><rect x="755.7" y="173" width="17.9" height="15.0" fill="rgb(247,130,46)" rx="2" ry="2" />
+<text  x="758.72" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (175,588 us, 6.40%)</title><rect x="464.6" y="125" width="88.3" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="467.62" y="135.5" >OptRuleMat..</text>
+</g>
+<g >
+<title>bind::bind_chain_bases (21,511 us, 0.78%)</title><rect x="1319.6" y="205" width="10.8" height="15.0" fill="rgb(239,129,37)" rx="2" ry="2" />
+<text  x="1322.55" y="215.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (1,501 us, 0.05%)</title><rect x="845.3" y="77" width="0.7" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="848.29" y="87.5" ></text>
+</g>
+<g >
+<title>CompiledRuleMeta]::to_vec (1,501 us, 0.05%)</title><rect x="237.7" y="253" width="0.7" height="15.0" fill="rgb(230,165,27)" rx="2" ry="2" />
+<text  x="240.68" y="263.5" ></text>
+</g>
+<g >
+<title>c_index::read_regular_file (1,501 us, 0.05%)</title><rect x="13.5" y="237" width="0.8" height="15.0" fill="rgb(237,93,35)" rx="2" ry="2" />
+<text  x="16.52" y="247.5" ></text>
+</g>
+<g >
+<title>RuleId::ne (2,001 us, 0.07%)</title><rect x="1314.3" y="205" width="1.0" height="15.0" fill="rgb(246,178,45)" rx="2" ry="2" />
+<text  x="1317.27" y="215.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_try (5,502 us, 0.20%)</title><rect x="187.9" y="93" width="2.7" height="15.0" fill="rgb(243,181,42)" rx="2" ry="2" />
+<text  x="190.87" y="103.5" ></text>
+</g>
+<g >
+<title>ByteSpan, usize)::call_mut (4,002 us, 0.15%)</title><rect x="589.7" y="141" width="2.0" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="592.66" y="151.5" ></text>
+</g>
+<g >
+<title>IlInstrKind::for_each_read (3,001 us, 0.11%)</title><rect x="66.4" y="173" width="1.5" height="15.0" fill="rgb(241,157,40)" rx="2" ry="2" />
+<text  x="69.35" y="183.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (13,006 us, 0.47%)</title><rect x="830.9" y="205" width="6.6" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="833.95" y="215.5" ></text>
+</g>
+<g >
+<title>HashSet::from_iter (7,003 us, 0.26%)</title><rect x="1345.0" y="173" width="3.5" height="15.0" fill="rgb(240,146,38)" rx="2" ry="2" />
+<text  x="1347.97" y="183.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by (5,003 us, 0.18%)</title><rect x="427.9" y="61" width="2.5" height="15.0" fill="rgb(234,117,32)" rx="2" ry="2" />
+<text  x="430.88" y="71.5" ></text>
+</g>
+<g >
+<title>python_index::import_parts (3,502 us, 0.13%)</title><rect x="152.9" y="109" width="1.8" height="15.0" fill="rgb(235,188,33)" rx="2" ry="2" />
+<text  x="155.89" y="119.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (39,019 us, 1.42%)</title><rect x="191.6" y="109" width="19.7" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="194.64" y="119.5" ></text>
+</g>
+<g >
+<title>LanguageRegistry::parse_pattern (4,503 us, 0.16%)</title><rect x="256.5" y="173" width="2.3" height="15.0" fill="rgb(247,130,46)" rx="2" ry="2" />
+<text  x="259.55" y="183.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (22,506 us, 0.82%)</title><rect x="44.5" y="253" width="11.3" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="47.47" y="263.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (2,501 us, 0.09%)</title><rect x="189.1" y="77" width="1.3" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="192.12" y="87.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (1,501 us, 0.05%)</title><rect x="256.5" y="109" width="0.8" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="259.55" y="119.5" ></text>
+</g>
+<g >
+<title>DottedName)::cmp (1,501 us, 0.05%)</title><rect x="32.6" y="77" width="0.8" height="15.0" fill="rgb(238,135,36)" rx="2" ry="2" />
+<text  x="35.64" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_list (6,003 us, 0.22%)</title><rect x="541.1" y="93" width="3.0" height="15.0" fill="rgb(232,122,30)" rx="2" ry="2" />
+<text  x="544.10" y="103.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (2,501 us, 0.09%)</title><rect x="770.8" y="125" width="1.3" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="773.82" y="135.5" ></text>
+</g>
+<g >
+<title>compiler::compile_positive_formula (4,002 us, 0.15%)</title><rect x="773.6" y="221" width="2.0" height="15.0" fill="rgb(226,149,23)" rx="2" ry="2" />
+<text  x="776.58" y="231.5" ></text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (4,002 us, 0.15%)</title><rect x="773.6" y="173" width="2.0" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="776.58" y="183.5" ></text>
+</g>
+<g >
+<title>TokenBitSet::is_subset_of (4,002 us, 0.15%)</title><rect x="566.8" y="173" width="2.0" height="15.0" fill="rgb(242,157,41)" rx="2" ry="2" />
+<text  x="569.77" y="183.5" ></text>
+</g>
+<g >
+<title>FileIndex::build (26,012 us, 0.95%)</title><rect x="298.3" y="205" width="13.1" height="15.0" fill="rgb(238,199,37)" rx="2" ry="2" />
+<text  x="301.31" y="215.5" ></text>
+</g>
+<g >
+<title>bind::bind_chain_bases (5,003 us, 0.18%)</title><rect x="1327.6" y="173" width="2.5" height="15.0" fill="rgb(239,129,37)" rx="2" ry="2" />
+<text  x="1330.61" y="183.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (7,503 us, 0.27%)</title><rect x="96.3" y="109" width="3.8" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="99.29" y="119.5" ></text>
+</g>
+<g >
+<title>NormalizedAst::node (2,001 us, 0.07%)</title><rect x="560.0" y="77" width="1.0" height="15.0" fill="rgb(250,141,49)" rx="2" ry="2" />
+<text  x="562.97" y="87.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (4,001 us, 0.15%)</title><rect x="60.6" y="205" width="2.0" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="63.57" y="215.5" ></text>
+</g>
+<g >
+<title>python_index::resolve_file_calls_with_resolver (32,514 us, 1.18%)</title><rect x="21.6" y="157" width="16.3" height="15.0" fill="rgb(238,188,37)" rx="2" ry="2" />
+<text  x="24.57" y="167.5" ></text>
+</g>
+<g >
+<title>ts_tree_cursor_goto_sibling_internal (1,501 us, 0.05%)</title><rect x="772.8" y="93" width="0.8" height="15.0" fill="rgb(229,121,27)" rx="2" ry="2" />
+<text  x="775.83" y="103.5" ></text>
+</g>
+<g >
+<title>CalleeNames::name (3,501 us, 0.13%)</title><rect x="226.6" y="141" width="1.8" height="15.0" fill="rgb(241,128,40)" rx="2" ry="2" />
+<text  x="229.61" y="151.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary]::to_vec_in (6,004 us, 0.22%)</title><rect x="10.5" y="237" width="3.0" height="15.0" fill="rgb(240,197,39)" rx="2" ry="2" />
+<text  x="13.50" y="247.5" ></text>
+</g>
+<g >
+<title>ts_language_lookup (46,023 us, 1.68%)</title><rect x="855.4" y="77" width="23.1" height="15.0" fill="rgb(236,121,34)" rx="2" ry="2" />
+<text  x="858.35" y="87.5" >t..</text>
+</g>
+<g >
+<title>RuleNames::add_patterns (2,000 us, 0.07%)</title><rect x="252.8" y="205" width="1.0" height="15.0" fill="rgb(242,178,40)" rx="2" ry="2" />
+<text  x="255.77" y="215.5" ></text>
+</g>
+<g >
+<title>[usize]::sort_by_key (1,501 us, 0.05%)</title><rect x="1317.5" y="189" width="0.8" height="15.0" fill="rgb(243,164,42)" rx="2" ry="2" />
+<text  x="1320.54" y="199.5" ></text>
+</g>
+<g >
+<title>NameUse)]::partition_point (1,501 us, 0.05%)</title><rect x="651.3" y="125" width="0.8" height="15.0" fill="rgb(238,117,36)" rx="2" ry="2" />
+<text  x="654.31" y="135.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_cached_hit (30,017 us, 1.09%)</title><rect x="568.8" y="173" width="15.1" height="15.0" fill="rgb(232,86,30)" rx="2" ry="2" />
+<text  x="571.78" y="183.5" ></text>
+</g>
+<g >
+<title>Option)]]::concat (9,505 us, 0.35%)</title><rect x="597.0" y="125" width="4.7" height="15.0" fill="rgb(232,122,30)" rx="2" ry="2" />
+<text  x="599.96" y="135.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (8,505 us, 0.31%)</title><rect x="841.8" y="189" width="4.2" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="844.76" y="199.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (1,500 us, 0.05%)</title><rect x="46.7" y="109" width="0.8" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="49.73" y="119.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary::clone (3,002 us, 0.11%)</title><rect x="39.4" y="157" width="1.5" height="15.0" fill="rgb(251,197,50)" rx="2" ry="2" />
+<text  x="42.44" y="167.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (7,504 us, 0.27%)</title><rect x="275.4" y="77" width="3.8" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="278.42" y="87.5" ></text>
+</g>
+<g >
+<title>ts_language_lookup (1,501 us, 0.05%)</title><rect x="842.0" y="61" width="0.8" height="15.0" fill="rgb(236,121,34)" rx="2" ry="2" />
+<text  x="845.02" y="71.5" ></text>
+</g>
+<g >
+<title>FileIndexSummary]::drop_in_place (48,521 us, 1.77%)</title><rect x="14.3" y="237" width="24.4" height="15.0" fill="rgb(252,199,52)" rx="2" ry="2" />
+<text  x="17.28" y="247.5" >F..</text>
+</g>
+<g >
+<title>Resolver::function_body (2,001 us, 0.07%)</title><rect x="171.5" y="77" width="1.0" height="15.0" fill="rgb(250,181,49)" rx="2" ry="2" />
+<text  x="174.51" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (2,501 us, 0.09%)</title><rect x="541.1" y="77" width="1.3" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="544.10" y="87.5" ></text>
+</g>
+<g >
+<title>nesting::add_left_behind (12,004 us, 0.44%)</title><rect x="76.7" y="189" width="6.0" height="15.0" fill="rgb(248,197,48)" rx="2" ry="2" />
+<text  x="79.67" y="199.5" ></text>
+</g>
+<g >
+<title>ts_parser__version_status.isra.0 (2,001 us, 0.07%)</title><rect x="878.5" y="93" width="1.0" height="15.0" fill="rgb(238,121,36)" rx="2" ry="2" />
+<text  x="881.50" y="103.5" ></text>
+</g>
+<g >
+<title>RawTable::find_or_find_insert_index (6,003 us, 0.22%)</title><rect x="1345.5" y="93" width="3.0" height="15.0" fill="rgb(250,133,49)" rx="2" ry="2" />
+<text  x="1348.47" y="103.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_hit (56,029 us, 2.04%)</title><rect x="621.6" y="189" width="28.2" height="15.0" fill="rgb(232,86,30)" rx="2" ry="2" />
+<text  x="624.62" y="199.5" >m..</text>
+</g>
+<g >
+<title>interproc::compute_relevant_funcs (1,501 us, 0.05%)</title><rect x="1305.2" y="253" width="0.8" height="15.0" fill="rgb(244,164,43)" rx="2" ry="2" />
+<text  x="1308.21" y="263.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::run_seq_with_ellipsis (3,502 us, 0.13%)</title><rect x="542.4" y="77" width="1.7" height="15.0" fill="rgb(234,122,32)" rx="2" ry="2" />
+<text  x="545.36" y="87.5" ></text>
+</g>
+<g >
+<title>follow_python::call_mut (3,502 us, 0.13%)</title><rect x="282.7" y="221" width="1.8" height="15.0" fill="rgb(236,208,34)" rx="2" ry="2" />
+<text  x="285.71" y="231.5" ></text>
+</g>
+<g >
+<title>RawTable::find_or_find_insert_index (2,001 us, 0.07%)</title><rect x="431.9" y="109" width="1.0" height="15.0" fill="rgb(250,133,49)" rx="2" ry="2" />
+<text  x="434.91" y="119.5" ></text>
+</g>
+<g >
+<title>python_names::import_bindings (2,002 us, 0.07%)</title><rect x="150.9" y="109" width="1.0" height="15.0" fill="rgb(240,188,39)" rx="2" ry="2" />
+<text  x="153.88" y="119.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (1,501 us, 0.05%)</title><rect x="256.5" y="93" width="0.8" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="259.55" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::held (1,500 us, 0.05%)</title><rect x="147.1" y="109" width="0.8" height="15.0" fill="rgb(241,181,40)" rx="2" ry="2" />
+<text  x="150.11" y="119.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_function (2,002 us, 0.07%)</title><rect x="164.0" y="93" width="1.0" height="15.0" fill="rgb(247,181,46)" rx="2" ry="2" />
+<text  x="166.96" y="103.5" ></text>
+</g>
+<g >
+<title>ts_subtree_new_node (6,003 us, 0.22%)</title><rect x="817.4" y="77" width="3.0" height="15.0" fill="rgb(250,121,49)" rx="2" ry="2" />
+<text  x="820.36" y="87.5" ></text>
+</g>
+<g >
+<title>octo_lang::with_names (15,504 us, 0.57%)</title><rect x="44.5" y="237" width="7.8" height="15.0" fill="rgb(243,196,42)" rx="2" ry="2" />
+<text  x="47.47" y="247.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (79,539 us, 2.90%)</title><rect x="1191.0" y="157" width="40.0" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="1193.99" y="167.5" >Tre..</text>
+</g>
+<g >
+<title>OptRuleMatcher::eval_formula (39,019 us, 1.42%)</title><rect x="263.1" y="205" width="19.6" height="15.0" fill="rgb(226,122,23)" rx="2" ry="2" />
+<text  x="266.09" y="215.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::handle_class_def (36,016 us, 1.31%)</title><rect x="213.8" y="205" width="18.1" height="15.0" fill="rgb(246,167,45)" rx="2" ry="2" />
+<text  x="216.78" y="215.5" ></text>
+</g>
+<g >
+<title>compiler::compile_conjunction (37,517 us, 1.37%)</title><rect x="754.7" y="221" width="18.9" height="15.0" fill="rgb(247,149,46)" rx="2" ry="2" />
+<text  x="757.71" y="231.5" ></text>
+</g>
+<g >
+<title>bind::mark_tests (10,005 us, 0.36%)</title><rect x="1343.5" y="189" width="5.0" height="15.0" fill="rgb(234,129,32)" rx="2" ry="2" />
+<text  x="1346.46" y="199.5" ></text>
+</g>
+<g >
+<title>Objects::leads (13,008 us, 0.47%)</title><rect x="28.9" y="109" width="6.5" height="15.0" fill="rgb(244,75,43)" rx="2" ry="2" />
+<text  x="31.87" y="119.5" ></text>
+</g>
+<g >
+<title>RawTable::reserve_rehash (4,002 us, 0.15%)</title><rect x="1346.5" y="77" width="2.0" height="15.0" fill="rgb(241,133,40)" rx="2" ry="2" />
+<text  x="1349.48" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::tick (3,502 us, 0.13%)</title><rect x="454.8" y="157" width="1.8" height="15.0" fill="rgb(236,122,34)" rx="2" ry="2" />
+<text  x="457.80" y="167.5" ></text>
+</g>
+<g >
+<title>definitions::call_mut (2,001 us, 0.07%)</title><rect x="75.7" y="173" width="1.0" height="15.0" fill="rgb(236,200,34)" rx="2" ry="2" />
+<text  x="78.66" y="183.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (3,000 us, 0.11%)</title><rect x="46.2" y="189" width="1.5" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="49.23" y="199.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (205,604 us, 7.49%)</title><rect x="458.3" y="141" width="103.4" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="461.33" y="151.5" >OptRuleMatch..</text>
+</g>
+<g >
+<title>LocalKey&gt;::with (2,501 us, 0.09%)</title><rect x="775.6" y="109" width="1.3" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="778.60" y="119.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (1,501 us, 0.05%)</title><rect x="256.5" y="125" width="0.8" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="259.55" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (1,501 us, 0.05%)</title><rect x="845.3" y="125" width="0.7" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="848.29" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (24,513 us, 0.89%)</title><rect x="436.2" y="93" width="12.3" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="439.19" y="103.5" ></text>
+</g>
+<g >
+<title>PythonProject::follow_name (5,001 us, 0.18%)</title><rect x="42.0" y="173" width="2.5" height="15.0" fill="rgb(241,204,40)" rx="2" ry="2" />
+<text  x="44.95" y="183.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_loop (1,501 us, 0.05%)</title><rect x="51.0" y="125" width="0.8" height="15.0" fill="rgb(248,181,47)" rx="2" ry="2" />
+<text  x="54.01" y="135.5" ></text>
+</g>
+<g >
+<title>ts_parser__lex (238,619 us, 8.70%)</title><rect x="897.4" y="61" width="120.0" height="15.0" fill="rgb(252,121,52)" rx="2" ry="2" />
+<text  x="900.37" y="71.5" >ts_parser__lex</text>
+</g>
+<g >
+<title>names::follow_python (5,501 us, 0.20%)</title><rect x="41.7" y="253" width="2.8" height="15.0" fill="rgb(248,181,47)" rx="2" ry="2" />
+<text  x="44.70" y="263.5" ></text>
+</g>
+<g >
+<title>python_names::import_bindings (10,007 us, 0.36%)</title><rect x="149.6" y="141" width="5.1" height="15.0" fill="rgb(240,188,39)" rx="2" ry="2" />
+<text  x="152.62" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::eval_pattern_ref (458,732 us, 16.72%)</title><rect x="353.2" y="189" width="230.7" height="15.0" fill="rgb(245,122,44)" rx="2" ry="2" />
+<text  x="356.16" y="199.5" >OptRuleMatcher::eval_pattern_ref</text>
+</g>
+<g >
+<title>python_cfg::lower_file_to_cfgs (141,556 us, 5.16%)</title><rect x="60.1" y="221" width="71.2" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="63.06" y="231.5" >python_c..</text>
+</g>
+<g >
+<title>CfgBuilder::lower_call (8,504 us, 0.31%)</title><rect x="102.1" y="141" width="4.3" height="15.0" fill="rgb(230,136,28)" rx="2" ry="2" />
+<text  x="105.08" y="151.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse (97,548 us, 3.56%)</title><rect x="781.9" y="125" width="49.0" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="784.88" y="135.5" >ts_p..</text>
+</g>
+<g >
+<title>ts_parser__reduce (217,109 us, 7.91%)</title><rect x="1017.4" y="61" width="109.2" height="15.0" fill="rgb(246,121,46)" rx="2" ry="2" />
+<text  x="1020.38" y="71.5" >ts_parser__re..</text>
+</g>
+<g >
+<title>Resolver::walk_all (2,501 us, 0.09%)</title><rect x="48.7" y="109" width="1.3" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="51.74" y="119.5" ></text>
+</g>
+<g >
+<title>PythonIndexAdapter::build_model (53,024 us, 1.93%)</title><rect x="14.3" y="253" width="26.6" height="15.0" fill="rgb(236,204,34)" rx="2" ry="2" />
+<text  x="17.28" y="263.5" >P..</text>
+</g>
+<g >
+<title>MutexGuard::drop (1,501 us, 0.05%)</title><rect x="13.5" y="253" width="0.8" height="15.0" fill="rgb(246,112,45)" rx="2" ry="2" />
+<text  x="16.52" y="263.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (1,501 us, 0.05%)</title><rect x="463.9" y="77" width="0.7" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="466.86" y="87.5" ></text>
+</g>
+<g >
+<title>HashSet::from_iter (2,001 us, 0.07%)</title><rect x="1379.2" y="173" width="1.0" height="15.0" fill="rgb(240,146,38)" rx="2" ry="2" />
+<text  x="1382.18" y="183.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (685,346 us, 24.98%)</title><rect x="846.3" y="157" width="344.7" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="849.29" y="167.5" >LocalKey&gt;::try_with</text>
+</g>
+<g >
+<title>python_pattern::find_empty_block_cursor (3,001 us, 0.11%)</title><rect x="772.1" y="125" width="1.5" height="15.0" fill="rgb(242,188,40)" rx="2" ry="2" />
+<text  x="775.07" y="135.5" ></text>
+</g>
+<g >
+<title>PythonIndexAdapter::build_model (4,503 us, 0.16%)</title><rect x="38.7" y="221" width="2.2" height="15.0" fill="rgb(236,204,34)" rx="2" ry="2" />
+<text  x="41.68" y="231.5" ></text>
+</g>
+<g >
+<title>python_cfg::compute_temp_liveness (12,506 us, 0.46%)</title><rect x="88.7" y="157" width="6.3" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="91.74" y="167.5" ></text>
+</g>
+<g >
+<title>Objects::leads (2,500 us, 0.09%)</title><rect x="23.8" y="141" width="1.3" height="15.0" fill="rgb(244,75,43)" rx="2" ry="2" />
+<text  x="26.84" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::join_nested (72,039 us, 2.63%)</title><rect x="583.9" y="189" width="36.2" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="586.88" y="199.5" >Opt..</text>
+</g>
+<g >
+<title>control_flow::ControlFlow&gt;&gt; (18,510 us, 0.67%)</title><rect x="1282.3" y="253" width="9.3" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="1285.32" y="263.5" ></text>
+</g>
+<g >
+<title>IndexedFileSummary]::drop_in_place (5,003 us, 0.18%)</title><rect x="1275.8" y="253" width="2.5" height="15.0" fill="rgb(252,193,52)" rx="2" ry="2" />
+<text  x="1278.77" y="263.5" ></text>
+</g>
+<g >
+<title>Objects::read (5,003 us, 0.18%)</title><rect x="29.4" y="93" width="2.5" height="15.0" fill="rgb(241,75,40)" rx="2" ry="2" />
+<text  x="32.37" y="103.5" ></text>
+</g>
+<g >
+<title>RawTable)&gt;::is_empty (2,001 us, 0.07%)</title><rect x="1371.6" y="173" width="1.0" height="15.0" fill="rgb(243,133,42)" rx="2" ry="2" />
+<text  x="1374.63" y="183.5" ></text>
+</g>
+<g >
+<title>CallSiteKey::cmp (1,501 us, 0.05%)</title><rect x="20.1" y="141" width="0.7" height="15.0" fill="rgb(238,128,36)" rx="2" ry="2" />
+<text  x="23.06" y="151.5" ></text>
+</g>
+<g >
+<title>compiler::compile_positive_formula (2,501 us, 0.09%)</title><rect x="775.6" y="189" width="1.3" height="15.0" fill="rgb(226,149,23)" rx="2" ry="2" />
+<text  x="778.60" y="199.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (1,500 us, 0.05%)</title><rect x="46.7" y="125" width="0.8" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="49.73" y="135.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::walk_block (43,519 us, 1.59%)</title><rect x="213.8" y="221" width="21.9" height="15.0" fill="rgb(240,167,39)" rx="2" ry="2" />
+<text  x="216.78" y="231.5" >S..</text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (4,502 us, 0.16%)</title><rect x="118.9" y="109" width="2.3" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="121.93" y="119.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (1,501 us, 0.05%)</title><rect x="845.3" y="173" width="0.7" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="848.29" y="183.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (5,503 us, 0.20%)</title><rect x="161.2" y="93" width="2.8" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="164.20" y="103.5" ></text>
+</g>
+<g >
+<title>RawTable::clear (1,500 us, 0.05%)</title><rect x="377.6" y="125" width="0.7" height="15.0" fill="rgb(234,133,32)" rx="2" ry="2" />
+<text  x="380.56" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (41,019 us, 1.49%)</title><rect x="190.9" y="173" width="20.6" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="193.88" y="183.5" ></text>
+</g>
+<g >
+<title>compiler::compile_positive_formula (1,500 us, 0.05%)</title><rect x="776.9" y="205" width="0.7" height="15.0" fill="rgb(226,149,23)" rx="2" ry="2" />
+<text  x="779.85" y="215.5" ></text>
+</g>
+<g >
+<title>HashMap::insert (2,501 us, 0.09%)</title><rect x="1358.8" y="125" width="1.3" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="1361.80" y="135.5" ></text>
+</g>
+<g >
+<title>CalleeNames::of_class (2,501 us, 0.09%)</title><rect x="217.3" y="189" width="1.3" height="15.0" fill="rgb(240,128,38)" rx="2" ry="2" />
+<text  x="220.30" y="199.5" ></text>
+</g>
+<g >
+<title>HashMap::get (1,501 us, 0.05%)</title><rect x="226.9" y="109" width="0.7" height="15.0" fill="rgb(237,146,35)" rx="2" ry="2" />
+<text  x="229.86" y="119.5" ></text>
+</g>
+<g >
+<title>ts_tree_cursor_goto_next_sibling (3,002 us, 0.11%)</title><rect x="1227.0" y="61" width="1.5" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="1229.96" y="71.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by (3,001 us, 0.11%)</title><rect x="307.9" y="157" width="1.5" height="15.0" fill="rgb(234,117,32)" rx="2" ry="2" />
+<text  x="310.87" y="167.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (71,036 us, 2.59%)</title><rect x="384.9" y="77" width="35.7" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="387.86" y="87.5" >Opt..</text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (43,020 us, 1.57%)</title><rect x="190.9" y="205" width="21.6" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="193.88" y="215.5" >p..</text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (2,502 us, 0.09%)</title><rect x="773.8" y="125" width="1.3" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="776.83" y="135.5" ></text>
+</g>
+<g >
+<title>Memory and start (1,501 us, 0.05%)</title><rect x="660.4" y="269" width="0.7" height="15.0" fill="rgb(239,160,37)" rx="2" ry="2" />
+<text  x="663.36" y="279.5" ></text>
+</g>
+<g >
+<title>octo_lang::with_names (117,552 us, 4.28%)</title><rect x="131.8" y="205" width="59.1" height="15.0" fill="rgb(243,196,42)" rx="2" ry="2" />
+<text  x="134.76" y="215.5" >octo_l..</text>
+</g>
+<g >
+<title>parser_pool::with_parser (7,004 us, 0.26%)</title><rect x="841.8" y="173" width="3.5" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="844.76" y="183.5" ></text>
+</g>
+<g >
+<title>nesting::find_holders (2,501 us, 0.09%)</title><rect x="81.2" y="125" width="1.3" height="15.0" fill="rgb(238,197,36)" rx="2" ry="2" />
+<text  x="84.20" y="135.5" ></text>
+</g>
+<g >
+<title>ts_language_lookup (2,501 us, 0.09%)</title><rect x="805.3" y="61" width="1.2" height="15.0" fill="rgb(236,121,34)" rx="2" ry="2" />
+<text  x="808.28" y="71.5" ></text>
+</g>
+<g >
+<title>map_fold::call_mut (1,501 us, 0.05%)</title><rect x="1293.4" y="221" width="0.7" height="15.0" fill="rgb(236,99,34)" rx="2" ry="2" />
+<text  x="1296.39" y="231.5" ></text>
+</g>
+<g >
+<title>bool::then (3,000 us, 0.11%)</title><rect x="1388.5" y="173" width="1.5" height="15.0" fill="rgb(247,151,46)" rx="2" ry="2" />
+<text  x="1391.49" y="183.5" ></text>
+</g>
+<g >
+<title>CompiledRuleSet::subset_by_ids (3,000 us, 0.11%)</title><rect x="238.7" y="253" width="1.5" height="15.0" fill="rgb(238,165,37)" rx="2" ry="2" />
+<text  x="241.68" y="263.5" ></text>
+</g>
+<g >
+<title>HashMap::insert (3,501 us, 0.13%)</title><rect x="311.4" y="189" width="1.8" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="314.39" y="199.5" ></text>
+</g>
+<g >
+<title>CompiledRuleMeta::to_vec (1,501 us, 0.05%)</title><rect x="237.7" y="221" width="0.7" height="15.0" fill="rgb(230,165,27)" rx="2" ry="2" />
+<text  x="240.68" y="231.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (1,501 us, 0.05%)</title><rect x="50.0" y="61" width="0.8" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="53.00" y="71.5" ></text>
+</g>
+<g >
+<title>matcher_opt::merge_slots (48,026 us, 1.75%)</title><rect x="595.7" y="141" width="24.2" height="15.0" fill="rgb(237,86,35)" rx="2" ry="2" />
+<text  x="598.70" y="151.5" >m..</text>
+</g>
+<g >
+<title>stack__iter (18,009 us, 0.66%)</title><rect x="806.8" y="61" width="9.0" height="15.0" fill="rgb(240,156,38)" rx="2" ry="2" />
+<text  x="809.79" y="71.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (12,506 us, 0.46%)</title><rect x="830.9" y="189" width="6.3" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="833.95" y="199.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (39,519 us, 1.44%)</title><rect x="191.6" y="141" width="19.9" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="194.64" y="151.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (2,001 us, 0.07%)</title><rect x="188.1" y="61" width="1.0" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="191.12" y="71.5" ></text>
+</g>
+<g >
+<title>Sites::of (1,500 us, 0.05%)</title><rect x="1384.5" y="157" width="0.7" height="15.0" fill="rgb(243,149,42)" rx="2" ry="2" />
+<text  x="1387.47" y="167.5" ></text>
+</g>
+<g >
+<title>python_index::import_parts (2,001 us, 0.07%)</title><rect x="63.8" y="157" width="1.0" height="15.0" fill="rgb(235,188,33)" rx="2" ry="2" />
+<text  x="66.84" y="167.5" ></text>
+</g>
+<g >
+<title>CompiledPlan::token_id (5,503 us, 0.20%)</title><rect x="305.1" y="189" width="2.8" height="15.0" fill="rgb(240,165,39)" rx="2" ry="2" />
+<text  x="308.10" y="199.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (28,014 us, 1.02%)</title><rect x="756.7" y="109" width="14.1" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="759.73" y="119.5" ></text>
+</g>
+<g >
+<title>AstNode]::index (1,501 us, 0.05%)</title><rect x="560.2" y="61" width="0.8" height="15.0" fill="rgb(250,139,49)" rx="2" ry="2" />
+<text  x="563.23" y="71.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse (614,311 us, 22.39%)</title><rect x="879.5" y="93" width="309.0" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="882.50" y="103.5" >ts_parser_parse</text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (9,004 us, 0.33%)</title><rect x="274.9" y="125" width="4.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="277.91" y="135.5" ></text>
+</g>
+<g >
+<title>chain::record_cfg_facts (35,016 us, 1.28%)</title><rect x="65.1" y="205" width="17.6" height="15.0" fill="rgb(237,129,35)" rx="2" ry="2" />
+<text  x="68.09" y="215.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::with (685,346 us, 24.98%)</title><rect x="846.3" y="173" width="344.7" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="849.29" y="183.5" >LocalKey&gt;::with</text>
+</g>
+<g >
+<title>matcher_opt::nodes_equal (24,013 us, 0.88%)</title><rect x="607.8" y="109" width="12.1" height="15.0" fill="rgb(224,86,21)" rx="2" ry="2" />
+<text  x="610.78" y="119.5" ></text>
+</g>
+<g >
+<title>RawTable)&gt;::insert_no_grow (1,501 us, 0.05%)</title><rect x="1371.9" y="93" width="0.7" height="15.0" fill="rgb(234,133,31)" rx="2" ry="2" />
+<text  x="1374.89" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_condition (4,002 us, 0.15%)</title><rect x="181.8" y="61" width="2.0" height="15.0" fill="rgb(247,181,46)" rx="2" ry="2" />
+<text  x="184.83" y="71.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by_key (5,003 us, 0.18%)</title><rect x="427.9" y="77" width="2.5" height="15.0" fill="rgb(243,117,42)" rx="2" ry="2" />
+<text  x="430.88" y="87.5" ></text>
+</g>
+<g >
+<title>Building the program model (452,690 us, 16.50%)</title><rect x="10.0" y="269" width="227.7" height="15.0" fill="rgb(236,117,34)" rx="2" ry="2" />
+<text  x="13.00" y="279.5" >Building the program model</text>
+</g>
+<g >
+<title>PlanBuilder::intern_pattern (1,500 us, 0.05%)</title><rect x="238.7" y="189" width="0.7" height="15.0" fill="rgb(247,181,46)" rx="2" ry="2" />
+<text  x="241.68" y="199.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (74,538 us, 2.72%)</title><rect x="1191.0" y="77" width="37.5" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="1193.99" y="87.5" >Low..</text>
+</g>
+<g >
+<title>bind::unanalyzed_matches_by_role (70,534 us, 2.57%)</title><rect x="1351.8" y="221" width="35.4" height="15.0" fill="rgb(241,129,39)" rx="2" ry="2" />
+<text  x="1354.76" y="231.5" >bin..</text>
+</g>
+<g >
+<title>Lowerer::new (2,001 us, 0.07%)</title><rect x="211.5" y="173" width="1.0" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="214.51" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (19,510 us, 0.71%)</title><rect x="436.9" y="61" width="9.9" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="439.94" y="71.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (1,501 us, 0.05%)</title><rect x="109.6" y="93" width="0.8" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="112.62" y="103.5" ></text>
+</g>
+<g >
+<title>bind::matched_by_sink (8,003 us, 0.29%)</title><rect x="1382.7" y="189" width="4.0" height="15.0" fill="rgb(236,129,34)" rx="2" ry="2" />
+<text  x="1385.71" y="199.5" ></text>
+</g>
+<g >
+<title>HashMap::get (3,001 us, 0.11%)</title><rect x="1341.4" y="157" width="1.6" height="15.0" fill="rgb(237,146,35)" rx="2" ry="2" />
+<text  x="1344.44" y="167.5" ></text>
+</g>
+<g >
+<title>ts_parser__lex (33,016 us, 1.20%)</title><rect x="785.7" y="93" width="16.6" height="15.0" fill="rgb(252,121,52)" rx="2" ry="2" />
+<text  x="788.66" y="103.5" ></text>
+</g>
+<g >
+<title>CompiledRuleSet::rules_that_tell (3,502 us, 0.13%)</title><rect x="282.7" y="173" width="1.8" height="15.0" fill="rgb(227,165,24)" rx="2" ry="2" />
+<text  x="285.71" y="183.5" ></text>
+</g>
+<g >
+<title>LanguageRegistry::parse_pattern (4,002 us, 0.15%)</title><rect x="773.6" y="189" width="2.0" height="15.0" fill="rgb(247,130,46)" rx="2" ry="2" />
+<text  x="776.58" y="199.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (1,501 us, 0.05%)</title><rect x="256.5" y="61" width="0.8" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="259.55" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::held (2,001 us, 0.07%)</title><rect x="169.0" y="77" width="1.0" height="15.0" fill="rgb(241,181,40)" rx="2" ry="2" />
+<text  x="172.00" y="87.5" ></text>
+</g>
+<g >
+<title>semantics::is_gap (1,501 us, 0.05%)</title><rect x="552.2" y="77" width="0.7" height="15.0" fill="rgb(236,176,34)" rx="2" ry="2" />
+<text  x="555.17" y="87.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (36,018 us, 1.31%)</title><rect x="192.9" y="77" width="18.1" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="195.90" y="87.5" ></text>
+</g>
+<g >
+<title>Resolver::export (1,501 us, 0.05%)</title><rect x="140.1" y="157" width="0.7" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="143.06" y="167.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::assign_target (1,500 us, 0.05%)</title><rect x="101.1" y="141" width="0.7" height="15.0" fill="rgb(237,136,35)" rx="2" ry="2" />
+<text  x="104.07" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (15,009 us, 0.55%)</title><rect x="469.9" y="109" width="7.6" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="472.90" y="119.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (12,006 us, 0.44%)</title><rect x="830.9" y="93" width="6.1" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="833.95" y="103.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_env (2,501 us, 0.09%)</title><rect x="281.2" y="173" width="1.3" height="15.0" fill="rgb(237,86,35)" rx="2" ry="2" />
+<text  x="284.20" y="183.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (1,501 us, 0.05%)</title><rect x="50.0" y="93" width="0.8" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="53.00" y="103.5" ></text>
+</g>
+<g >
+<title>Objects::is_method (1,501 us, 0.05%)</title><rect x="35.9" y="93" width="0.8" height="15.0" fill="rgb(248,75,47)" rx="2" ry="2" />
+<text  x="38.91" y="103.5" ></text>
+</g>
+<g >
+<title>semantics::is_searched (2,502 us, 0.09%)</title><rect x="310.1" y="189" width="1.3" height="15.0" fill="rgb(247,176,46)" rx="2" ry="2" />
+<text  x="313.14" y="199.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (6,502 us, 0.24%)</title><rect x="52.3" y="93" width="3.2" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="55.27" y="103.5" ></text>
+</g>
+<g >
+<title>FxBuildHasher::hash_one (1,501 us, 0.05%)</title><rect x="433.2" y="93" width="0.7" height="15.0" fill="rgb(251,160,50)" rx="2" ry="2" />
+<text  x="436.17" y="103.5" ></text>
+</g>
+<g >
+<title>bind::bind_taint_specs_inner (87,543 us, 3.19%)</title><rect x="1307.0" y="221" width="44.0" height="15.0" fill="rgb(244,129,43)" rx="2" ry="2" />
+<text  x="1309.97" y="231.5" >bind..</text>
+</g>
+<g >
+<title>compiled_plan::ast_kind_index (2,001 us, 0.07%)</title><rect x="564.8" y="157" width="1.0" height="15.0" fill="rgb(250,149,49)" rx="2" ry="2" />
+<text  x="567.75" y="167.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (124,061 us, 4.52%)</title><rect x="478.5" y="77" width="62.4" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="481.46" y="87.5" >OptRul..</text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (57,020 us, 2.08%)</title><rect x="95.0" y="173" width="28.7" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="98.03" y="183.5" >Cf..</text>
+</g>
+<g >
+<title>RawTable::find (2,501 us, 0.09%)</title><rect x="1376.9" y="125" width="1.3" height="15.0" fill="rgb(248,133,48)" rx="2" ry="2" />
+<text  x="1379.92" y="135.5" ></text>
+</g>
+<g >
+<title>ByteSpan::__chaining_lt (2,501 us, 0.09%)</title><rect x="590.4" y="109" width="1.3" height="15.0" fill="rgb(226,156,24)" rx="2" ry="2" />
+<text  x="593.42" y="119.5" ></text>
+</g>
+<g >
+<title>NormalizedAst::slice (1,501 us, 0.05%)</title><rect x="385.9" y="61" width="0.7" height="15.0" fill="rgb(246,141,46)" rx="2" ry="2" />
+<text  x="388.87" y="71.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (162,073 us, 5.91%)</title><rect x="131.3" y="221" width="81.5" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="134.26" y="231.5" >octo_lang..</text>
+</g>
+<g >
+<title>map::HashMap&gt;&gt; (2,001 us, 0.07%)</title><rect x="1379.2" y="141" width="1.0" height="15.0" fill="rgb(241,99,39)" rx="2" ry="2" />
+<text  x="1382.18" y="151.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_env (23,013 us, 0.84%)</title><rect x="572.3" y="157" width="11.6" height="15.0" fill="rgb(237,86,35)" rx="2" ry="2" />
+<text  x="575.30" y="167.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (2,501 us, 0.09%)</title><rect x="775.6" y="93" width="1.3" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="778.60" y="103.5" ></text>
+</g>
+<g >
+<title>SymbolResolver::collect_scope_decls (4,501 us, 0.16%)</title><rect x="62.8" y="205" width="2.3" height="15.0" fill="rgb(234,202,32)" rx="2" ry="2" />
+<text  x="65.83" y="215.5" ></text>
+</g>
+<g >
+<title>ts_lexer_start (2,501 us, 0.09%)</title><rect x="892.6" y="61" width="1.2" height="15.0" fill="rgb(239,121,37)" rx="2" ry="2" />
+<text  x="895.59" y="71.5" ></text>
+</g>
+<g >
+<title>python_index::build_program_model_with_state (46,520 us, 1.70%)</title><rect x="15.3" y="205" width="23.4" height="15.0" fill="rgb(245,188,45)" rx="2" ry="2" />
+<text  x="18.28" y="215.5" >p..</text>
+</g>
+<g >
+<title>LocalBindingFact::to_vec (2,001 us, 0.07%)</title><rect x="11.5" y="173" width="1.0" height="15.0" fill="rgb(230,167,27)" rx="2" ry="2" />
+<text  x="14.51" y="183.5" ></text>
+</g>
+<g >
+<title>stack_node_release (2,502 us, 0.09%)</title><rect x="824.9" y="77" width="1.3" height="15.0" fill="rgb(247,156,46)" rx="2" ry="2" />
+<text  x="827.91" y="87.5" ></text>
+</g>
+<g >
+<title>Meaning::names_alone (2,501 us, 0.09%)</title><rect x="43.0" y="109" width="1.2" height="15.0" fill="rgb(251,160,50)" rx="2" ry="2" />
+<text  x="45.96" y="119.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_with_limits (9,005 us, 0.33%)</title><rect x="841.8" y="221" width="4.5" height="15.0" fill="rgb(233,196,31)" rx="2" ry="2" />
+<text  x="844.76" y="231.5" ></text>
+</g>
+<g >
+<title>RawTable::reserve_rehash (2,001 us, 0.07%)</title><rect x="311.9" y="141" width="1.0" height="15.0" fill="rgb(241,133,40)" rx="2" ry="2" />
+<text  x="314.90" y="151.5" ></text>
+</g>
+<g >
+<title>Following::finish (3,502 us, 0.13%)</title><rect x="282.7" y="189" width="1.8" height="15.0" fill="rgb(236,224,34)" rx="2" ry="2" />
+<text  x="285.71" y="199.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::finish (15,007 us, 0.55%)</title><rect x="87.5" y="173" width="7.5" height="15.0" fill="rgb(236,136,34)" rx="2" ry="2" />
+<text  x="90.49" y="183.5" ></text>
+</g>
+<g >
+<title>ImportedNames::text (2,501 us, 0.09%)</title><rect x="650.0" y="173" width="1.3" height="15.0" fill="rgb(230,142,27)" rx="2" ry="2" />
+<text  x="653.05" y="183.5" ></text>
+</g>
+<g >
+<title>ts_stack_position (1,501 us, 0.05%)</title><rect x="1187.5" y="77" width="0.7" height="15.0" fill="rgb(247,121,46)" rx="2" ry="2" />
+<text  x="1190.46" y="87.5" ></text>
+</g>
+<g >
+<title>ImportedNames::of (1,501 us, 0.05%)</title><rect x="651.3" y="141" width="0.8" height="15.0" fill="rgb(243,142,42)" rx="2" ry="2" />
+<text  x="654.31" y="151.5" ></text>
+</g>
+<g >
+<title>names::imported_matches (3,002 us, 0.11%)</title><rect x="446.8" y="77" width="1.5" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="449.75" y="87.5" ></text>
+</g>
+<g >
+<title>python_index::collect_global_statements (3,502 us, 0.13%)</title><rect x="221.3" y="157" width="1.8" height="15.0" fill="rgb(238,188,36)" rx="2" ry="2" />
+<text  x="224.33" y="167.5" ></text>
+</g>
+<g >
+<title>TextRegex::matches (4,502 us, 0.16%)</title><rect x="652.1" y="173" width="2.2" height="15.0" fill="rgb(238,187,36)" rx="2" ry="2" />
+<text  x="655.06" y="183.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (2,001 us, 0.07%)</title><rect x="109.4" y="125" width="1.0" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="112.37" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (2,501 us, 0.09%)</title><rect x="770.8" y="61" width="1.3" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="773.82" y="71.5" ></text>
+</g>
+<g >
+<title>tree_sitter_python_external_scanner_deserialize (2,001 us, 0.07%)</title><rect x="797.0" y="61" width="1.0" height="15.0" fill="rgb(245,145,44)" rx="2" ry="2" />
+<text  x="799.98" y="71.5" ></text>
+</g>
+<g >
+<title>ts_language_table_entry (7,504 us, 0.27%)</title><rect x="777.9" y="125" width="3.7" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="780.86" y="135.5" ></text>
+</g>
+<g >
+<title>python_index::overrides (2,501 us, 0.09%)</title><rect x="26.4" y="141" width="1.2" height="15.0" fill="rgb(241,188,39)" rx="2" ry="2" />
+<text  x="29.35" y="151.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (4,002 us, 0.15%)</title><rect x="119.2" y="77" width="2.0" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="122.18" y="87.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_try (8,003 us, 0.29%)</title><rect x="118.4" y="141" width="4.1" height="15.0" fill="rgb(243,136,42)" rx="2" ry="2" />
+<text  x="121.43" y="151.5" ></text>
+</g>
+<g >
+<title>FunctionCfg]::iter (11,504 us, 0.42%)</title><rect x="76.9" y="173" width="5.8" height="15.0" fill="rgb(240,188,38)" rx="2" ry="2" />
+<text  x="79.92" y="183.5" ></text>
+</g>
+<g >
+<title>Rval::for_each_var (1,501 us, 0.05%)</title><rect x="67.9" y="173" width="0.7" height="15.0" fill="rgb(231,170,28)" rx="2" ry="2" />
+<text  x="70.86" y="183.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (2,501 us, 0.09%)</title><rect x="770.8" y="109" width="1.3" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="773.82" y="119.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (75,538 us, 2.75%)</title><rect x="1191.0" y="109" width="38.0" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="1193.99" y="119.5" >Tre..</text>
+</g>
+<g >
+<title>HashSet::clear (1,500 us, 0.05%)</title><rect x="377.6" y="157" width="0.7" height="15.0" fill="rgb(234,146,32)" rx="2" ry="2" />
+<text  x="380.56" y="167.5" ></text>
+</g>
+<g >
+<title>compiler::compile_conjunction (10,004 us, 0.36%)</title><rect x="254.3" y="221" width="5.0" height="15.0" fill="rgb(247,149,46)" rx="2" ry="2" />
+<text  x="257.28" y="231.5" ></text>
+</g>
+<g >
+<title>chain::definitions (2,001 us, 0.07%)</title><rect x="75.7" y="157" width="1.0" height="15.0" fill="rgb(244,129,43)" rx="2" ry="2" />
+<text  x="78.66" y="167.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (2,000 us, 0.07%)</title><rect x="46.7" y="141" width="1.0" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="49.73" y="151.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (1,501 us, 0.05%)</title><rect x="113.4" y="61" width="0.8" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="116.40" y="71.5" ></text>
+</g>
+<g >
+<title>Entry&gt;::or_default (1,501 us, 0.05%)</title><rect x="1371.9" y="141" width="0.7" height="15.0" fill="rgb(228,132,25)" rx="2" ry="2" />
+<text  x="1374.89" y="151.5" ></text>
+</g>
+<g >
+<title>python_index::resolve_python_roots (1,501 us, 0.05%)</title><rect x="40.9" y="221" width="0.8" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="43.95" y="231.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::walk_block (1,501 us, 0.05%)</title><rect x="220.1" y="157" width="0.7" height="15.0" fill="rgb(240,167,39)" rx="2" ry="2" />
+<text  x="223.07" y="167.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (1,501 us, 0.05%)</title><rect x="845.3" y="109" width="0.7" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="848.29" y="119.5" ></text>
+</g>
+<g >
+<title>SymbolResolver::define_local (2,001 us, 0.07%)</title><rect x="126.7" y="141" width="1.0" height="15.0" fill="rgb(229,202,26)" rx="2" ry="2" />
+<text  x="129.73" y="151.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (6,503 us, 0.24%)</title><rect x="184.6" y="61" width="3.3" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="187.59" y="71.5" ></text>
+</g>
+<g >
+<title>NormalizedAst::child_ids (1,501 us, 0.05%)</title><rect x="378.6" y="157" width="0.7" height="15.0" fill="rgb(238,141,37)" rx="2" ry="2" />
+<text  x="381.57" y="167.5" ></text>
+</g>
+<g >
+<title>ts_language_table_entry (61,031 us, 2.22%)</title><rect x="847.8" y="93" width="30.7" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="850.80" y="103.5" >ts..</text>
+</g>
+<g >
+<title>ts_parser_parse_with_options (7,004 us, 0.26%)</title><rect x="841.8" y="93" width="3.5" height="15.0" fill="rgb(244,121,43)" rx="2" ry="2" />
+<text  x="844.76" y="103.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (747,377 us, 27.24%)</title><rect x="284.5" y="253" width="375.9" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="287.47" y="263.5" >run_scan_with_cfg_threshold::call_mut</text>
+</g>
+<g >
+<title>compiler::compile_pattern_scalar (35,517 us, 1.29%)</title><rect x="755.7" y="189" width="17.9" height="15.0" fill="rgb(238,149,36)" rx="2" ry="2" />
+<text  x="758.72" y="199.5" ></text>
+</g>
+<g >
+<title>report::build_scan_report (4,502 us, 0.16%)</title><rect x="57.0" y="253" width="2.3" height="15.0" fill="rgb(238,175,36)" rx="2" ry="2" />
+<text  x="60.04" y="263.5" ></text>
+</g>
+<g >
+<title>CompiledPlan::build (2,500 us, 0.09%)</title><rect x="238.7" y="237" width="1.2" height="15.0" fill="rgb(238,165,37)" rx="2" ry="2" />
+<text  x="241.68" y="247.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (2,502 us, 0.09%)</title><rect x="773.8" y="109" width="1.3" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="776.83" y="119.5" ></text>
+</g>
+<g >
+<title>ts_subtree_summarize_children (4,002 us, 0.15%)</title><rect x="818.4" y="61" width="2.0" height="15.0" fill="rgb(248,121,47)" rx="2" ry="2" />
+<text  x="821.37" y="71.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::with (7,004 us, 0.26%)</title><rect x="841.8" y="157" width="3.5" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="844.76" y="167.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (125,562 us, 4.58%)</title><rect x="478.0" y="93" width="63.1" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="480.95" y="103.5" >OptRul..</text>
+</g>
+<g >
+<title>interproc::solve (5,501 us, 0.20%)</title><rect x="1387.2" y="205" width="2.8" height="15.0" fill="rgb(244,164,43)" rx="2" ry="2" />
+<text  x="1390.23" y="215.5" ></text>
+</g>
+<g >
+<title>CompiledPlan::token_id (1,501 us, 0.05%)</title><rect x="303.6" y="157" width="0.8" height="15.0" fill="rgb(240,165,39)" rx="2" ry="2" />
+<text  x="306.60" y="167.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (1,501 us, 0.05%)</title><rect x="845.3" y="157" width="0.7" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="848.29" y="167.5" ></text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (1,501 us, 0.05%)</title><rect x="259.8" y="173" width="0.8" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="262.82" y="183.5" ></text>
+</g>
+<g >
+<title>semantics::align_arguments (1,501 us, 0.05%)</title><rect x="426.1" y="61" width="0.8" height="15.0" fill="rgb(238,176,36)" rx="2" ry="2" />
+<text  x="429.12" y="71.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (7,002 us, 0.26%)</title><rect x="52.3" y="141" width="3.5" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="55.27" y="151.5" ></text>
+</g>
+<g >
+<title>HashMap::clear (1,500 us, 0.05%)</title><rect x="377.6" y="141" width="0.7" height="15.0" fill="rgb(234,146,32)" rx="2" ry="2" />
+<text  x="380.56" y="151.5" ></text>
+</g>
+<g >
+<title>ts_language_lookup (5,003 us, 0.18%)</title><rect x="779.1" y="109" width="2.5" height="15.0" fill="rgb(236,121,34)" rx="2" ry="2" />
+<text  x="782.12" y="119.5" ></text>
+</g>
+<g >
+<title>chain::subtree (4,503 us, 0.16%)</title><rect x="229.6" y="189" width="2.3" height="15.0" fill="rgb(246,129,46)" rx="2" ry="2" />
+<text  x="232.63" y="199.5" ></text>
+</g>
+<g >
+<title>bind::value_only (1,501 us, 0.05%)</title><rect x="1350.2" y="189" width="0.8" height="15.0" fill="rgb(241,129,40)" rx="2" ry="2" />
+<text  x="1353.25" y="199.5" ></text>
+</g>
+<g >
+<title>VacantEntry&gt;::insert (1,501 us, 0.05%)</title><rect x="1371.9" y="125" width="0.7" height="15.0" fill="rgb(236,126,34)" rx="2" ry="2" />
+<text  x="1374.89" y="135.5" ></text>
+</g>
+<g >
+<title>python_names::resolve (15,504 us, 0.57%)</title><rect x="44.5" y="205" width="7.8" height="15.0" fill="rgb(244,188,43)" rx="2" ry="2" />
+<text  x="47.47" y="215.5" ></text>
+</g>
+<g >
+<title>Resolver::given_back (1,501 us, 0.05%)</title><rect x="143.8" y="109" width="0.8" height="15.0" fill="rgb(242,181,40)" rx="2" ry="2" />
+<text  x="146.84" y="119.5" ></text>
+</g>
+<g >
+<title>compiler::compile_rules (45,520 us, 1.66%)</title><rect x="754.7" y="253" width="22.9" height="15.0" fill="rgb(244,149,43)" rx="2" ry="2" />
+<text  x="757.71" y="263.5" >c..</text>
+</g>
+<g >
+<title>CfgBuilder::lower_expr (1,501 us, 0.05%)</title><rect x="117.2" y="93" width="0.7" height="15.0" fill="rgb(245,136,44)" rx="2" ry="2" />
+<text  x="120.17" y="103.5" ></text>
+</g>
+<g >
+<title>IlInstrKind::for_each_read (3,001 us, 0.11%)</title><rect x="72.4" y="157" width="1.5" height="15.0" fill="rgb(241,157,40)" rx="2" ry="2" />
+<text  x="75.39" y="167.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (38,019 us, 1.39%)</title><rect x="433.9" y="141" width="19.1" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="436.92" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_filled (9,505 us, 0.35%)</title><rect x="386.6" y="61" width="4.8" height="15.0" fill="rgb(252,122,52)" rx="2" ry="2" />
+<text  x="389.62" y="71.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (6,502 us, 0.24%)</title><rect x="52.3" y="109" width="3.2" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="55.27" y="119.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (2,001 us, 0.07%)</title><rect x="121.4" y="77" width="1.1" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="124.45" y="87.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (71,036 us, 2.59%)</title><rect x="1191.0" y="61" width="35.7" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="1193.99" y="71.5" >Tre..</text>
+</g>
+<g >
+<title>ByteSpan::cmp (2,501 us, 0.09%)</title><rect x="590.4" y="77" width="1.3" height="15.0" fill="rgb(238,156,36)" rx="2" ry="2" />
+<text  x="593.42" y="87.5" ></text>
+</g>
+<g >
+<title>RawTable::find_or_find_insert_index (3,001 us, 0.11%)</title><rect x="311.4" y="173" width="1.5" height="15.0" fill="rgb(250,133,49)" rx="2" ry="2" />
+<text  x="314.39" y="183.5" ></text>
+</g>
+<g >
+<title>RuleNames::add (2,000 us, 0.07%)</title><rect x="252.8" y="221" width="1.0" height="15.0" fill="rgb(253,178,53)" rx="2" ry="2" />
+<text  x="255.77" y="231.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (39,017 us, 1.42%)</title><rect x="171.0" y="109" width="19.6" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="174.01" y="119.5" ></text>
+</g>
+<g >
+<title>relower_relevant_cfgs::call_once (9,005 us, 0.33%)</title><rect x="841.8" y="253" width="4.5" height="15.0" fill="rgb(251,187,51)" rx="2" ry="2" />
+<text  x="844.76" y="263.5" ></text>
+</g>
+<g >
+<title>CalleeNames::older_name (1,501 us, 0.05%)</title><rect x="226.9" y="125" width="0.7" height="15.0" fill="rgb(241,128,40)" rx="2" ry="2" />
+<text  x="229.86" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::run_steps (11,006 us, 0.40%)</title><rect x="267.6" y="93" width="5.6" height="15.0" fill="rgb(240,122,39)" rx="2" ry="2" />
+<text  x="270.62" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_body (9,004 us, 0.33%)</title><rect x="47.7" y="189" width="4.6" height="15.0" fill="rgb(250,181,49)" rx="2" ry="2" />
+<text  x="50.74" y="199.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse_with_options (684,846 us, 24.96%)</title><rect x="846.3" y="109" width="344.4" height="15.0" fill="rgb(244,121,43)" rx="2" ry="2" />
+<text  x="849.29" y="119.5" >ts_parser_parse_with_options</text>
+</g>
+<g >
+<title>FunctionCfg::add (11,504 us, 0.42%)</title><rect x="76.9" y="157" width="5.8" height="15.0" fill="rgb(253,188,53)" rx="2" ry="2" />
+<text  x="79.92" y="167.5" ></text>
+</g>
+<g >
+<title>[usize]::sort_by_key (3,001 us, 0.11%)</title><rect x="1366.9" y="189" width="1.5" height="15.0" fill="rgb(243,164,42)" rx="2" ry="2" />
+<text  x="1369.85" y="199.5" ></text>
+</g>
+<g >
+<title>names::follow_python (5,501 us, 0.20%)</title><rect x="41.7" y="205" width="2.8" height="15.0" fill="rgb(248,181,47)" rx="2" ry="2" />
+<text  x="44.70" y="215.5" ></text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (28,014 us, 1.02%)</title><rect x="756.7" y="77" width="14.1" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="759.73" y="87.5" ></text>
+</g>
+<g >
+<title>CachedPatternHit]::drop_in_place (5,003 us, 0.18%)</title><rect x="656.8" y="189" width="2.6" height="15.0" fill="rgb(252,118,52)" rx="2" ry="2" />
+<text  x="659.84" y="199.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (45,017 us, 1.64%)</title><rect x="100.6" y="157" width="22.6" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="103.57" y="167.5" >C..</text>
+</g>
+<g >
+<title>InnerRuns::step (2,500 us, 0.09%)</title><rect x="1388.7" y="125" width="1.3" height="15.0" fill="rgb(243,199,42)" rx="2" ry="2" />
+<text  x="1391.74" y="135.5" ></text>
+</g>
+<g >
+<title>bind::mark_tests (4,002 us, 0.15%)</title><rect x="1378.2" y="189" width="2.0" height="15.0" fill="rgb(234,129,32)" rx="2" ry="2" />
+<text  x="1381.18" y="199.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary::to_vec (4,003 us, 0.15%)</title><rect x="38.9" y="173" width="2.0" height="15.0" fill="rgb(230,197,27)" rx="2" ry="2" />
+<text  x="41.93" y="183.5" ></text>
+</g>
+<g >
+<title>RuleId::eq (2,001 us, 0.07%)</title><rect x="1314.3" y="189" width="1.0" height="15.0" fill="rgb(240,178,39)" rx="2" ry="2" />
+<text  x="1317.27" y="199.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_pattern_tree (1,501 us, 0.05%)</title><rect x="256.5" y="141" width="0.8" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="259.55" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_filled (2,501 us, 0.09%)</title><rect x="267.6" y="61" width="1.3" height="15.0" fill="rgb(252,122,52)" rx="2" ry="2" />
+<text  x="270.62" y="71.5" ></text>
+</g>
+<g >
+<title>bind::unanalyzed_matches (72,035 us, 2.63%)</title><rect x="1351.0" y="237" width="36.2" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="1354.00" y="247.5" >bin..</text>
+</g>
+<g >
+<title>[usize]::binary_search_by (4,002 us, 0.15%)</title><rect x="1315.5" y="173" width="2.0" height="15.0" fill="rgb(234,164,32)" rx="2" ry="2" />
+<text  x="1318.53" y="183.5" ></text>
+</g>
+<g >
+<title>python_index::extract_cfg_facts (13,005 us, 0.47%)</title><rect x="223.1" y="157" width="6.5" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="226.09" y="167.5" ></text>
+</g>
+<g >
+<title>tree_sitter_python_external_scanner_scan (4,502 us, 0.16%)</title><rect x="798.0" y="61" width="2.3" height="15.0" fill="rgb(243,145,41)" rx="2" ry="2" />
+<text  x="800.99" y="71.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (7,004 us, 0.26%)</title><rect x="841.8" y="109" width="3.5" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="844.76" y="119.5" ></text>
+</g>
+<g >
+<title>Tree::drop (2,001 us, 0.07%)</title><rect x="755.7" y="141" width="1.0" height="15.0" fill="rgb(246,161,45)" rx="2" ry="2" />
+<text  x="758.72" y="151.5" ></text>
+</g>
+<g >
+<title>compiler::compile_positive_formula (1,501 us, 0.05%)</title><rect x="261.1" y="189" width="0.7" height="15.0" fill="rgb(226,149,23)" rx="2" ry="2" />
+<text  x="264.08" y="199.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (12,506 us, 0.46%)</title><rect x="158.9" y="125" width="6.3" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="161.93" y="135.5" ></text>
+</g>
+<g >
+<title>compiler::compile_single_rule (16,008 us, 0.58%)</title><rect x="254.0" y="237" width="8.1" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="257.03" y="247.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (7,504 us, 0.27%)</title><rect x="275.4" y="93" width="3.8" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="278.42" y="103.5" ></text>
+</g>
+<g >
+<title>HashSet::extend (2,001 us, 0.07%)</title><rect x="1379.2" y="157" width="1.0" height="15.0" fill="rgb(251,146,51)" rx="2" ry="2" />
+<text  x="1382.18" y="167.5" ></text>
+</g>
+<g >
+<title>PyResolver::leads (1,500 us, 0.05%)</title><rect x="24.3" y="125" width="0.8" height="15.0" fill="rgb(244,197,43)" rx="2" ry="2" />
+<text  x="27.34" y="135.5" ></text>
+</g>
+<g >
+<title>stack_node_new (3,502 us, 0.13%)</title><rect x="803.5" y="77" width="1.8" height="15.0" fill="rgb(235,156,33)" rx="2" ry="2" />
+<text  x="806.52" y="87.5" ></text>
+</g>
+<g >
+<title>ts_language_next_state (2,501 us, 0.09%)</title><rect x="805.3" y="77" width="1.2" height="15.0" fill="rgb(245,121,45)" rx="2" ry="2" />
+<text  x="808.28" y="87.5" ></text>
+</g>
+<g >
+<title>bind_chain_bases&gt;::call_mut (5,003 us, 0.18%)</title><rect x="1327.6" y="189" width="2.5" height="15.0" fill="rgb(236,129,34)" rx="2" ry="2" />
+<text  x="1330.61" y="199.5" ></text>
+</g>
+<g >
+<title>compiler::compile_taint_clauses (4,001 us, 0.15%)</title><rect x="775.6" y="221" width="2.0" height="15.0" fill="rgb(239,149,37)" rx="2" ry="2" />
+<text  x="778.60" y="231.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (1,501 us, 0.05%)</title><rect x="48.7" y="77" width="0.8" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="51.74" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (97,049 us, 3.54%)</title><rect x="381.8" y="125" width="48.9" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="384.84" y="135.5" >OptR..</text>
+</g>
+<g >
+<title>Lowerer::lower_current (12,506 us, 0.46%)</title><rect x="830.9" y="173" width="6.3" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="833.95" y="183.5" ></text>
+</g>
+<g >
+<title>python_cfg::collect_param_symbols (7,003 us, 0.26%)</title><rect x="127.7" y="173" width="3.6" height="15.0" fill="rgb(234,188,32)" rx="2" ry="2" />
+<text  x="130.74" y="183.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_with_limits (162,073 us, 5.91%)</title><rect x="131.3" y="237" width="81.5" height="15.0" fill="rgb(233,196,31)" rx="2" ry="2" />
+<text  x="134.26" y="247.5" >octo_lang..</text>
+</g>
+<g >
+<title>FileIndexSummary::clone (4,503 us, 0.16%)</title><rect x="38.7" y="205" width="2.2" height="15.0" fill="rgb(251,199,50)" rx="2" ry="2" />
+<text  x="41.68" y="215.5" ></text>
+</g>
+<g >
+<title>ByteSpan, usize)::lt (2,502 us, 0.09%)</title><rect x="592.9" y="109" width="1.3" height="15.0" fill="rgb(227,156,24)" rx="2" ry="2" />
+<text  x="595.93" y="119.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (99,050 us, 3.61%)</title><rect x="381.3" y="141" width="49.9" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="384.34" y="151.5" >OptRu..</text>
+</g>
+<g >
+<title>compiler::compile_positive_formula (2,502 us, 0.09%)</title><rect x="259.3" y="221" width="1.3" height="15.0" fill="rgb(226,149,23)" rx="2" ry="2" />
+<text  x="262.31" y="231.5" ></text>
+</g>
+<g >
+<title>semantics::match_span (4,002 us, 0.15%)</title><rect x="562.2" y="141" width="2.1" height="15.0" fill="rgb(242,176,41)" rx="2" ry="2" />
+<text  x="565.24" y="151.5" ></text>
+</g>
+<g >
+<title>map::HashMap (6,003 us, 0.22%)</title><rect x="1345.5" y="125" width="3.0" height="15.0" fill="rgb(238,99,36)" rx="2" ry="2" />
+<text  x="1348.47" y="135.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::switch_to (1,501 us, 0.05%)</title><rect x="98.6" y="61" width="0.7" height="15.0" fill="rgb(238,136,37)" rx="2" ry="2" />
+<text  x="101.55" y="71.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::with (28,014 us, 1.02%)</title><rect x="756.7" y="125" width="14.1" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="759.73" y="135.5" ></text>
+</g>
+<g >
+<title>FunctionCfg::indexes_of (3,001 us, 0.11%)</title><rect x="1376.7" y="173" width="1.5" height="15.0" fill="rgb(242,188,41)" rx="2" ry="2" />
+<text  x="1379.67" y="183.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (354,150 us, 12.91%)</title><rect x="59.6" y="253" width="178.1" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="62.56" y="263.5" >run_scan_with_cfg_thres..</text>
+</g>
+<g >
+<title>python_index::extract_cfg_facts (3,501 us, 0.13%)</title><rect x="233.7" y="189" width="1.7" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="236.65" y="199.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse_with_options (106,052 us, 3.87%)</title><rect x="777.6" y="141" width="53.3" height="15.0" fill="rgb(244,121,43)" rx="2" ry="2" />
+<text  x="780.61" y="151.5" >ts_pa..</text>
+</g>
+<g >
+<title>stack_node_new (2,001 us, 0.07%)</title><rect x="846.5" y="93" width="1.1" height="15.0" fill="rgb(235,156,33)" rx="2" ry="2" />
+<text  x="849.55" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::define (9,502 us, 0.35%)</title><rect x="135.3" y="157" width="4.8" height="15.0" fill="rgb(246,181,46)" rx="2" ry="2" />
+<text  x="138.28" y="167.5" ></text>
+</g>
+<g >
+<title>interproc::solve_component (3,000 us, 0.11%)</title><rect x="1388.5" y="189" width="1.5" height="15.0" fill="rgb(241,164,39)" rx="2" ry="2" />
+<text  x="1391.49" y="199.5" ></text>
+</g>
+<g >
+<title>Resolver::use_name (2,501 us, 0.09%)</title><rect x="157.7" y="125" width="1.2" height="15.0" fill="rgb(241,181,40)" rx="2" ry="2" />
+<text  x="160.67" y="135.5" ></text>
+</g>
+<g >
+<title>HashSet::extend (7,003 us, 0.26%)</title><rect x="1345.0" y="157" width="3.5" height="15.0" fill="rgb(251,146,51)" rx="2" ry="2" />
+<text  x="1347.97" y="167.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (82,540 us, 3.01%)</title><rect x="1191.0" y="189" width="41.5" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="1193.99" y="199.5" >pyt..</text>
+</g>
+<g >
+<title>names::same_import (17,009 us, 0.62%)</title><rect x="611.3" y="93" width="8.6" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="614.30" y="103.5" ></text>
+</g>
+<g >
+<title>compiler::compile_rules (43,521 us, 1.59%)</title><rect x="240.2" y="253" width="21.9" height="15.0" fill="rgb(244,149,43)" rx="2" ry="2" />
+<text  x="243.19" y="263.5" >c..</text>
+</g>
+<g >
+<title>NormalizedAst::node (1,501 us, 0.05%)</title><rect x="651.3" y="157" width="0.8" height="15.0" fill="rgb(250,141,49)" rx="2" ry="2" />
+<text  x="654.31" y="167.5" ></text>
+</g>
+<g >
+<title>ts_tree_cursor_goto_next_sibling (2,501 us, 0.09%)</title><rect x="1231.0" y="157" width="1.2" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="1233.99" y="167.5" ></text>
+</g>
+<g >
+<title>tree_sitter_python_external_scanner_serialize (1,501 us, 0.05%)</title><rect x="889.8" y="61" width="0.8" height="15.0" fill="rgb(245,145,44)" rx="2" ry="2" />
+<text  x="892.82" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (20,511 us, 0.75%)</title><rect x="436.4" y="77" width="10.4" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="439.44" y="87.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (82,040 us, 2.99%)</title><rect x="1191.0" y="173" width="41.2" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="1193.99" y="183.5" >Low..</text>
+</g>
+<g >
+<title>PyResolver::leads (7,005 us, 0.26%)</title><rect x="31.9" y="93" width="3.5" height="15.0" fill="rgb(244,197,43)" rx="2" ry="2" />
+<text  x="34.89" y="103.5" ></text>
+</g>
+<g >
+<title>ts_subtree_release (43,022 us, 1.57%)</title><rect x="1236.8" y="189" width="21.6" height="15.0" fill="rgb(247,121,46)" rx="2" ry="2" />
+<text  x="1239.78" y="199.5" >t..</text>
+</g>
+<g >
+<title>octo_lang::lower_file_to_cfgs (142,056 us, 5.18%)</title><rect x="59.8" y="237" width="71.5" height="15.0" fill="rgb(237,196,35)" rx="2" ry="2" />
+<text  x="62.81" y="247.5" >octo_lan..</text>
+</g>
+<g >
+<title>SymbolResolver::define_local (4,002 us, 0.15%)</title><rect x="129.2" y="157" width="2.1" height="15.0" fill="rgb(229,202,26)" rx="2" ry="2" />
+<text  x="132.25" y="167.5" ></text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (4,503 us, 0.16%)</title><rect x="256.5" y="157" width="2.3" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="259.55" y="167.5" ></text>
+</g>
+<g >
+<title>semantics::align (11,006 us, 0.40%)</title><rect x="421.3" y="93" width="5.6" height="15.0" fill="rgb(244,176,43)" rx="2" ry="2" />
+<text  x="424.34" y="103.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (6,503 us, 0.24%)</title><rect x="96.8" y="93" width="3.3" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="99.79" y="103.5" ></text>
+</g>
+<g >
+<title>Iter&gt;::call_once (2,001 us, 0.07%)</title><rect x="72.6" y="141" width="1.0" height="15.0" fill="rgb(251,159,51)" rx="2" ry="2" />
+<text  x="75.64" y="151.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::handle_function_def (7,003 us, 0.26%)</title><rect x="231.9" y="205" width="3.5" height="15.0" fill="rgb(246,167,45)" rx="2" ry="2" />
+<text  x="234.89" y="215.5" ></text>
+</g>
+<g >
+<title>Rval::for_each_var (2,001 us, 0.07%)</title><rect x="72.6" y="125" width="1.0" height="15.0" fill="rgb(231,170,28)" rx="2" ry="2" />
+<text  x="75.64" y="135.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (106,052 us, 3.87%)</title><rect x="777.6" y="173" width="53.3" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="780.61" y="183.5" >parse..</text>
+</g>
+<g >
+<title>python_index::import_statement (5,504 us, 0.20%)</title><rect x="151.9" y="125" width="2.8" height="15.0" fill="rgb(241,188,39)" rx="2" ry="2" />
+<text  x="154.89" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::eval_pattern_ref (31,015 us, 1.13%)</title><rect x="264.8" y="189" width="15.6" height="15.0" fill="rgb(245,122,44)" rx="2" ry="2" />
+<text  x="267.85" y="199.5" ></text>
+</g>
+<g >
+<title>bind::bind_taint_specs (89,544 us, 3.26%)</title><rect x="1306.0" y="237" width="45.0" height="15.0" fill="rgb(242,129,41)" rx="2" ry="2" />
+<text  x="1308.97" y="247.5" >bind..</text>
+</g>
+<g >
+<title>ByteSpan, usize)::lt (4,002 us, 0.15%)</title><rect x="589.7" y="125" width="2.0" height="15.0" fill="rgb(227,156,24)" rx="2" ry="2" />
+<text  x="592.66" y="135.5" ></text>
+</g>
+<g >
+<title>VacantEntry::insert (1,501 us, 0.05%)</title><rect x="57.3" y="205" width="0.8" height="15.0" fill="rgb(236,126,34)" rx="2" ry="2" />
+<text  x="60.30" y="215.5" ></text>
+</g>
+<g >
+<title>bind::chain_of (2,001 us, 0.07%)</title><rect x="1357.8" y="157" width="1.0" height="15.0" fill="rgb(242,129,41)" rx="2" ry="2" />
+<text  x="1360.80" y="167.5" ></text>
+</g>
+<g >
+<title>ts_stack_merge.part.0 (1,501 us, 0.05%)</title><rect x="1185.7" y="61" width="0.8" height="15.0" fill="rgb(233,121,31)" rx="2" ry="2" />
+<text  x="1188.70" y="71.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::walk_block (22,009 us, 0.80%)</title><rect x="218.6" y="189" width="11.0" height="15.0" fill="rgb(240,167,39)" rx="2" ry="2" />
+<text  x="221.56" y="199.5" ></text>
+</g>
+<g >
+<title>SymbolResolver::collect_decls_recursive (3,501 us, 0.13%)</title><rect x="63.1" y="189" width="1.7" height="15.0" fill="rgb(238,202,36)" rx="2" ry="2" />
+<text  x="66.08" y="199.5" ></text>
+</g>
+<g >
+<title>ts_subtree_release (8,004 us, 0.29%)</title><rect x="837.7" y="221" width="4.1" height="15.0" fill="rgb(247,121,46)" rx="2" ry="2" />
+<text  x="840.74" y="231.5" ></text>
+</g>
+<g >
+<title>ast::string_literal_parts (1,501 us, 0.05%)</title><rect x="654.6" y="157" width="0.7" height="15.0" fill="rgb(235,122,33)" rx="2" ry="2" />
+<text  x="657.58" y="167.5" ></text>
+</g>
+<g >
+<title>CompiledRuleMeta::clone (1,501 us, 0.05%)</title><rect x="237.7" y="205" width="0.7" height="15.0" fill="rgb(251,165,50)" rx="2" ry="2" />
+<text  x="240.68" y="215.5" ></text>
+</g>
+<g >
+<title>compiler::compile_positive_formula (6,503 us, 0.24%)</title><rect x="256.0" y="205" width="3.3" height="15.0" fill="rgb(226,149,23)" rx="2" ry="2" />
+<text  x="259.04" y="215.5" ></text>
+</g>
+<g >
+<title>map::HashMap (1,501 us, 0.05%)</title><rect x="1293.4" y="205" width="0.7" height="15.0" fill="rgb(238,99,36)" rx="2" ry="2" />
+<text  x="1296.39" y="215.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_call_candidates (16,008 us, 0.58%)</title><rect x="266.4" y="157" width="8.0" height="15.0" fill="rgb(238,122,36)" rx="2" ry="2" />
+<text  x="269.36" y="167.5" ></text>
+</g>
+<g >
+<title>ts_parser__set_cached_token (2,502 us, 0.09%)</title><rect x="820.4" y="93" width="1.2" height="15.0" fill="rgb(245,121,44)" rx="2" ry="2" />
+<text  x="823.38" y="103.5" ></text>
+</g>
+<g >
+<title>ts_stack_push (4,002 us, 0.15%)</title><rect x="821.9" y="77" width="2.0" height="15.0" fill="rgb(236,121,34)" rx="2" ry="2" />
+<text  x="824.89" y="87.5" ></text>
+</g>
+<g >
+<title>FunctionCfg::indexes_of (5,502 us, 0.20%)</title><rect x="1340.2" y="173" width="2.8" height="15.0" fill="rgb(242,188,41)" rx="2" ry="2" />
+<text  x="1343.19" y="183.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (7,002 us, 0.26%)</title><rect x="52.3" y="173" width="3.5" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="55.27" y="183.5" ></text>
+</g>
+<g >
+<title>map::make_hash (1,501 us, 0.05%)</title><rect x="433.2" y="109" width="0.7" height="15.0" fill="rgb(241,99,40)" rx="2" ry="2" />
+<text  x="436.17" y="119.5" ></text>
+</g>
+<g >
+<title>InterprocTransferCtx::transfer_instr (2,500 us, 0.09%)</title><rect x="1388.7" y="109" width="1.3" height="15.0" fill="rgb(236,180,34)" rx="2" ry="2" />
+<text  x="1391.74" y="119.5" ></text>
+</g>
+<g >
+<title>ts_parser__get_cached_token (3,502 us, 0.13%)</title><rect x="895.6" y="61" width="1.8" height="15.0" fill="rgb(245,121,44)" rx="2" ry="2" />
+<text  x="898.61" y="71.5" ></text>
+</g>
+<g >
+<title>PythonProject::follow_file (5,501 us, 0.20%)</title><rect x="41.7" y="189" width="2.8" height="15.0" fill="rgb(237,204,35)" rx="2" ry="2" />
+<text  x="44.70" y="199.5" ></text>
+</g>
+<g >
+<title>Sites::of (8,504 us, 0.31%)</title><rect x="1368.4" y="205" width="4.2" height="15.0" fill="rgb(243,149,42)" rx="2" ry="2" />
+<text  x="1371.36" y="215.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (2,501 us, 0.09%)</title><rect x="162.7" y="61" width="1.3" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="165.71" y="71.5" ></text>
+</g>
+<g >
+<title>ts_parser__shift (5,002 us, 0.18%)</title><rect x="821.6" y="93" width="2.6" height="15.0" fill="rgb(234,121,32)" rx="2" ry="2" />
+<text  x="824.64" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (13,008 us, 0.47%)</title><rect x="267.1" y="109" width="6.6" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="270.11" y="119.5" ></text>
+</g>
+<g >
+<title>compiler::compile_metavariable_regex (2,501 us, 0.09%)</title><rect x="254.3" y="205" width="1.2" height="15.0" fill="rgb(247,149,47)" rx="2" ry="2" />
+<text  x="257.28" y="215.5" ></text>
+</g>
+<g >
+<title>ByteSpan::partial_cmp (2,501 us, 0.09%)</title><rect x="590.4" y="93" width="1.3" height="15.0" fill="rgb(238,156,36)" rx="2" ry="2" />
+<text  x="593.42" y="103.5" ></text>
+</g>
+<g >
+<title>HashSet::from_iter (5,502 us, 0.20%)</title><rect x="1357.3" y="205" width="2.8" height="15.0" fill="rgb(240,146,38)" rx="2" ry="2" />
+<text  x="1360.29" y="215.5" ></text>
+</g>
+<g >
+<title>ByteSpan, usize)]::sort_unstable (14,508 us, 0.53%)</title><rect x="586.9" y="157" width="7.3" height="15.0" fill="rgb(241,156,40)" rx="2" ry="2" />
+<text  x="589.90" y="167.5" ></text>
+</g>
+<g >
+<title>RuleNames::that_tell (3,502 us, 0.13%)</title><rect x="282.7" y="157" width="1.8" height="15.0" fill="rgb(227,178,24)" rx="2" ry="2" />
+<text  x="285.71" y="167.5" ></text>
+</g>
+<g >
+<title>ts_subtree_release (1,501 us, 0.05%)</title><rect x="756.0" y="109" width="0.7" height="15.0" fill="rgb(247,121,46)" rx="2" ry="2" />
+<text  x="758.97" y="119.5" ></text>
+</g>
+<g >
+<title>RawTable::find (3,001 us, 0.11%)</title><rect x="1341.4" y="125" width="1.6" height="15.0" fill="rgb(248,133,48)" rx="2" ry="2" />
+<text  x="1344.44" y="135.5" ></text>
+</g>
+<g >
+<title>map::HashMap (2,501 us, 0.09%)</title><rect x="1358.8" y="141" width="1.3" height="15.0" fill="rgb(238,99,36)" rx="2" ry="2" />
+<text  x="1361.80" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_exact_children (26,014 us, 0.95%)</title><rect x="435.7" y="109" width="13.1" height="15.0" fill="rgb(248,122,47)" rx="2" ry="2" />
+<text  x="438.68" y="119.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (51,526 us, 1.88%)</title><rect x="391.4" y="61" width="25.9" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="394.40" y="71.5" >O..</text>
+</g>
+<g >
+<title>relower_relevant_cfgs::call_mut (9,005 us, 0.33%)</title><rect x="841.8" y="237" width="4.5" height="15.0" fill="rgb(236,187,34)" rx="2" ry="2" />
+<text  x="844.76" y="247.5" ></text>
+</g>
+<g >
+<title>semantics::align_decorator (1,501 us, 0.05%)</title><rect x="559.0" y="109" width="0.7" height="15.0" fill="rgb(241,176,39)" rx="2" ry="2" />
+<text  x="561.97" y="119.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (1,501 us, 0.05%)</title><rect x="256.5" y="77" width="0.8" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="259.55" y="87.5" ></text>
+</g>
+<g >
+<title>matcher_opt::match_file_opt_with_mode (41,019 us, 1.49%)</title><rect x="262.1" y="221" width="20.6" height="15.0" fill="rgb(250,86,49)" rx="2" ry="2" />
+<text  x="265.08" y="231.5" ></text>
+</g>
+<g >
+<title>PyFuncSummary::clone (6,004 us, 0.22%)</title><rect x="10.5" y="205" width="3.0" height="15.0" fill="rgb(251,197,50)" rx="2" ry="2" />
+<text  x="13.50" y="215.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by (2,001 us, 0.07%)</title><rect x="451.5" y="77" width="1.0" height="15.0" fill="rgb(234,117,32)" rx="2" ry="2" />
+<text  x="454.53" y="87.5" ></text>
+</g>
+<g >
+<title>HashMap::insert (4,002 us, 0.15%)</title><rect x="431.9" y="125" width="2.0" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="434.91" y="135.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_call (3,002 us, 0.11%)</title><rect x="110.6" y="77" width="1.5" height="15.0" fill="rgb(230,136,28)" rx="2" ry="2" />
+<text  x="113.63" y="87.5" ></text>
+</g>
+<g >
+<title>interproc::solve_taint_flows (5,501 us, 0.20%)</title><rect x="1387.2" y="221" width="2.8" height="15.0" fill="rgb(234,164,32)" rx="2" ry="2" />
+<text  x="1390.23" y="231.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (1,501 us, 0.05%)</title><rect x="463.9" y="109" width="0.7" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="466.86" y="119.5" ></text>
+</g>
+<g >
+<title>nesting::inner_call_sites (2,001 us, 0.07%)</title><rect x="25.1" y="141" width="1.0" height="15.0" fill="rgb(238,197,36)" rx="2" ry="2" />
+<text  x="28.10" y="151.5" ></text>
+</g>
+<g >
+<title>ImportedNames::has (3,002 us, 0.11%)</title><rect x="446.8" y="61" width="1.5" height="15.0" fill="rgb(230,142,28)" rx="2" ry="2" />
+<text  x="449.75" y="71.5" ></text>
+</g>
+<g >
+<title>ts_subtree_new_node (1,501 us, 0.05%)</title><rect x="1189.2" y="93" width="0.8" height="15.0" fill="rgb(250,121,49)" rx="2" ry="2" />
+<text  x="1192.22" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_exact_children (126,563 us, 4.61%)</title><rect x="477.5" y="109" width="63.6" height="15.0" fill="rgb(248,122,47)" rx="2" ry="2" />
+<text  x="480.45" y="119.5" >OptRul..</text>
+</g>
+<g >
+<title>semantics::is_python_parameter (2,001 us, 0.07%)</title><rect x="560.0" y="93" width="1.0" height="15.0" fill="rgb(240,176,38)" rx="2" ry="2" />
+<text  x="562.97" y="103.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (685,346 us, 24.98%)</title><rect x="846.3" y="141" width="344.7" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="849.29" y="151.5" >parser_pool::with_parser</text>
+</g>
+<g >
+<title>names::follow_python (1,501 us, 0.05%)</title><rect x="40.9" y="237" width="0.8" height="15.0" fill="rgb(248,181,47)" rx="2" ry="2" />
+<text  x="43.95" y="247.5" ></text>
+</g>
+<g >
+<title>PyCallHint::to_vec (2,002 us, 0.07%)</title><rect x="12.5" y="173" width="1.0" height="15.0" fill="rgb(230,207,27)" rx="2" ry="2" />
+<text  x="15.52" y="183.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (9,004 us, 0.33%)</title><rect x="47.7" y="173" width="4.6" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="50.74" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (10,004 us, 0.36%)</title><rect x="274.9" y="141" width="5.0" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="277.91" y="151.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (2,501 us, 0.09%)</title><rect x="770.8" y="93" width="1.3" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="773.82" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_stmt_sequence (47,023 us, 1.71%)</title><rect x="431.2" y="157" width="23.6" height="15.0" fill="rgb(251,122,51)" rx="2" ry="2" />
+<text  x="434.15" y="167.5" >O..</text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (1,501 us, 0.05%)</title><rect x="845.3" y="141" width="0.7" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="848.29" y="151.5" ></text>
+</g>
+<g >
+<title>ast::string_literal_parts (3,002 us, 0.11%)</title><rect x="546.9" y="93" width="1.5" height="15.0" fill="rgb(235,122,33)" rx="2" ry="2" />
+<text  x="549.89" y="103.5" ></text>
+</g>
+<g >
+<title>bind::collect_sites (14,507 us, 0.53%)</title><rect x="1372.9" y="205" width="7.3" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="1375.89" y="215.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::run_steps (8,504 us, 0.31%)</title><rect x="541.1" y="109" width="4.3" height="15.0" fill="rgb(240,122,39)" rx="2" ry="2" />
+<text  x="544.10" y="119.5" ></text>
+</g>
+<g >
+<title>ts_tree_cursor_goto_next_sibling (2,001 us, 0.07%)</title><rect x="1229.5" y="109" width="1.0" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="1232.48" y="119.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (7,504 us, 0.27%)</title><rect x="275.4" y="61" width="3.8" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="278.42" y="71.5" ></text>
+</g>
+<g >
+<title>bind::sink_places (9,003 us, 0.33%)</title><rect x="1382.7" y="205" width="4.5" height="15.0" fill="rgb(242,129,40)" rx="2" ry="2" />
+<text  x="1385.71" y="215.5" ></text>
+</g>
+<g >
+<title>matcher::match_file_with_control (41,019 us, 1.49%)</title><rect x="262.1" y="253" width="20.6" height="15.0" fill="rgb(235,86,33)" rx="2" ry="2" />
+<text  x="265.08" y="263.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::handle_function_def (21,509 us, 0.78%)</title><rect x="218.8" y="173" width="10.8" height="15.0" fill="rgb(246,167,45)" rx="2" ry="2" />
+<text  x="221.81" y="183.5" ></text>
+</g>
+<g >
+<title>python_index::build_program_model_with_state_inner (45,519 us, 1.66%)</title><rect x="15.8" y="189" width="22.9" height="15.0" fill="rgb(244,188,43)" rx="2" ry="2" />
+<text  x="18.79" y="199.5" >p..</text>
+</g>
+<g >
+<title>NormalizedAst::node_text (1,501 us, 0.05%)</title><rect x="610.5" y="77" width="0.8" height="15.0" fill="rgb(230,141,27)" rx="2" ry="2" />
+<text  x="613.55" y="87.5" ></text>
+</g>
+<g >
+<title>SymbolResolver::collect_scope_decls (7,002 us, 0.26%)</title><rect x="124.2" y="173" width="3.5" height="15.0" fill="rgb(234,202,32)" rx="2" ry="2" />
+<text  x="127.21" y="183.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (9,005 us, 0.33%)</title><rect x="110.6" y="93" width="4.6" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="113.63" y="103.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_condition (4,002 us, 0.15%)</title><rect x="115.9" y="109" width="2.0" height="15.0" fill="rgb(247,136,46)" rx="2" ry="2" />
+<text  x="118.91" y="119.5" ></text>
+</g>
+<g >
+<title>PyResolver::own (1,501 us, 0.05%)</title><rect x="34.7" y="77" width="0.7" height="15.0" fill="rgb(243,197,41)" rx="2" ry="2" />
+<text  x="37.66" y="87.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (5,503 us, 0.20%)</title><rect x="161.2" y="77" width="2.8" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="164.20" y="87.5" ></text>
+</g>
+<g >
+<title>python_pattern::rewrite_python_pattern (2,001 us, 0.07%)</title><rect x="257.8" y="141" width="1.0" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="260.80" y="151.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (10,005 us, 0.36%)</title><rect x="110.4" y="109" width="5.0" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="113.38" y="119.5" ></text>
+</g>
+<g >
+<title>python_cfg::lower_nested_function_defs (96,537 us, 3.52%)</title><rect x="82.7" y="205" width="48.6" height="15.0" fill="rgb(239,188,37)" rx="2" ry="2" />
+<text  x="85.71" y="215.5" >pyth..</text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (43,020 us, 1.57%)</title><rect x="190.9" y="189" width="21.6" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="193.88" y="199.5" >p..</text>
+</g>
+<g >
+<title>Resolver::walk_body (49,523 us, 1.80%)</title><rect x="165.7" y="157" width="24.9" height="15.0" fill="rgb(250,181,49)" rx="2" ry="2" />
+<text  x="168.73" y="167.5" >R..</text>
+</g>
+<g >
+<title>LocalBindingFact]::to_vec_in (2,001 us, 0.07%)</title><rect x="11.5" y="189" width="1.0" height="15.0" fill="rgb(240,167,39)" rx="2" ry="2" />
+<text  x="14.51" y="199.5" ></text>
+</g>
+<g >
+<title>bind::sink_places (2,001 us, 0.07%)</title><rect x="1350.0" y="205" width="1.0" height="15.0" fill="rgb(242,129,40)" rx="2" ry="2" />
+<text  x="1353.00" y="215.5" ></text>
+</g>
+<g >
+<title>matcher_opt::sorted (1,501 us, 0.05%)</title><rect x="476.4" y="61" width="0.8" height="15.0" fill="rgb(247,86,46)" rx="2" ry="2" />
+<text  x="479.44" y="71.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (119,058 us, 4.34%)</title><rect x="777.6" y="237" width="59.9" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="780.61" y="247.5" >python..</text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (118,059 us, 4.30%)</title><rect x="479.5" y="61" width="59.3" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="482.46" y="71.5" >OptRul..</text>
+</g>
+<g >
+<title>python_cfg::lower_function_def (87,533 us, 3.19%)</title><rect x="87.2" y="189" width="44.1" height="15.0" fill="rgb(246,188,45)" rx="2" ry="2" />
+<text  x="90.23" y="199.5" >pyth..</text>
+</g>
+<g >
+<title>Lowerer::lower_current (75,538 us, 2.75%)</title><rect x="1191.0" y="93" width="38.0" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="1193.99" y="103.5" >Low..</text>
+</g>
+<g >
+<title>parser_pool::with_parser (28,014 us, 1.02%)</title><rect x="756.7" y="141" width="14.1" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="759.73" y="151.5" ></text>
+</g>
+<g >
+<title>python_index::dotted_expr_name (2,001 us, 0.07%)</title><rect x="144.6" y="109" width="1.0" height="15.0" fill="rgb(241,188,40)" rx="2" ry="2" />
+<text  x="147.59" y="119.5" ></text>
+</g>
+<g >
+<title>LocalBindingFact::to_vec (1,501 us, 0.05%)</title><rect x="39.9" y="125" width="0.8" height="15.0" fill="rgb(230,167,27)" rx="2" ry="2" />
+<text  x="42.94" y="135.5" ></text>
+</g>
+<g >
+<title>matcher_opt::holds (2,501 us, 0.09%)</title><rect x="606.5" y="109" width="1.3" height="15.0" fill="rgb(245,86,44)" rx="2" ry="2" />
+<text  x="609.52" y="119.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_compiled_pattern (382,691 us, 13.95%)</title><rect x="373.3" y="173" width="192.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="376.29" y="183.5" >OptRuleMatcher::match_com..</text>
+</g>
+<g >
+<title>ts_parser__check_progress (3,002 us, 0.11%)</title><rect x="894.1" y="61" width="1.5" height="15.0" fill="rgb(237,121,35)" rx="2" ry="2" />
+<text  x="897.10" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::assigned (2,000 us, 0.07%)</title><rect x="147.1" y="125" width="1.0" height="15.0" fill="rgb(251,181,51)" rx="2" ry="2" />
+<text  x="150.11" y="135.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (161,579 us, 5.89%)</title><rect x="1306.0" y="253" width="81.2" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="1308.97" y="263.5" >run_scan_..</text>
+</g>
+<g >
+<title>Resolver::walk_all (49,523 us, 1.80%)</title><rect x="165.7" y="141" width="24.9" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="168.73" y="151.5" >R..</text>
+</g>
+<g >
+<title>AstNode::child_range (1,501 us, 0.05%)</title><rect x="167.7" y="77" width="0.8" height="15.0" fill="rgb(247,139,46)" rx="2" ry="2" />
+<text  x="170.74" y="87.5" ></text>
+</g>
+<g >
+<title>ts_parser__balance_subtree (5,502 us, 0.20%)</title><rect x="826.4" y="109" width="2.8" height="15.0" fill="rgb(246,121,46)" rx="2" ry="2" />
+<text  x="829.42" y="119.5" ></text>
+</g>
+<g >
+<title>FunctionCfg]::drop_in_place (8,506 us, 0.31%)</title><rect x="1300.4" y="237" width="4.3" height="15.0" fill="rgb(252,188,52)" rx="2" ry="2" />
+<text  x="1303.43" y="247.5" ></text>
+</g>
+<g >
+<title>RuleId::eq (1,501 us, 0.05%)</title><rect x="1328.4" y="157" width="0.7" height="15.0" fill="rgb(240,178,39)" rx="2" ry="2" />
+<text  x="1331.36" y="167.5" ></text>
+</g>
+<g >
+<title>CalleeNames::values_elsewhere (1,501 us, 0.05%)</title><rect x="217.6" y="141" width="0.7" height="15.0" fill="rgb(245,128,44)" rx="2" ry="2" />
+<text  x="220.55" y="151.5" ></text>
+</g>
+<g >
+<title>FnMut&gt;::call_mut (7,504 us, 0.27%)</title><rect x="1270.5" y="253" width="3.8" height="15.0" fill="rgb(236,213,34)" rx="2" ry="2" />
+<text  x="1273.49" y="263.5" ></text>
+</g>
+<g >
+<title>PythonIndexAdapter::call_mut (4,503 us, 0.16%)</title><rect x="38.7" y="237" width="2.2" height="15.0" fill="rgb(236,204,34)" rx="2" ry="2" />
+<text  x="41.68" y="247.5" ></text>
+</g>
+<g >
+<title>names::content (2,001 us, 0.07%)</title><rect x="654.3" y="173" width="1.0" height="15.0" fill="rgb(241,181,39)" rx="2" ry="2" />
+<text  x="657.33" y="183.5" ></text>
+</g>
+<g >
+<title>NameUse)]::partition_point (3,001 us, 0.11%)</title><rect x="307.9" y="173" width="1.5" height="15.0" fill="rgb(238,117,36)" rx="2" ry="2" />
+<text  x="310.87" y="183.5" ></text>
+</g>
+<g >
+<title>python_index::resolve_call (20,511 us, 0.75%)</title><rect x="27.6" y="141" width="10.3" height="15.0" fill="rgb(230,188,28)" rx="2" ry="2" />
+<text  x="30.61" y="151.5" ></text>
+</g>
+<g >
+<title>stack_head_delete (2,001 us, 0.07%)</title><rect x="887.8" y="61" width="1.0" height="15.0" fill="rgb(243,156,42)" rx="2" ry="2" />
+<text  x="890.81" y="71.5" ></text>
+</g>
+<g >
+<title>AstNode::child_range (1,501 us, 0.05%)</title><rect x="380.1" y="125" width="0.7" height="15.0" fill="rgb(247,139,46)" rx="2" ry="2" />
+<text  x="383.08" y="135.5" ></text>
+</g>
+<g >
+<title>HashMap::get (1,501 us, 0.05%)</title><rect x="1358.0" y="141" width="0.8" height="15.0" fill="rgb(237,146,35)" rx="2" ry="2" />
+<text  x="1361.05" y="151.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (1,501 us, 0.05%)</title><rect x="845.3" y="61" width="0.7" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="848.29" y="71.5" ></text>
+</g>
+<g >
+<title>python_names::resolve (111,049 us, 4.05%)</title><rect x="135.0" y="173" width="55.9" height="15.0" fill="rgb(244,188,43)" rx="2" ry="2" />
+<text  x="138.03" y="183.5" >pytho..</text>
+</g>
+<g >
+<title>CfgBuilder::lower_if (18,509 us, 0.67%)</title><rect x="109.1" y="141" width="9.3" height="15.0" fill="rgb(237,136,35)" rx="2" ry="2" />
+<text  x="112.12" y="151.5" ></text>
+</g>
+<g >
+<title>ts_parser__reuse_node (1,501 us, 0.05%)</title><rect x="1126.6" y="61" width="0.7" height="15.0" fill="rgb(250,121,49)" rx="2" ry="2" />
+<text  x="1129.58" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (11,006 us, 0.40%)</title><rect x="267.6" y="77" width="5.6" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="270.62" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (2,001 us, 0.07%)</title><rect x="544.1" y="61" width="1.0" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="547.12" y="71.5" ></text>
+</g>
+<g >
+<title>PlanBuilder::intern_pattern (6,003 us, 0.22%)</title><rect x="249.0" y="189" width="3.0" height="15.0" fill="rgb(247,181,46)" rx="2" ry="2" />
+<text  x="252.00" y="199.5" ></text>
+</g>
+<g >
+<title>ts_stack_renumber_version (36,018 us, 1.31%)</title><rect x="1149.2" y="61" width="18.1" height="15.0" fill="rgb(247,121,46)" rx="2" ry="2" />
+<text  x="1152.22" y="71.5" ></text>
+</g>
+<g >
+<title>RawTable::is_empty (1,501 us, 0.05%)</title><rect x="226.9" y="93" width="0.7" height="15.0" fill="rgb(243,133,42)" rx="2" ry="2" />
+<text  x="229.86" y="103.5" ></text>
+</g>
+</g>
+</svg>
