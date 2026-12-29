@@ -230,12 +230,14 @@ impl Reader<'_> {
         }
         let arguments = arguments.map(|node| self.arguments(node));
         let fills = fills_at.map(|node| self.fills(node));
-        let model = LibraryModel {
+        let mut model = LibraryModel {
             arguments: arguments.transpose()?.unwrap_or_default(),
             flows: self.flows(flows_at)?,
             fills: fills.transpose()?.unwrap_or_default(),
-            is_about_result: self.is_user(),
+            is_about_result: false,
         };
+        // Of a user's entry that writes no argument, what the function does with them is unknown.
+        model.is_about_result = self.is_user() && !model.writes_arguments();
         match (of_type, unknown_receiver) {
             (Some(of_type), _) => {
                 self.check_method(package, of_type, unknown_receiver)?;
@@ -388,10 +390,6 @@ impl Reader<'_> {
         };
         if flow.from == Place::Result {
             return Err(self.error(from, "no data comes from `result`"));
-        }
-        if self.is_user() && flow.to != Place::Result {
-            let message = "a flow to anything but `result` is not supported yet";
-            return Err(self.error(to, message));
         }
         let replaces = write_at.filter(|_| flow.write == Write::Replace);
         if let Some(write_at) = replaces.filter(|_| flow.to == Place::Result) {

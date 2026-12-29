@@ -182,10 +182,6 @@ fn a_mistake_in_a_file_ends_the_scan() {
             "3:46: unknown place `receiver`: a place is `argN`, `argN..` or `result`",
         ),
         (
-            models("  - {package: p, function: f, flows: [{from: arg0, to: arg1}]}\n"),
-            "3:56: a flow to anything but `result` is not supported yet",
-        ),
-        (
             models("  - {package: p, function: f, flows: unknown}\n"),
             "3:38: `flows: unknown` is for the shipped files only",
         ),
@@ -1344,4 +1340,181 @@ fn a_file_that_is_linked_in_both_folders_counts_for_both() {
     project.write("src/a.go", main);
     assert_eq!(project.reported(&[]).len(), 2);
     assert_eq!(project.reported(&["vocab"]), BTreeSet::new());
+}
+
+/// Scans `files` with the entries of `models_yaml` for `language`: the lines that end in `found`
+/// are reported, and no other.
+fn assert_found(language: &str, models_yaml: &str, files: &[(&str, &str)]) {
+    let project = Project::new();
+    project.write(&format!("vocab/{language}/a.yaml"), &models(models_yaml));
+    let mut found = BTreeSet::new();
+    for (path, text) in files {
+        project.write(&format!("src/{path}"), text);
+        let lines = text.lines().enumerate();
+        let marked = lines.filter(|(_, line)| line.ends_with("found"));
+        found.extend(marked.map(|(number, _)| format!("{path}:{}", number + 1)));
+    }
+    assert_eq!(project.reported(&["vocab"]), found);
+}
+
+#[test]
+fn a_python_entry_says_that_a_function_writes_an_argument() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "from customlib import fill
+
+def param(out):
+    fill(out, src())
+    sink(out)  # found
+
+def local_dict():
+    out = {}
+    fill(out, src())
+    sink(out)  # found
+
+def local_list():
+    out = []
+    fill(out, src())
+    sink(out)  # found
+
+def attribute(self):
+    fill(self.out, src())
+    sink(self.out)  # found
+    sink(self.other)
+
+def key(d, e):
+    fill(d[\"k\"], src())
+    sink(d[\"k\"])  # found
+    sink(e[\"k\"])
+
+def element(xs):
+    fill(xs[0], src())
+    sink(xs[0])  # found
+
+def write(o):
+    fill(o, src())
+
+def caller():
+    out = []
+    write(out)
+    sink(out)  # found
+
+def loop(xs):
+    out = []
+    for x in xs:
+        fill(out, src())
+    sink(out)  # found
+
+def branch(c):
+    out = []
+    if c:
+        fill(out, src())
+    sink(out)  # found
+
+def clean(out):
+    fill(out, \"x\")
+    sink(out)
+
+def other_way(out):
+    fill(src(), out)
+    sink(out)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+#[test]
+fn a_go_entry_says_that_a_function_writes_an_argument() {
+    let entries = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+type S struct{ f, g string }
+func address() {
+\tvar o string
+\tp.Fill(&o, src())
+\tsink(o) // found
+}
+func pointer() {
+\to := &T{}
+\tp.Fill(o, src())
+\tsink(o.Name) // found
+}
+func param(o *T) {
+\tp.Fill(o, src())
+\tsink(o.Name) // found
+}
+func field() {
+\tvar s S
+\tp.Fill(&s.f, src())
+\tsink(s.f) // found
+\tsink(s.g)
+}
+func slice() {
+\tb := make([]byte, 10)
+\tp.Fill(b, src())
+\tsink(b) // found
+}
+func part() {
+\tb := make([]byte, 10)
+\tp.Fill(b[1:], src())
+\tsink(b) // found
+}
+func aMap() {
+\tm := map[string]string{}
+\tp.Fill(m, src())
+\tsink(m[\"a\"]) // found
+}
+func secondPointer() {
+\tvar o string
+\tq := &o
+\tp.Fill(q, src())
+\tsink(o) // found
+}
+func write(o *string) {
+\tp.Fill(o, src())
+}
+func caller() {
+\tvar o string
+\twrite(&o)
+\tsink(o) // found
+}
+func clean() {
+\tvar o string
+\tp.Fill(&o, \"x\")
+\tsink(o)
+}
+func otherWay() {
+\tvar o string
+\tp.Fill(src(), &o)
+\tsink(o)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// An entry that writes an argument does not change the others. One without such a flow is about
+/// the result, and what is written is guessed.
+#[test]
+fn a_flow_into_an_argument_says_that_the_others_are_not_changed() {
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+func only() {
+\tvar o, q string
+\tp.Fill(&o, src(), &q)
+\tsink(o) // found
+\tsink(q) // guess
+}
+func decode() {
+\tvar c T
+\terr := p.Fill(&c, src())
+\tsink(c.Name) // found
+\tsink(err)
+}
+";
+    let fill = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}\n";
+    let written = main.replace(" // guess", "");
+    assert_found("go", fill, &[GO_MOD, ("main.go", &written)]);
+    let silent = "  - {package: p, function: Fill, flows: []}\n";
+    let guessed = main.replace("// guess", "// found");
+    assert_found("go", silent, &[GO_MOD, ("main.go", &guessed)]);
 }

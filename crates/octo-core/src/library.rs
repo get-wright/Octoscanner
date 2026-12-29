@@ -76,7 +76,7 @@ pub struct LibraryModel {
     pub flows: Option<Vec<Flow>>,
     pub fills: Vec<Fill>,
     /// Nothing is said of what the function does with its arguments beside the result, which is
-    /// guessed as without the entry. So are the entries of users.
+    /// guessed as without the entry: so for an entry of a user that writes no argument.
     pub is_about_result: bool,
 }
 
@@ -116,6 +116,12 @@ impl LibraryModel {
     pub fn writes_from(&self, position: usize) -> bool {
         let mut flows = self.flows.iter().flatten();
         flows.any(|flow| flow.to != Place::Result && flow.from.has_arg(position))
+    }
+
+    /// Whether a flow ends in an argument.
+    pub fn writes_arguments(&self) -> bool {
+        let mut flows = self.flows.iter().flatten();
+        flows.any(|flow| matches!(flow.to, Place::Arg(_) | Place::ArgsFrom(_)))
     }
 
     /// Whether a flow starts or ends in a receiver, which only a method has.
