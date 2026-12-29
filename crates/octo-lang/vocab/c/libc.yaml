@@ -11,19 +11,23 @@
 #       - {from: arg1.., to: arg0, write: replace}
 #       - {from: arg0.., to: result}
 #     fills: [{to: arg0}]  # where data from outside lands
+#     parameters: [a, b]   # the names of the parameters, in their order
+#     only_reads: true     # changes no argument
 #
 # A call with more arguments than `arguments` says is one of another function.
 #
 # Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it. A
 # flow comes from an argument or from `receiver`, and goes to an argument, `receiver` or `result`.
-# A keyword argument has no position: it counts for `argN..`, and for `argN` if nothing is passed
-# at N by position. With `*xs` or `**kw` every argument counts for any position, and `xs...` counts
-# for the positions after it too.
+# A place can be a name of `parameters`, which means its position, and a keyword argument of that
+# name is at that position. Any other keyword argument has no position: it counts for `argN..`, and
+# for an `argN` that has no name and at which nothing is passed by position. With `*xs` or `**kw`
+# every argument counts for any position, and `xs...` counts for the positions after it too.
 # Data gets from the receiver to the result only by a flow that says so.
 #
 # `write` says what is left of what the destination held. `part`, which counts if it is missing, and
 # `append` keep its taint, and `replace` does not. For `result` only `append` differs: the value is
-# added as an element. A write to `receiver` always adds.
+# added as an element. A write to `receiver` always adds. Only an argument that is surely the one
+# written, and is a whole value, is left without what it held.
 #
 # `flows: []` passes nothing on. `flows: unknown` does not say: the effect is guessed, as for a
 # function without an entry. An entry with only `{from: arg0.., to: result}` is what is guessed too;
@@ -36,8 +40,11 @@
 # scan holds the package: then its source says what the function does. An entry without is found
 # by the name alone, which a function of the project may have too.
 #
-# A file of `--vocab` has entries with `package`, `function` and `flows` to `result` only. An entry
-# is about the result. What the function writes into its arguments is still guessed.
+# A file of `--vocab` has entries with `package`, `function`, `flows`, and may have `parameters`
+# and `only_reads`. An entry with a flow into an argument, or with `only_reads: true`, is complete,
+# as the shipped ones are: the function writes the arguments that its flows name and no other, and
+# it calls none of them. Any other entry of a user is about the result: what the function writes
+# into its arguments is still guessed. `only_reads` beside a flow into an argument is a mistake.
 #
 # An entry with a `type` describes a method:
 #

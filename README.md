@@ -67,24 +67,76 @@ In Go, a package whose name is not what its path ends in (leaving out a version,
 found only under an alias, and a generic call such as `customlib.Count[int](x)` gets no entry. An
 entry that fits no call gives no message yet (#280).
 
-- An entry is about the result. What the function writes into its arguments is still guessed.
-- The note that a call could not be resolved goes only if at most one value written as an argument
-  is not a literal. With two, as in `apply(callback, data)`, `join(base, name)` or `fill([out,
-  data])`, it stays, and `--strict-complete` then ends with exit code 3. In Go it also stays for a
-  call as the only argument (`Count(load())`), for `xs...` and for a deferred call.
 - A name counts only if one import binds it and nothing else may: not where a later `import *`, or
   an older value of the name, may be what is called.
 - Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
-- A keyword argument counts for `arg1..`, and for `arg1` if the call passes no second argument by
-  position. With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts
-  for the positions after it too.
+- `parameters: [data, v]` names the parameters in their order. A place can then be such a name, which
+  means its position, and a keyword argument is at the position of its name. A keyword of another
+  name counts for `argN..`, and for an `argN` after the named ones.
+- Without `parameters`, a keyword argument counts for `arg1..`, and for `arg1` if the call passes no
+  second argument by position. That holds for what is read and for what is written.
+- With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts for the
+  positions after it too.
 - If the module or Go package of an entry is in the scan, the entry does not count: its source says
   what it does. "In the scan" means files that are scanned, so a copy in `vendor/` does not count.
   For a Python file, a file or folder of that name beside it counts too. A scan of the package's
   own folder (`octoscanner scan customlib/`) does not find it under that name.
-- Not supported yet: methods (`type`), flows to anything but `result`, and C and C++.
+- Not supported yet: methods (`type`), calls of arguments, returned types, and C and C++.
 - A mistake in a file stops the command with exit code 2, before anything is searched. A folder
   `vocab` in the scanned project counts only if you name it.
+
+### What a function writes
+
+A flow can go to an argument, which the function writes into:
+
+```yaml
+# vocab/go/json.yaml
+version: 1
+models:
+  - package: encoding/json
+    function: Unmarshal
+    parameters: [data, v]
+    flows: [{from: data, to: v}]   # v gets what data holds, the error nothing
+```
+
+`to` is `argN`, `argN..`, a parameter name or `result`. `write` says what is left of what the
+argument held. `part`, which counts if it is missing, and `append` keep its taint. `replace` drops
+it, but only for an argument that is surely the one written and is a variable by itself, or `&x` in
+Go. A part (`self.out`, `b[1:]`), another name of the object, a keyword without `parameters` and a
+`go` statement keep the taint.
+
+What an entry says about the arguments decides what else is assumed:
+
+- **No flow into an argument and no `only_reads`:** the entry is about the result. What the function
+  writes into its arguments is still guessed, and the call keeps its note unless at most one value
+  written as an argument is not a literal. With two, as in `apply(callback, data)`,
+  `join(base, name)` or `fill([out, data])`, `--strict-complete` ends with exit code 3. In Go the
+  note also stays for a call as the only argument (`Count(load())`), for `xs...` and for a deferred
+  call.
+- **A flow into an argument, or `only_reads: true`:** the entry is complete. The function writes the
+  arguments that the flows name and no other (none with `only_reads: true`), and it calls none of
+  them. The call has no note, whatever is passed.
+
+So name every argument the function writes: an entry that names one of two hides what is in the
+other. And give a function that calls an argument, such as `apply(callback, data)`, neither
+`only_reads` nor a flow into an argument: its note would go, and nothing follows the call (#283).
+
+For a function that changes nothing:
+
+```yaml
+  - package: customlib
+    function: join
+    flows: [{from: arg0.., to: result}]
+    only_reads: true       # changes no argument
+```
+
+A write is followed into a variable or a part of one. Not followed: a write into a value made at the
+call (`fill([a, b], x)`, `Decode(&T{Out: &o})`) or into a conversion (`Fill(any(&o), x)`), what a
+deferred call writes, and in Python what is written under a second name (after `b = a`,
+`fill(b, x)` does not reach `a`). A complete entry leaves no note in these places.
+
+A length or size needs no key (there is no `measures`): name in `from` only the arguments whose data
+is passed on. A rule can still use a length as its sink.
 
 ## Exit codes
 
