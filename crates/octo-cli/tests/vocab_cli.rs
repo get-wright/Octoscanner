@@ -2157,9 +2157,8 @@ fn watch_follows_what_a_call_writes_like_a_new_scan() {
             }
         }
     });
-    let key = |report: &serde_json::Value| {
-        (report["findings"].clone(), report["completeness"].clone())
-    };
+    let key =
+        |report: &serde_json::Value| (report["findings"].clone(), report["completeness"].clone());
     // Waits for the report that a new scan makes, which has `findings` findings.
     let agrees = |findings: usize| {
         let out = project.run(&[&["scan"][..], &options].concat());
