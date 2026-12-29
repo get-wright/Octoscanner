@@ -302,8 +302,8 @@ impl<'a> LibraryCalls<'a> {
             _ => model.arguments_at(call, from).next().is_some(),
         };
         let flows = model.flows.iter().flatten();
-        // Only a user's entry is found by a full name, and only C writes through `buf + n`: in
-        // Python and Go `a + b` is a value made at the call, which nothing else holds.
+        // Only C writes through `buf + n`, and a call of C has no full name. In Python and Go
+        // `a + b` is a value made at the call, which nothing else holds.
         let is_made = |arg: &Rval| {
             self.cfg.full_name(call).is_some() && matches!(arg.kind, RvalKind::Binary(..))
         };

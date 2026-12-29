@@ -4027,7 +4027,8 @@ struct InterprocTransferCtx<'a> {
     poly_exceeded: &'a mut Vec<(FileId, ByteSpan)>,
     /// Variables whose whole value the caller observes when they are parameters.
     written_through: &'a mut BTreeSet<VarBase>,
-    /// Parameters whose value a library function replaced while it was still the caller's.
+    /// Parameters whose value a library function replaced while it was still the caller's. They
+    /// stay here for the rest of the function, also after they are bound anew.
     replaced_unmoved: &'a mut BTreeSet<VarBase>,
     summary: &'a mut FunctionSummary,
     local_td: &'a mut SummaryTraceData,
@@ -4153,8 +4154,8 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     /// Records what was written into what `var` got before an assignment binds it anew, if it is a
-    /// parameter: the caller sees that. A function that writes through `var` by assignments
-    /// (`*p = x`) replaces the value with them.
+    /// parameter: the caller sees that. Nothing is recorded in a function that also assigns through
+    /// `var` (`*p = x`), where what `var` got cannot be told from what was assigned.
     fn record_before_move(&mut self, var: SymbolId, env: &SymEnv) {
         let base = VarBase::Local(var);
         let Some(idx) = self.cfg.params.iter().position(|&param| param == var) else {

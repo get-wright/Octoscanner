@@ -112,8 +112,8 @@ impl LibraryModel {
                 _ => false,
             };
         }
-        // Only a user's entry is found by a full name. The shipped ones write in C, where no call
-        // has one, and where a write that is not followed gets no note.
+        // A call of C has no full name, and only there do shipped entries write arguments. A write
+        // that is not followed gets no note there.
         cfg.full_name(call).is_none() || self.names_keywords(call) && self.writes_are_followed(call)
     }
 

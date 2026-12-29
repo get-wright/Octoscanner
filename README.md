@@ -112,6 +112,8 @@ argument, not under which name: every part of it gets all that the source holds.
 - The call runs before what follows it: it is a statement, or what an assignment or `return` gets,
   and no `with` or `match` is around it. `err := json.Unmarshal(data, &v)` replaces.
   `if p.Set(&o, x) != nil`, `ok and repl(o, x)`, a comprehension, `go` and `defer` keep the taint.
+  Leave out `replace` for a coroutine or a generator, unless each call is awaited at once: it writes
+  when it is run, not when it is called.
 
 What an entry says about the arguments decides what else is assumed:
 
