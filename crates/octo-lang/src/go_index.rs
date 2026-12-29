@@ -2180,7 +2180,13 @@ pub fn build_go_program_model_from_summaries(
             ) {
                 ImportResolveResult::Local(target_dir) => {
                     let own = Arc::make_mut(&mut model.own_packages);
-                    own.names.insert(imp.path.clone());
+                    own.names.entry(imp.path.clone()).or_insert_with(|| {
+                        if target_dir.is_empty() {
+                            ".".into()
+                        } else {
+                            target_dir.clone()
+                        }
+                    });
                     match &imp.alias {
                         GoImportAlias::Default => {
                             let qual = pkg_names
@@ -2326,8 +2332,21 @@ pub fn build_go_program_model_from_summaries(
                 continue;
             };
 
-            let (raw_resolution, receiver_binds_self, diag) =
-                resolver.resolve_call(s, f, &env, &var_types, call, full_name);
+            // An override has no project targets. Keep the normal external-call
+            // diagnostics for effects the entry does not describe.
+            let (raw_resolution, receiver_binds_self, diag) = if call
+                .explained_by
+                .as_ref()
+                .is_some_and(|entry| entry.overrides(&model.own_packages, s.file_id))
+            {
+                (
+                    CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+                    false,
+                    None,
+                )
+            } else {
+                resolver.resolve_call(s, f, &env, &var_types, call, full_name)
+            };
 
             let own = &model.own_packages;
             let explained = call.explained_by.as_deref();

@@ -1078,6 +1078,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         vocabs: Arc::new(vocabs),
         strict_complete: config.scan.strict_complete,
         report_lost_taint: config.scan.report_lost_taint,
+        list_unused_vocab: config.scan.list_unused_vocab,
         jobs: config.scan.jobs,
         max_file_bytes: config.scan.max_file_bytes,
         max_syntax_depth: config.scan.max_syntax_depth,

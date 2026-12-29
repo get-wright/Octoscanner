@@ -1781,6 +1781,25 @@ fn resolve_file_calls_with_resolver(
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let inner = inner.remove(&site_key).map(|site| site.resolution);
+            if call
+                .explained_by
+                .as_ref()
+                .is_some_and(|entry| entry.overrides(&resolver.modules.own, s.file_id))
+            {
+                // As for an external call, keep the note if this entry only
+                // describes part of the call's effects.
+                let (resolution, self_args) =
+                    lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
+                out_sites.push((
+                    site_key,
+                    CallSiteMeta {
+                        caller: caller_fid,
+                        resolution,
+                        self_args,
+                    },
+                ));
+                continue;
+            }
             let mut resolved = resolve_call(&call_ctx, call, inner, resolver);
             let of_older = |var| older_classes.contains_key(&var);
             let of_older = call.receiver_var.is_some_and(of_older);

@@ -60,10 +60,10 @@ impl Receiver {
         }
     }
 
-    fn returned(name: &str, package: &str, mut factories: Vec<Box<str>>) -> Self {
-        if name.rsplit_once('.').map(|(p, _)| p) != Some(package)
-            && !factories.iter().any(|p| &**p == package)
-        {
+    fn returned(name: &str, package: &str, overrides: bool, mut factories: Vec<Box<str>>) -> Self {
+        // An override applies to this factory alone. Keep earlier dependencies, including
+        // factories in the method's own package, even if the method itself is overridden.
+        if !overrides && !factories.iter().any(|p| &**p == package) {
             factories.push(package.into());
         }
         Self {
@@ -352,7 +352,7 @@ fn result_type(
         let result = model
             .returns
             .as_deref()
-            .map(|name| Receiver::returned(name, package, ty.factories.clone()));
+            .map(|name| Receiver::returned(name, package, model.overrides(), ty.factories.clone()));
         let method = LibraryName::Method(Box::new(LibraryMethod {
             package: package.into(),
             name: method.into(),
@@ -370,7 +370,12 @@ fn constructed(vocab: &Vocab, package: &str, function: &str) -> Option<Receiver>
     if let Some(model) = vocab.in_package(package, function)
         && let Some(ty) = &model.returns
     {
-        return Some(Receiver::returned(ty, package, Vec::new()));
+        return Some(Receiver::returned(
+            ty,
+            package,
+            model.overrides(),
+            Vec::new(),
+        ));
     }
     let ty = format!("{package}.{function}");
     vocab.has_type(&ty).then(|| Receiver::new(ty))

@@ -961,7 +961,9 @@ impl Watch {
     /// Waits for a cycle whose findings and completeness equal the given cold scan.
     fn expect(&self, label: &str, cold: &Value) -> Value {
         let (_, json) = recv_json_matching(&self.stdout, Duration::from_secs(8), label, |v| {
-            v["findings"] == cold["findings"] && v["completeness"] == cold["completeness"]
+            v["findings"] == cold["findings"]
+                && v["completeness"] == cold["completeness"]
+                && v["vocab"] == cold["vocab"]
         });
         json
     }
@@ -1935,7 +1937,11 @@ fn watch_equals_a_scan_after_an_edit_changes_what_a_vocab_entry_describes() {
     let vocab = dir.path().join("vocab");
     for flags in [&[][..], &["--report-lost-taint"]] {
         fs::write(&app, described).unwrap();
-        let args = [flags, &["--vocab", vocab.to_str().unwrap()]].concat();
+        let args = [
+            flags,
+            &["--vocab", vocab.to_str().unwrap(), "--list-unused-vocab"],
+        ]
+        .concat();
         let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
         assert_eq!(finding_count(&first), 0, "{first}");
         for text in [other, described] {
@@ -1981,7 +1987,11 @@ fn watch_equals_a_scan_after_the_module_of_a_vocab_entry_comes_or_goes() {
         .iter()
         .flat_map(|module| [&[][..], &["--report-lost-taint"]].map(|flags| (module, flags)))
     {
-        let args = [flags, &["--vocab", vocab.to_str().unwrap()]].concat();
+        let args = [
+            flags,
+            &["--vocab", vocab.to_str().unwrap(), "--list-unused-vocab"],
+        ]
+        .concat();
         let (watch, first) = Watch::spawn(&rules, src, &args, &[]);
         assert_eq!(finding_count(&first), 0, "{first}");
         fs::write(module, "count = make()\n").unwrap();

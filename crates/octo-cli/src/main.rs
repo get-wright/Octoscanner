@@ -76,6 +76,9 @@ struct ScanArgs {
     /// (repeatable). `watch` reads them when it starts.
     #[arg(long = "vocab")]
     vocab: Vec<PathBuf>,
+    /// List unused user vocab entries with their file and line in the report.
+    #[arg(long)]
+    list_unused_vocab: bool,
     /// Target files or directories to scan (defaults to `.`).
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
@@ -172,6 +175,7 @@ fn build_scan_config(args: ScanArgs) -> (Vec<PathBuf>, ScanConfig) {
     let config = ScanConfig {
         paths: args.paths,
         vocab: args.vocab,
+        list_unused_vocab: args.list_unused_vocab,
         format: args.format,
         output: args.output,
         jobs: args.jobs.unwrap_or(default_jobs),

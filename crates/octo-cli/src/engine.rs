@@ -438,6 +438,7 @@ pub struct EngineConfig {
     pub strict_complete: bool,
     /// Run the lost-taint pass, as `strict_complete` also does.
     pub report_lost_taint: bool,
+    pub list_unused_vocab: bool,
     pub jobs: usize,
     pub max_file_bytes: u64,
     pub max_syntax_depth: u32,
@@ -471,6 +472,7 @@ impl Default for EngineConfig {
             vocabs: Arc::default(),
             strict_complete: false,
             report_lost_taint: false,
+            list_unused_vocab: false,
             jobs: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
             max_file_bytes: limits::MAX_FILE_BYTES,
             max_syntax_depth: limits::MAX_SYNTAX_DEPTH,
@@ -4472,6 +4474,27 @@ impl WorkspaceEngine {
         report
             .completeness
             .note_lost_taint_skipped(python_skipped || !self.lost_taint_skipped.is_empty());
+        let mut vocab_usage = crate::vocab_folders::VocabUsage::default();
+        vocab_usage.python(
+            &self.config.vocabs.python,
+            &self.program_model,
+            self.files
+                .values()
+                .filter_map(|file| file.py_summary.as_ref()),
+        );
+        vocab_usage.go(
+            &self.config.vocabs.go,
+            &self.go_program_model,
+            self.files
+                .values()
+                .filter_map(|file| file.go_summary.as_ref()),
+        );
+        if let Some(unused) = vocab_usage.unused() {
+            report.vocab = Some(octo_core::VocabReport::new(
+                unused,
+                self.config.list_unused_vocab,
+            ));
+        }
         let exit_code = classify_exit_code(&report, self.config.strict_complete);
 
         let (hits, misses, evictions) = self.artifacts.drain_stats();

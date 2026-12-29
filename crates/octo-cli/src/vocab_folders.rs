@@ -2,16 +2,135 @@
 //! describes library functions (ADR 0006).
 
 use crate::watch::{collect_yaml_files, is_yaml_file, sorted_entries};
-use octo_core::{LanguageId, Vocab};
+use octo_core::library::LibraryPackages;
+use octo_core::{CallSiteKey, LanguageId, ProgramModel, UnusedVocabEntry, Vocab};
 use octo_lang::vocab::{self, Author, Vocabs};
-use std::collections::BTreeMap;
+use octo_lang::{FileIndexSummary, GoFileIndexSummary};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Use the indexed calls, even for functions the solver can skip for every rule. This also
+/// works with two-pass scans where the original CFGs have already been dropped.
+#[derive(Default)]
+pub(crate) struct VocabUsage {
+    unused: Vec<UnusedVocabEntry>,
+    has_entries: bool,
+}
+
+impl VocabUsage {
+    pub fn python<'a>(
+        &mut self,
+        vocab: &Vocab,
+        model: &ProgramModel,
+        files: impl Iterator<Item = &'a FileIndexSummary>,
+    ) {
+        let calls = files.flat_map(|file| {
+            file.funcs.iter().flat_map(move |func| {
+                func.calls.iter().filter_map(move |call| {
+                    let key = CallSiteKey::new(file.file_id, func.callable, call.instr);
+                    Some((key, call.explained_by.as_deref()?))
+                })
+            })
+        });
+        self.collect(LanguageId::Python, vocab, model, calls);
+    }
+
+    pub fn go<'a>(
+        &mut self,
+        vocab: &Vocab,
+        model: &ProgramModel,
+        files: impl Iterator<Item = &'a GoFileIndexSummary>,
+    ) {
+        let calls = files
+            .filter(|file| file.build_eval.active)
+            .flat_map(|file| {
+                file.funcs.iter().flat_map(move |func| {
+                    func.calls.iter().filter_map(move |call| {
+                        let key = CallSiteKey::new(file.file_id, func.callable, call.instr);
+                        Some((key, call.explained_by.as_deref()?))
+                    })
+                })
+            });
+        self.collect(LanguageId::Go, vocab, model, calls);
+    }
+
+    fn collect<'a>(
+        &mut self,
+        language: LanguageId,
+        vocab: &Vocab,
+        model: &ProgramModel,
+        calls: impl Iterator<Item = (CallSiteKey, &'a LibraryPackages)>,
+    ) {
+        if vocab.user_entries().next().is_none() {
+            return;
+        }
+        self.has_entries = true;
+        let mut used = HashSet::new();
+        let mut shadowed = HashMap::new();
+        for (key, packages) in calls {
+            let Some(user) = packages.user.as_deref() else {
+                continue;
+            };
+            let source = packages.shadowed_by(&model.own_packages, key.file);
+            if let Some(path) = source {
+                // File IDs can depend on edit order in watch. Keep the same path as a cold scan.
+                let first = shadowed.entry(user).or_insert(path);
+                *first = (*first).min(path);
+            } else if model
+                .call_graph
+                .site(&key)
+                .is_none_or(|site| site.resolution.targets().is_empty())
+            {
+                used.insert(user);
+            }
+        }
+        let mut entries: Vec<_> = vocab.user_entries().collect();
+        entries.sort_by_key(|(package, name, _)| (*package, *name));
+        for (package, name, entry) in entries {
+            let source = shadowed.get(entry).copied().or_else(|| {
+                if entry.overrides {
+                    return None;
+                }
+                model.own_packages.named_source(package)
+            });
+            if let Some(path) = source {
+                eprintln!(
+                    "warning: {}: source in `{path}` takes precedence over the {language} vocab entry for `{package}.{name}`",
+                    entry.location
+                );
+            }
+            if used.contains(entry) {
+                continue;
+            }
+            self.unused.push(UnusedVocabEntry {
+                language: language.to_string(),
+                function: format!("{package}.{name}"),
+                file: entry.location.file.clone(),
+                line: entry.location.line,
+                shadowed_by: source.map(str::to_owned),
+            });
+        }
+    }
+
+    pub fn unused(mut self) -> Option<Vec<UnusedVocabEntry>> {
+        self.unused.sort_by(|a, b| {
+            (&a.language, &a.function, &a.file, a.line).cmp(&(
+                &b.language,
+                &b.function,
+                &b.file,
+                b.line,
+            ))
+        });
+        self.has_entries.then_some(self.unused)
+    }
+}
 
 /// The shipped entries, and those of the files in `folders` in place of the shipped ones for the
 /// same functions.
 pub(crate) fn read_vocab_folders(folders: &[PathBuf]) -> Result<Vocabs, String> {
     // By canonical path and language, so a file that is reached twice is read once.
+    let folders = folders.iter().collect::<BTreeSet<_>>();
     let mut files: BTreeMap<(PathBuf, LanguageId), PathBuf> = BTreeMap::new();
     for folder in folders {
         for (of_file, path) in vocab_files(folder)? {

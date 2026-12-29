@@ -225,9 +225,7 @@ impl<'a> LibraryCalls<'a> {
         let model = self.vocab.of_full_name(self.cfg, call)?;
         // Source in the scan wins over an entry: that of its package, and what the call may go to.
         let own = &self.model.own_packages;
-        let is_own = self
-            .cfg
-            .library_packages(call)
+        let is_own = Vocab::required_packages(self.cfg, call, model)
             .any(|p| own.holds(p, self.cfg.file))
             || self.may_go_to_project(instr);
         (!is_own).then_some(model)
