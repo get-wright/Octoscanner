@@ -452,6 +452,29 @@ fn other_files_in_a_vocab_folder_are_ignored() {
     assert_eq!(out.status.code(), Some(0), "{errors}");
 }
 
+/// Python code names the object in the definition of a method, but a call does not pass it. In Go,
+/// `self` is a name like any other.
+#[test]
+fn the_parameters_of_a_python_method_leave_out_self() {
+    for name in ["self", "cls"] {
+        let entry = models(&format!(
+            "  - {{package: p, type: T, function: f, parameters: [{name}, x], flows: [{{from: x, to: receiver}}]}}\n"
+        ));
+        let message = format!("3:53: leave out `{name}`: a call passes only what comes after it");
+        assert_refused(&[("vocab/python/a.yaml", &entry)], &["vocab"], &message);
+    }
+    let function =
+        "  - {package: p, function: f, parameters: [self, x], flows: [{from: x, to: self}]}\n";
+    let method = "  - {package: p, type: T, function: f, parameters: [self, x], flows: [{from: x, to: receiver}]}\n";
+    let project = Project::new();
+    project.write("src/a.py", "sink(1)\n");
+    project.write("vocab/python/a.yaml", &models(function));
+    project.write("vocab/go/a.yaml", &models(method));
+    let out = project.run(&["scan", "--rules", "rules.yaml", "--vocab", "vocab", "src"]);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{errors}");
+}
+
 /// Like a rule file, a vocab file that cannot be read is an error, not one to leave out.
 #[cfg(unix)]
 #[test]
@@ -3544,6 +3567,7 @@ fn a_method_entry_writes_arguments_as_a_function_does() {
   - {package: customlib, type: Box, function: Load, flows: [{from: receiver, to: arg0}]}
   - {package: customlib, type: Box, function: Fill, parameters: [out, value], flows: [{from: value, to: out}]}
   - {package: customlib, type: Box, function: Reset, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: customlib, type: Box, function: Dump, flows: [{from: receiver, to: arg0, write: replace}]}
 ";
     let text = "from customlib import Box
 
@@ -3573,6 +3597,12 @@ def replaces(ok):
     r = src()
     box.Reset(r, \"x\")
     sink(r)
+    t = src()
+    box.Dump(t)
+    sink(t)
+    box.Put(src())
+    box.Dump(t)
+    sink(t)  # found
     s = src()
     if ok and box.Reset(s, \"x\"):
         return
@@ -3583,6 +3613,7 @@ def replaces(ok):
   - {package: customlib, type: Box, function: Load, flows: [{from: receiver, to: arg0}]}
   - {package: customlib, type: Box, function: Fill, flows: [{from: arg1, to: arg0}]}
   - {package: customlib, type: Box, function: Reset, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: customlib, type: Box, function: Dump, flows: [{from: receiver, to: arg0, write: replace}]}
 ";
     let text = "package app
 import lib \"customlib\"
@@ -3604,6 +3635,13 @@ func writes() {
 \ta := src()
 \tbox.Reset(&a, \"x\")
 \tsink(a)
+\tfull := &lib.Box{}
+\td := src()
+\tfull.Dump(&d)
+\tsink(d)
+\tfull.Put(src())
+\tfull.Dump(&d)
+\tsink(d) // found
 }
 func replaces(ok bool, box *lib.Box) {
 \ts := src()

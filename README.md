@@ -193,7 +193,7 @@ is passed on. A rule can still use a length as its sink.
 ### Methods and returned types
 
 Use `type` to name the class or Go type that owns a method. The object the method is called on is
-its `receiver`. The first argument after it is `arg0`.
+its `receiver`. The first argument after it is `arg0`, so leave `self` out of `parameters`.
 
 ```yaml
 # vocab/python/customlib.yaml

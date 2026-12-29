@@ -237,7 +237,7 @@ impl Reader<'_> {
         }
         let package = package.map(|node| self.package_name(node)).transpose()?;
         let arguments = arguments.map(|node| self.arguments(node));
-        let parameters = parameters.map(|node| self.parameters(node));
+        let parameters = parameters.map(|node| self.parameters(node, of_type.is_some()));
         let parameters = parameters.transpose()?.unwrap_or_default();
         let fills = fills_at.map(|node| self.fills(node, &parameters));
         let returns = returns.map(|node| self.returned_type(node, package));
@@ -334,7 +334,12 @@ impl Reader<'_> {
     }
 
     /// The `parameters` of an entry: their names, in their order.
-    fn parameters(&self, node: &MarkedYaml<'_>) -> Result<Vec<String>, VocabError> {
+    fn parameters(
+        &self,
+        node: &MarkedYaml<'_>,
+        is_method: bool,
+    ) -> Result<Vec<String>, VocabError> {
+        let is_python = self.author == Author::User(LanguageId::Python);
         let mut names: Vec<String> = Vec::new();
         for item in self.list(node)? {
             let name = as_str(item)
@@ -342,6 +347,11 @@ impl Reader<'_> {
                 .ok_or_else(|| self.error(item, "expected the name of a parameter"))?;
             if place(name).is_some() {
                 let message = format!("`{name}` is a place, not the name of a parameter");
+                return Err(self.error(item, message));
+            }
+            // A call does not pass it, so every name after it would stand for the wrong argument.
+            if is_python && is_method && names.is_empty() && matches!(name, "self" | "cls") {
+                let message = format!("leave out `{name}`: a call passes only what comes after it");
                 return Err(self.error(item, message));
             }
             if names.iter().any(|other| other == name) {

@@ -143,8 +143,9 @@ impl LibraryModel {
     }
 
     /// Whether every write that the flows say happens at `call`, into an argument or the
-    /// receiver, lands in a variable or a part of one, or in a literal, which holds nothing. A deferred call of Go passes temporaries. A
-    /// write to what is unpacked lands in the list, not in what it holds.
+    /// receiver, lands in a variable or a part of one, or in a literal, which holds nothing. A
+    /// deferred call of Go passes temporaries. A write to what is unpacked lands in the list, not
+    /// in what it holds.
     fn writes_are_followed(&self, call: &CallInstr) -> bool {
         let flows = self.flows.iter().flatten();
         let mut written = flows.flat_map(|flow| self.arguments_at(call, flow.to));

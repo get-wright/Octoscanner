@@ -344,9 +344,12 @@ impl<'a> LibraryCalls<'a> {
             }
         }
         // Where no source is surely passed, as `vs...` that may be empty, nothing may be written.
-        let is_passed = |from: Place| {
-            let mut inputs = model.arguments_at(call, from);
-            inputs.any(|input| is_surely_at(call, model, input, from))
+        let is_passed = |from: Place| match from {
+            Place::Receiver => call.receiver.is_some(),
+            _ => {
+                let mut inputs = model.arguments_at(call, from);
+                inputs.any(|input| is_surely_at(call, model, input, from))
+            }
         };
         for (from, buffer) in &mut written {
             buffer.replaced &= from.iter().any(|&from| is_passed(from));
