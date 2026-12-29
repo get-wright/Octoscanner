@@ -2622,6 +2622,10 @@ def two(x, xs, kw):
     join(*xs, x)  # explained
     join(x, **kw)  # explained
     run(a=x)  # explained
+    join(x, sep=xs)  # explained
+    fill(x, value=src())  # explained
+    fill(value=xs, target=x)  # explained
+    fill(value=src(), target=x)  # noted
     fill(*xs)  # noted
     fill(x, *xs)  # noted
     fill(x, **kw)  # noted

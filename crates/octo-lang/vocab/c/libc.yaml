@@ -47,8 +47,8 @@
 # `only_reads: true`, is complete, as the shipped ones are: the function writes the arguments that
 # its flows name and no other, and it calls none of them. Any other entry of a user is about the
 # result: what the function writes into its arguments is still guessed. A call of a complete entry
-# keeps its note if a write that the flows say cannot be followed, or if `parameters` does not name
-# one of its keywords. `only_reads` beside a flow into an argument is a mistake.
+# keeps its note if a write that the flows say cannot be followed, or if its `parameters` leave out
+# one of the keywords. `only_reads` beside a flow into an argument is a mistake.
 #
 # An entry with a `type` describes a method:
 #

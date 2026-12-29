@@ -118,11 +118,12 @@ impl LibraryModel {
     }
 
     /// Whether `parameters` names every keyword of `call`. Another one may be a parameter that
-    /// the entry is wrong about.
+    /// the entry is wrong about. Without `parameters`, a keyword counts wherever it may be.
     fn names_keywords(&self, call: &CallInstr) -> bool {
         let mut names = call.kwargs.iter().map(|(name, _)| name.as_str());
         let is_marker = |name| name == PACK_MARKER || name == UNPACKED_ARGS_MARKER;
-        names.all(|name| is_marker(name) || self.position_of(name).is_some())
+        self.parameters.is_empty()
+            || names.all(|name| is_marker(name) || self.position_of(name).is_some())
     }
 
     /// Whether every write that the flows say happens at `call` lands in a variable or a part of

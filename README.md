@@ -117,10 +117,10 @@ What an entry says about the arguments decides what else is assumed:
 
 - **No flow into an argument and no `only_reads`:** the entry is about the result. What the function
   writes into its arguments is still guessed, and the call keeps the note that it could not be
-  resolved unless at most one value written as an argument is not a literal. With two, as in `apply(callback, data)`,
-  `join(base, name)` or `fill([out, data])`, `--strict-complete` ends with exit code 3. In Go the
-  note also stays for a call as the only argument (`Count(load())`), for `xs...` and for a deferred
-  call.
+  resolved unless at most one value written as an argument is not a literal. With two, as in
+  `apply(callback, data)`, `join(base, name)` or `fill([out, data])`, `--strict-complete` ends with
+  exit code 3. In Go the note also stays for a call as the only argument (`Count(load())`), for
+  `xs...` and for a deferred call.
 - **A flow into an argument, or `only_reads: true`:** the entry is complete. The function writes the
   arguments that the flows name and no other (none with `only_reads: true`), and it calls none of
   them. The call has no note, whatever is passed, as long as what it writes is followed (below).
@@ -141,8 +141,9 @@ For a function that changes nothing:
 A write is followed into a variable or a part of one. It is not followed into a value made at the
 call (`fill([a, b], x)`, `fill(a or b, x)`, `Decode(&T{Out: &o})`), into what a call returns
 (`Fill(any(&o), x)`, `fill(x.get(), y)`), into what `*xs`, `**kw` or `xs...` hold, or from a
-deferred call. There the call keeps its note, also with a complete entry. So does a call of a
-complete entry with a keyword that `parameters` does not name.
+deferred call. There the call keeps its note, also with a complete entry. So does a call with a
+keyword that the `parameters` of its entry leave out. In an entry without `parameters`, each keyword
+may be the argument that is written: `fill(value=load(), target=x)` keeps the note, too.
 
 Two gaps have no note:
 
