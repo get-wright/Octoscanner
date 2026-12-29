@@ -163,7 +163,7 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             models("  - {package: p, function: f, flows: [], sanitizer: true}\n"),
-            "3:42: unknown key `sanitizer`: the keys are `package`, `function`, `flows`, `only_reads`",
+            "3:42: unknown key `sanitizer`: the keys are `package`, `function`, `flows`, `only_reads`, `parameters`",
         ),
         (
             models("  - {package: p, function: f}\n"),
@@ -190,6 +190,36 @@ fn a_mistake_in_a_file_ends_the_scan() {
                 "  - {package: p, function: f, only_reads: true, flows: [{from: arg0, to: arg1}]}\n",
             ),
             "3:43: `only_reads` says that no argument is written, and `flows` writes one",
+        ),
+        (
+            models(
+                "  - {package: p, function: f, parameters: [a, b], flows: [{from: c, to: a}]}\n",
+            ),
+            "3:66: unknown place `c`: a place is `argN`, `argN..`, `result` or one of `a`, `b`",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: a, flows: []}\n"),
+            "3:43: expected a list",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [a, a], flows: []}\n"),
+            "3:47: the parameter `a` is named twice",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [a.b], flows: []}\n"),
+            "3:44: expected the name of a parameter",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [result], flows: []}\n"),
+            "3:44: `result` is a place, not the name of a parameter",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [receiver], flows: []}\n"),
+            "3:44: `receiver` is a place, not the name of a parameter",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [a, arg3], flows: []}\n"),
+            "3:47: `arg3` is a place, not the name of a parameter",
         ),
         (
             models("  - {package: p, function: f, flows: unknown}\n"),
@@ -1546,4 +1576,150 @@ func main() {
 }
 ";
     assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+#[test]
+fn a_parameter_name_stands_for_its_position_also_for_keywords() {
+    let entries = "  - package: customlib
+    function: fill
+    parameters: [target, value]
+    flows: [{from: value, to: target}]
+";
+    let main = "from customlib import fill
+
+def positional():
+    a = []
+    fill(a, src())
+    sink(a)  # found
+
+def keyword_value():
+    b = []
+    fill(b, value=src())
+    sink(b)  # found
+
+def keywords():
+    v = []
+    c = []
+    fill(value=src(), target=c)
+    sink(c)  # found
+    fill(value=v, target=c)
+    sink(v)
+
+def another_keyword():
+    d = []
+    e = []
+    fill(d, \"x\", mode=src(), log=e)
+    sink(d)
+    sink(e)
+
+def keyword_target():
+    f = []
+    g = []
+    fill(value=src(), other=g)
+    fill(target=f, value=\"x\")
+    sink(f)
+    sink(g)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+/// Without `parameters`, a keyword argument may be at every position that is not written.
+#[test]
+fn a_keyword_argument_without_parameters_may_be_any_that_is_not_written() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "from customlib import fill
+
+def keyword_value():
+    b = []
+    fill(b, value=src())
+    sink(b)  # found
+
+def keywords():
+    c = []
+    v = []
+    fill(value=src(), target=c)
+    sink(c)  # found
+    fill(value=v, target=src())
+    sink(v)  # found
+
+def positional():
+    d = []
+    e = []
+    fill(d, \"x\", log=e)
+    sink(d)
+    sink(e)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+#[test]
+fn what_is_unpacked_may_be_any_argument() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, function: third, flows: [{from: arg2, to: arg0}]}
+";
+    let main = "from customlib import fill, third
+
+def star():
+    a = []
+    vals = [src()]
+    fill(a, *vals)
+    sink(a)  # found
+
+def stars():
+    b = []
+    kw = {\"value\": src()}
+    fill(b, **kw)
+    sink(b)  # found
+
+def later():
+    c = []
+    vals = [src()]
+    third(c, *vals)
+    sink(c)  # found
+
+def clean():
+    d = []
+    vals = [\"x\"]
+    third(d, *vals)
+    sink(d)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+    let entries = "  - {package: p, function: Third, flows: [{from: arg2, to: arg0}]}\n";
+    let main = "package app
+import \"p\"
+func pack() {
+\tvar o string
+\tvals := []string{src()}
+\tp.Third(&o, vals...)
+\tsink(o) // found
+}
+func lone(two func() (*string, string)) {
+\tvar o string
+\tp.Third(two())
+\tsink(o)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// Several flows into one argument all count, and one that does not replace keeps what was there.
+#[test]
+fn flows_into_one_argument_count_together() {
+    let entries = "  - package: customlib
+    function: two
+    flows: [{from: arg1, to: arg0, write: replace}, {from: arg2, to: arg0, write: replace}]
+";
+    let main = "from customlib import two
+
+def first():
+    a = []
+    two(a, src(), \"x\")
+    sink(a)  # found
+
+def second():
+    b = []
+    two(b, \"x\", src())
+    sink(b)  # found
+";
+    assert_found("python", entries, &[("a.py", main)]);
 }

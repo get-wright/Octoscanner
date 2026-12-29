@@ -37,6 +37,7 @@ models:
             flow(Place::ArgsFrom(0), Place::Result, Write::Part),
         ]),
         fills: Vec::new(),
+        parameters: Vec::new(),
         is_about_result: false,
     };
     assert_eq!(entries.function("std::sprintf"), Some(&sprintf));

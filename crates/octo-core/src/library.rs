@@ -75,6 +75,9 @@ pub struct LibraryModel {
     /// does is not said: that is guessed as for any other call.
     pub flows: Option<Vec<Flow>>,
     pub fills: Vec<Fill>,
+    /// The names of the parameters in their order, if the entry gives them: a keyword argument is
+    /// then at the position of its name.
+    pub parameters: Vec<String>,
     /// Nothing is said of what the function does with its arguments beside the result, which is
     /// guessed as without the entry: so for an entry of a user that writes no argument.
     pub is_about_result: bool,

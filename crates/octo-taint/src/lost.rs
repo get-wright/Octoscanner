@@ -985,22 +985,26 @@ impl Function<'_> {
                             args: &args,
                             kwargs: &kwargs,
                         };
-                        let given_at = |place| values.at(place).fold(0, |acc, &o| acc | o);
+                        let given_at =
+                            |model, place| values.at(model, place).fold(0, |acc, &o| acc | o);
                         if let Some(model) = model {
                             if let Some(lval) = filled_receiver(model, call) {
                                 let flows = model.flows_to(Place::Receiver);
-                                let stored = flows.fold(0, |acc, flow| acc | given_at(flow.from));
+                                let stored =
+                                    flows.fold(0, |acc, flow| acc | given_at(model, flow.from));
                                 self.store(instr, lval.base, stored, env);
                             }
                             let written = self.library.written_arguments(instr.id, model, call);
                             for (from, buffer) in written {
-                                self.fill(instr, &buffer, given_at(from), env);
+                                let given = from.iter();
+                                let given = given.fold(0, |acc, &from| acc | given_at(model, from));
+                                self.fill(instr, &buffer, given, env);
                             }
                         }
                         match (result_model, &call.callee) {
                             (Some(model), _) => model
                                 .flows_to(Place::Result)
-                                .fold(result, |acc, flow| acc | given_at(flow.from)),
+                                .fold(result, |acc, flow| acc | given_at(model, flow.from)),
                             (None, CallTarget::Dynamic(callee)) => {
                                 result | inputs | self.eval(callee, env)
                             }

@@ -202,6 +202,7 @@ impl Reader<'_> {
             "flows",
             "fills",
             "only_reads",
+            "parameters",
         ];
         let values = self.mapping(node, keys)?;
         for (key, value) in keys.into_iter().zip(values) {
@@ -223,6 +224,7 @@ impl Reader<'_> {
             flows_at,
             fills_at,
             only_reads,
+            parameters,
         ] = values;
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
         let flows_at = flows_at.ok_or_else(|| self.missing(node, "flows"))?;
@@ -231,11 +233,14 @@ impl Reader<'_> {
             return Err(self.missing(node, "package"));
         }
         let arguments = arguments.map(|node| self.arguments(node));
-        let fills = fills_at.map(|node| self.fills(node));
+        let parameters = parameters.map(|node| self.parameters(node));
+        let parameters = parameters.transpose()?.unwrap_or_default();
+        let fills = fills_at.map(|node| self.fills(node, &parameters));
         let mut model = LibraryModel {
             arguments: arguments.transpose()?.unwrap_or_default(),
-            flows: self.flows(flows_at)?,
+            flows: self.flows(flows_at, &parameters)?,
             fills: fills.transpose()?.unwrap_or_default(),
+            parameters,
             is_about_result: false,
         };
         if let Some(node) = only_reads {
@@ -278,13 +283,32 @@ impl Reader<'_> {
         let name = as_str(node)
             .filter(|name| !name.is_empty())
             .ok_or_else(|| self.error(node, "expected the name of a function"))?;
-        let is_part = |part: char| part.is_alphanumeric() || part == '_';
-        if !name.chars().all(is_part) || name.starts_with(|first: char| first.is_ascii_digit()) {
+        if !is_identifier(name) {
             let message = "`function` is a name of letters, digits and `_`, without a package \
                            or a type";
             return Err(self.error(node, message));
         }
         Ok(name)
+    }
+
+    /// The `parameters` of an entry: their names, in their order.
+    fn parameters(&self, node: &MarkedYaml<'_>) -> Result<Vec<String>, VocabError> {
+        let mut names: Vec<String> = Vec::new();
+        for item in self.list(node)? {
+            let name = as_str(item)
+                .filter(|name| is_identifier(name))
+                .ok_or_else(|| self.error(item, "expected the name of a parameter"))?;
+            if place(name).is_some() {
+                let message = format!("`{name}` is a place, not the name of a parameter");
+                return Err(self.error(item, message));
+            }
+            if names.iter().any(|other| other == name) {
+                let message = format!("the parameter `{name}` is named twice");
+                return Err(self.error(item, message));
+            }
+            names.push(name.to_string());
+        }
+        Ok(names)
     }
 
     /// The `package` of an entry: what an import names, not where it is fetched from.
@@ -386,10 +410,14 @@ impl Reader<'_> {
     }
 
     /// The flows, or nothing for `unknown`.
-    fn flows(&self, node: &MarkedYaml<'_>) -> Result<Option<Vec<Flow>>, VocabError> {
+    fn flows(
+        &self,
+        node: &MarkedYaml<'_>,
+        parameters: &[String],
+    ) -> Result<Option<Vec<Flow>>, VocabError> {
         match &node.data {
             YamlData::Sequence(items) => {
-                let flows = items.iter().map(|item| self.flow(item));
+                let flows = items.iter().map(|item| self.flow(item, parameters));
                 flows.collect::<Result<_, _>>().map(Some)
             }
             _ if as_str(node) == Some("unknown") && !self.is_user() => Ok(None),
@@ -401,13 +429,13 @@ impl Reader<'_> {
         }
     }
 
-    fn flow(&self, node: &MarkedYaml<'_>) -> Result<Flow, VocabError> {
+    fn flow(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Flow, VocabError> {
         let [from, to, write_at] = self.mapping(node, ["from", "to", "write"])?;
         let from = from.ok_or_else(|| self.missing(node, "from"))?;
         let to = to.ok_or_else(|| self.missing(node, "to"))?;
         let flow = Flow {
-            from: self.place(from)?,
-            to: self.place(to)?,
+            from: self.place(from, parameters)?,
+            to: self.place(to, parameters)?,
             write: self.write(write_at)?,
         };
         if flow.from == Place::Result {
@@ -420,16 +448,19 @@ impl Reader<'_> {
         Ok(flow)
     }
 
-    fn fills(&self, node: &MarkedYaml<'_>) -> Result<Vec<Fill>, VocabError> {
+    fn fills(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Vec<Fill>, VocabError> {
         let items = self.list(node)?;
-        items.iter().map(|item| self.fill(item)).collect()
+        items
+            .iter()
+            .map(|item| self.fill(item, parameters))
+            .collect()
     }
 
-    fn fill(&self, node: &MarkedYaml<'_>) -> Result<Fill, VocabError> {
+    fn fill(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Fill, VocabError> {
         let [to, write] = self.mapping(node, ["to", "write"])?;
         let to = to.ok_or_else(|| self.missing(node, "to"))?;
         let filled = Fill {
-            to: self.place(to)?,
+            to: self.place(to, parameters)?,
             write: self.write(write)?,
         };
         if !matches!(filled.to, Place::Arg(_) | Place::ArgsFrom(_)) {
@@ -438,15 +469,24 @@ impl Reader<'_> {
         Ok(filled)
     }
 
-    fn place(&self, node: &MarkedYaml<'_>) -> Result<Place, VocabError> {
+    /// A place, which may be written as the name of one of `parameters`.
+    fn place(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Place, VocabError> {
         let written = as_str(node).unwrap_or_default();
+        let named = parameters.iter().position(|name| name == written);
         // A user describes no methods yet, so no place of theirs is a receiver.
         let known = place(written).filter(|&place| !self.is_user() || place != Place::Receiver);
-        known.ok_or_else(|| {
+        known.or(named.map(Place::Arg)).ok_or_else(|| {
             let written = self.index.slice_span(node.span).unwrap_or_default();
             let receiver = if self.is_user() { "" } else { "`receiver`, " };
+            let names = parameters.iter().map(|name| format!("`{name}`"));
+            let names = names.collect::<Vec<_>>().join(", ");
+            let ends = match parameters {
+                [] => "or `result`".to_string(),
+                _ => format!("`result` or one of {names}"),
+            };
+            let comma = if parameters.is_empty() { " " } else { ", " };
             let message = format!(
-                "unknown place `{written}`: a place is {receiver}`argN`, `argN..` or `result`"
+                "unknown place `{written}`: a place is {receiver}`argN`, `argN..`{comma}{ends}"
             );
             self.error(node, message)
         })
@@ -463,6 +503,14 @@ impl Reader<'_> {
             _ => Err(self.error(node, "`write` must be `part`, `replace` or `append`")),
         }
     }
+}
+
+/// Whether `name` is one of letters, digits and `_` that does not start with a digit.
+fn is_identifier(name: &str) -> bool {
+    let is_part = |part: char| part.is_alphanumeric() || part == '_';
+    !name.is_empty()
+        && name.chars().all(is_part)
+        && !name.starts_with(|first: char| first.is_ascii_digit())
 }
 
 /// `receiver`, `argN`, `argN..` or `result`.

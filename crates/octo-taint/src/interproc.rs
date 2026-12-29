@@ -4074,7 +4074,7 @@ impl<'a> InterprocTransferCtx<'a> {
         env: &mut SymEnv,
     ) {
         for (from, buffer) in self.library.written_arguments(instr, model, call) {
-            let given = self.joined(values.at(from));
+            let given = self.joined(from.iter().flat_map(|&from| values.at(model, from)));
             self.fill_buffer(&buffer, given, env);
         }
     }
@@ -4091,7 +4091,7 @@ impl<'a> InterprocTransferCtx<'a> {
     fn result_of(&mut self, model: &LibraryModel, values: &CallValues<'_, SymShape>) -> SymShape {
         let mut result = SymShape::bot();
         for flow in model.flows_to(Place::Result) {
-            for value in values.at(flow.from) {
+            for value in values.at(model, flow.from) {
                 if flow.write == Write::Append {
                     let element = value.clone();
                     let list = element.into_list(self.max_shape_depth, self.depth_exceeded);
@@ -5272,8 +5272,10 @@ impl<'a> InterprocTransferCtx<'a> {
                     && !model.is_about_result
                 {
                     let mut given = arg_shapes;
+                    // With `*xs`, `**kw` or `xs...`, a value may be at another position.
+                    let is_as_written = !call.unpacks_arguments() && call.packs() == 0;
                     for (position, value) in given.iter_mut().enumerate() {
-                        if !model.writes_from(position) {
+                        if is_as_written && !model.writes_from(position) {
                             *value = SymShape::bot();
                         }
                     }
@@ -5305,7 +5307,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     && let Some(recv_lval) = filled_receiver(model, call)
                 {
                     let flows = model.flows_to(Place::Receiver);
-                    let stored = self.joined(flows.flat_map(|flow| values.at(flow.from)));
+                    let stored = self.joined(flows.flat_map(|flow| values.at(model, flow.from)));
                     if !stored.is_empty() {
                         env.update(recv_lval.base, |value| {
                             if recv_lval.offsets.is_empty() {

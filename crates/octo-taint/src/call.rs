@@ -304,30 +304,48 @@ impl<'a> LibraryCalls<'a> {
     }
 
     /// The buffers that `model` says `call` writes its other arguments into (`strcpy(dst, src)`),
-    /// under each name that they have, and each with where the data comes from. A write of
-    /// arguments that the call does not pass is none.
+    /// under each name that they have. Each is there once, with all the places that its data comes
+    /// from. A write of arguments that the call does not pass is none.
     pub(crate) fn written_arguments(
         &self,
         instr: IlNodeId,
         model: &LibraryModel,
         call: &CallInstr,
-    ) -> Vec<(Place, WrittenBuffer)> {
+    ) -> Vec<(Vec<Place>, WrittenBuffer)> {
+        let parameters = &model.parameters;
         let passes = |from: Place| match from {
             Place::Receiver => call.receiver.is_some(),
-            _ => !from.args(&call.args).is_empty(),
+            _ => arguments_at(call, parameters, from).next().is_some(),
         };
-        let mut written = Vec::new();
-        for flow in model.flows.iter().flatten() {
-            if !passes(flow.from) {
-                continue;
-            }
-            for arg in flow.to.args(&call.args) {
-                let Some(buffer) = self.written_buffer(instr, flow.write, arg) else {
+        let flows = model.flows.iter().flatten();
+        let mut written: Vec<(Vec<Place>, WrittenBuffer)> = Vec::new();
+        for flow in flows.filter(|flow| passes(flow.from)) {
+            for input in arguments_at(call, parameters, flow.to) {
+                let Some(arg) = input.rval(call) else {
                     continue;
                 };
-                let WrittenBuffer { lval, replaced } = buffer;
-                let names = with_second_names(lval, self.cfg.second_names.get(&instr));
-                written.extend(names.map(|lval| (flow.from, WrittenBuffer { lval, replaced })));
+                // What only may be written keeps what it held.
+                let write = match is_surely_at(call, parameters, input, flow.to) {
+                    true => flow.write,
+                    false => Write::Part,
+                };
+                let Some(buffer) = self.written_buffer(instr, write, arg) else {
+                    continue;
+                };
+                let names = with_second_names(buffer.lval, self.cfg.second_names.get(&instr));
+                for (number, lval) in names.enumerate() {
+                    // The other names of the object keep what they held.
+                    let replaced = buffer.replaced && number == 0;
+                    let is_same =
+                        |other: &Lval| other.base == lval.base && other.offsets == lval.offsets;
+                    match written.iter_mut().find(|(_, other)| is_same(&other.lval)) {
+                        Some((from, other)) => {
+                            from.push(flow.from);
+                            other.replaced &= replaced;
+                        }
+                        None => written.push((vec![flow.from], WrittenBuffer { lval, replaced })),
+                    }
+                }
             }
         }
         written
@@ -350,6 +368,56 @@ impl<'a> LibraryCalls<'a> {
             filled.filter_map(move |arg| self.written_buffer(instr, fill.write, arg))
         })
     }
+}
+
+/// The arguments of `call` that may be the one at `place`, of a function with these `parameters`.
+fn arguments_at<'a>(
+    call: &'a CallInstr,
+    parameters: &'a [String],
+    place: Place,
+) -> impl Iterator<Item = Input> + 'a {
+    let first = match place {
+        Place::Arg(position) | Place::ArgsFrom(position) => Some(position),
+        Place::Receiver | Place::Result => None,
+    };
+    first.into_iter().flat_map(move |first| {
+        // With `*xs` or `**kw`, any argument may be at any position.
+        let unpacks = call.unpacks_arguments();
+        let is_written = first < call.args.len();
+        // `xs...` at the end also holds the positions after it.
+        let packed = (!is_written && call.packs() > 0).then(|| call.args.len().wrapping_sub(1));
+        let args = (0..call.args.len())
+            .filter(move |&at| unpacks || place.has_arg(at) || packed == Some(at));
+        let keywords = (0..call.kwargs.len()).filter(move |&at| {
+            unpacks
+                || match parameter_position(parameters, &call.kwargs[at].0) {
+                    Some(position) => place.has_arg(position),
+                    // A keyword of another name may be at any position that has no name and is
+                    // not written. Without `parameters`, no position has a name.
+                    None => {
+                        matches!(place, Place::ArgsFrom(_))
+                            || (!is_written && first >= parameters.len())
+                    }
+                }
+        });
+        args.map(Input::Arg).chain(keywords.map(Input::Kwarg))
+    })
+}
+
+/// Whether the argument `input` of `call` is the one at `place`, and not only may be.
+fn is_surely_at(call: &CallInstr, parameters: &[String], input: Input, place: Place) -> bool {
+    let position = match input {
+        // `xs...` stands for several arguments, and none of them is `xs`.
+        Input::Arg(at) if call.packs() > 0 && at + 1 == call.args.len() => None,
+        Input::Arg(at) => Some(at),
+        Input::Kwarg(at) => parameter_position(parameters, &call.kwargs[at].0),
+        Input::Receiver => None,
+    };
+    !call.unpacks_arguments() && position.is_some_and(|position| place.has_arg(position))
+}
+
+fn parameter_position(parameters: &[String], name: &str) -> Option<usize> {
+    parameters.iter().position(|parameter| parameter == name)
 }
 
 /// The name of the function or method that `call` names.
@@ -380,34 +448,21 @@ pub(crate) struct CallValues<'a, T> {
 }
 
 impl<'a, T> CallValues<'a, T> {
-    /// The values that may be passed at `place`.
-    pub(crate) fn at(&self, place: Place) -> impl Iterator<Item = &'a T> + use<'a, T> {
+    /// The values that may be passed at `place` of the function that `model` describes.
+    pub(crate) fn at<'s>(
+        &'s self,
+        model: &'s LibraryModel,
+        place: Place,
+    ) -> impl Iterator<Item = &'a T> + 's {
         let receiver = self.receiver.filter(|_| place == Place::Receiver);
-        let (args, keywords) = self.arguments_at(place);
-        receiver.into_iter().chain(args).chain(keywords)
-    }
-
-    /// The arguments and keyword arguments that may be passed at `place`.
-    fn arguments_at(&self, place: Place) -> (&'a [T], &'a [T]) {
-        let first = match place {
-            Place::Arg(position) | Place::ArgsFrom(position) => position,
-            Place::Receiver | Place::Result => return (&[], &[]),
-        };
-        // With `*xs` or `**kw`, any argument may be at any position.
-        if self.call.unpacks_arguments() {
-            return (self.args, self.kwargs);
-        }
-        let is_written = first < self.args.len();
-        let args = if !is_written && self.call.packs() > 0 {
-            // `xs...` at the end also holds the positions after it.
-            &self.args[self.args.len().saturating_sub(1)..]
-        } else {
-            place.args(self.args)
-        };
-        // A keyword argument has no position: it may be at any that is not written.
-        let may_be_keyword = !is_written || matches!(place, Place::ArgsFrom(_));
-        let keywords = if may_be_keyword { self.kwargs } else { &[] };
-        (args, keywords)
+        let (args, kwargs) = (self.args, self.kwargs);
+        let inputs = arguments_at(self.call, &model.parameters, place);
+        let passed = inputs.filter_map(move |input| match input {
+            Input::Receiver => None,
+            Input::Arg(at) => args.get(at),
+            Input::Kwarg(at) => kwargs.get(at),
+        });
+        receiver.into_iter().chain(passed)
     }
 }
 
