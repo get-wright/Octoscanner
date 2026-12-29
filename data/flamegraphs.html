@@ -89,7 +89,7 @@ const both = {name: 'Both tools', kids: trees.map(t => build(t)), depth: 0};
 both.kids.forEach(k => { k.parent = both; deeper(k); });
 both.total = both.kids.reduce((s, k) => s + k.total, 0);
 const roots = {both, ...tools};
-let view = 'both', zoom = both, shown = [], word = '';
+let view = 'both', zoom = both, shown = [], word = '', hit = -1;
 
 function color(n) {
   if (!n.group) return n.name === 'Both tools' ? 'hsl(212 10% 90%)' : 'hsl(212 14% 80%)';
@@ -97,6 +97,7 @@ function color(n) {
   return `hsl(${h} ${s}% ${n.name === n.group ? l : l + x % 13 - 4}%)`;
 }
 const matches = n => word && n.name.toLowerCase().includes(word);
+const inside = n => { while (n && n !== zoom) n = n.parent; return !!n; };
 function describe(n) {
   info.replaceChildren(); const a = document.createElement('strong'), b = document.createElement('span');
   a.textContent = n.name; const t = n.tool;
@@ -107,7 +108,7 @@ function summary() {
   if (!word) return describe(zoom);
   let sum = 0, count = 0; const walk = (n, inside) => { const m = matches(n); if (m) { count++; if (!inside) sum += n.total; } n.kids.forEach(k => walk(k, inside || m)); };
   walk(zoom, false); info.replaceChildren(); const a = document.createElement('strong'), b = document.createElement('span');
-  a.textContent = count ? `${count} ${count === 1 ? 'block' : 'blocks'} found` : 'Nothing found'; b.textContent = count ? `Together ${time(sum)}, ${share(sum, zoom.total)} of what you see` : 'Try a shorter part of the name.';
+  a.textContent = count ? `${count} ${count === 1 ? 'block' : 'blocks'} found` : 'Nothing found'; b.textContent = count ? `Together ${time(sum)}, ${share(sum, zoom.total)} of what you see. Press Enter to zoom to the next one.` : 'Try a shorter part of the name.';
   info.append(a, b);
 }
 function draw(focus) {
@@ -119,17 +120,17 @@ function draw(focus) {
   graph.replaceChildren(...shown.map((s, i) => {
     const e = document.createElement('div'); s.e = e; e.style.cssText = `left:${s.x}px;width:${Math.max(s.w - 1, .5)}px;bottom:${s.n.depth*ROW}px;background:${color(s.n)}`;
     if (s.w > 26) e.textContent = s.n.name; else e.className = 'thin';
-    if (matches(s.n)) e.classList.add('hit'); e.dataset.i = i; e.tabIndex = s.n === zoom ? 0 : -1; e.setAttribute('role', 'button'); e.setAttribute('aria-label', `${s.n.name}, ${time(s.n.total)}`);
+    if (matches(s.n) && inside(s.n)) e.classList.add('hit'); e.dataset.i = i; e.tabIndex = s.n === zoom ? 0 : -1; e.setAttribute('role', 'button'); e.setAttribute('aria-label', `${s.n.name}, ${time(s.n.total)}`);
     return e;
   }));
-  $('path').replaceChildren(...up.flatMap((n, i) => { const b = document.createElement('button'); b.textContent = n.name; b.onclick = () => go(n); return i ? ['›', b] : [b]; }));
+  $('path').replaceChildren(...up.flatMap((n, i) => { const b = document.createElement('button'); b.textContent = n.name; b.onclick = () => go(n, true); return i ? ['›', b] : [b]; }));
   $('reset').disabled = zoom === roots[view];
   document.querySelectorAll('[data-v]').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === view));
   if (focus) shown.find(s => s.n === zoom).e.focus({preventScroll: true});
   summary();
 }
 function go(n, focus) { zoom = n; draw(focus); }
-function open(v) { view = v in roots ? v : 'both'; zoom = roots[view]; draw(); }
+function open(v) { hit = -1; view = v in roots ? v : 'both'; zoom = roots[view]; draw(); }
 const at = e => { const d = e.target.closest('[data-i]'); return d && shown[d.dataset.i]; };
 graph.addEventListener('click', e => { const s = at(e); if (s) go(s.n, true); });
 graph.addEventListener('pointerover', e => { const s = at(e); if (s) describe(s.n); });
@@ -143,10 +144,18 @@ graph.addEventListener('keydown', e => {
   if (e.key === 'ArrowUp') to = shown.find(o => o.n.parent === s.n);
   else if (e.key === 'ArrowDown') to = shown.find(o => o.n === s.n.parent);
   else if (e.key === 'ArrowLeft') to = same[i - 1]; else if (e.key === 'ArrowRight') to = same[i + 1]; else return;
-  e.preventDefault(); if (to) { to.e.focus({preventScroll: true}); describe(to.n); }
+  e.preventDefault(); if (to) { to.e.focus({preventScroll: true}); to.e.scrollIntoView({block: 'nearest'}); describe(to.n); }
 });
-$('find').addEventListener('input', e => { word = e.target.value.trim().toLowerCase(); draw(); });
-$('reset').onclick = () => go(roots[view]);
+$('find').addEventListener('input', e => { word = e.target.value.trim().toLowerCase(); hit = -1; draw(); });
+// Enter goes through all matches of the view, also those too narrow to be drawn
+$('find').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || !word) return;
+  const all = [], walk = n => { if (matches(n)) all.push(n); n.kids.forEach(walk); }; walk(roots[view]);
+  if (!all.length) return;
+  hit = (hit + 1) % all.length; go(all[hit]); describe(all[hit]);
+  const c = document.createElement('span'); c.textContent = ` Match ${hit + 1} of ${all.length}.`; info.append(c);
+});
+$('reset').onclick = () => go(roots[view], true);
 document.querySelectorAll('[data-v]').forEach(b => b.onclick = () => { history.replaceState(null, '', '#' + b.dataset.v); open(b.dataset.v); });
 addEventListener('hashchange', () => open(location.hash.slice(1)));
 
