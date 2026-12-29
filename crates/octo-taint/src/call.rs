@@ -302,10 +302,15 @@ impl<'a> LibraryCalls<'a> {
             _ => model.arguments_at(call, from).next().is_some(),
         };
         let flows = model.flows.iter().flatten();
+        // Only a user's entry is found by a full name, and only C writes through `buf + n`: in
+        // Python and Go `a + b` is a value made at the call, which nothing else holds.
+        let is_made = |arg: &Rval| {
+            self.cfg.full_name(call).is_some() && matches!(arg.kind, RvalKind::Binary(..))
+        };
         let mut written: Vec<(Vec<Place>, WrittenBuffer)> = Vec::new();
         for flow in flows.filter(|flow| passes(flow.from)) {
             for input in model.arguments_at(call, flow.to) {
-                let Some(arg) = input.rval(call) else {
+                let Some(arg) = input.rval(call).filter(|arg| !is_made(arg)) else {
                     continue;
                 };
                 // What only may be written keeps what it held.
@@ -331,6 +336,14 @@ impl<'a> LibraryCalls<'a> {
                     }
                 }
             }
+        }
+        // Where no source is surely passed, as `vs...` that may be empty, nothing may be written.
+        let is_passed = |from: Place| {
+            let mut inputs = model.arguments_at(call, from);
+            inputs.any(|input| is_surely_at(call, model, input, from))
+        };
+        for (from, buffer) in &mut written {
+            buffer.replaced &= from.iter().any(|&from| is_passed(from));
         }
         written
     }

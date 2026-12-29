@@ -3624,6 +3624,7 @@ fn analyze_function_summary(
         model,
         cfg,
     };
+    let mut replaced_unmoved = BTreeSet::new();
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,
@@ -3645,6 +3646,7 @@ fn analyze_function_summary(
         trace_truncated: &mut trace_truncated,
         poly_exceeded: &mut poly_exceeded,
         written_through: &mut written_through,
+        replaced_unmoved: &mut replaced_unmoved,
         summary: &mut summary,
         local_td: &mut local_td,
         findings: &mut findings,
@@ -4025,6 +4027,8 @@ struct InterprocTransferCtx<'a> {
     poly_exceeded: &'a mut Vec<(FileId, ByteSpan)>,
     /// Variables whose whole value the caller observes when they are parameters.
     written_through: &'a mut BTreeSet<VarBase>,
+    /// Parameters whose value a library function replaced while it was still the caller's.
+    replaced_unmoved: &'a mut BTreeSet<VarBase>,
     summary: &'a mut FunctionSummary,
     local_td: &'a mut SummaryTraceData,
     findings: &'a mut BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding>,
@@ -4057,6 +4061,10 @@ impl<'a> InterprocTransferCtx<'a> {
             return;
         }
         if buffer.replaced {
+            // Afterwards nothing of the value tells that it was what the caller passed.
+            if offsets.is_empty() && self.is_unmoved(*base, env) {
+                self.replaced_unmoved.insert(*base);
+            }
             self.write_to(&buffer.lval, val, env);
         } else {
             self.add_to(*base, offsets, val, env);
@@ -4153,24 +4161,31 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
-    /// Records what was written through `var` before an assignment moves it, if it is a parameter
-    /// that may still point where the caller made it point: the caller sees that. An assignment that
-    /// itself writes through `var` replaces it.
+    /// Records what was written into what `var` got before an assignment binds it anew, if it is a
+    /// parameter: the caller sees that. A function that writes through `var` by assignments
+    /// (`*p = x`) replaces the value with them.
     fn record_before_move(&mut self, var: SymbolId, env: &SymEnv) {
         let base = VarBase::Local(var);
         let Some(idx) = self.cfg.params.iter().position(|&param| param == var) else {
             return;
         };
-        let param = ParamRef::Declared(idx as u32);
+        let is_callers = self.is_unmoved(base, env) || self.replaced_unmoved.contains(&base);
+        if is_callers && !self.cfg.written_through.contains(&var) {
+            self.record_mutations_of(ParamRef::Declared(idx as u32), var, env);
+        }
+    }
+
+    /// Whether `base` is a parameter that may still point where the caller made it point.
+    fn is_unmoved(&self, base: VarBase, env: &SymEnv) -> bool {
+        let Some(param) = self.cfg.param_of(base) else {
+            return false;
+        };
         let unmoved = SymOrigin::Param {
             param,
             offsets: Vec::new(),
         };
-        let is_unmoved = matches!(env.get(base),
-            Some(SymShape::Obj { own, .. }) if own.origins.contains_key(&unmoved));
-        if is_unmoved && !self.written_through.contains(&base) {
-            self.record_mutations_of(param, var, env);
-        }
+        matches!(env.get(base),
+            Some(SymShape::Obj { own, .. }) if own.origins.contains_key(&unmoved))
     }
 
     fn record_mutations_of(&mut self, param: ParamRef, sym: SymbolId, env: &SymEnv) {

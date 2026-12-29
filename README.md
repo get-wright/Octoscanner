@@ -102,14 +102,15 @@ models:
 `to` is `argN`, `argN..`, a parameter name or `result`. `write` says what is left of what the
 argument held. `part`, which counts if it is missing, and `append` keep its taint. `replace` drops
 it, but only for an argument that is surely the one written and is a variable by itself, or `&x` in
-Go. A part (`self.out`, `b[1:]`), another name of the object, a keyword without `parameters` and a
-`go` statement keep the taint.
+Go, and only if a source of the write is surely passed. A part (`self.out`, `b[1:]`), another name
+of the object, a keyword without `parameters`, a source that is only `vs...` and a `go` statement
+keep the taint.
 
 What an entry says about the arguments decides what else is assumed:
 
 - **No flow into an argument and no `only_reads`:** the entry is about the result. What the function
-  writes into its arguments is still guessed, and the call keeps its note unless at most one value
-  written as an argument is not a literal. With two, as in `apply(callback, data)`,
+  writes into its arguments is still guessed, and the call keeps the note that it could not be
+  resolved unless at most one value written as an argument is not a literal. With two, as in `apply(callback, data)`,
   `join(base, name)` or `fill([out, data])`, `--strict-complete` ends with exit code 3. In Go the
   note also stays for a call as the only argument (`Count(load())`), for `xs...` and for a deferred
   call.

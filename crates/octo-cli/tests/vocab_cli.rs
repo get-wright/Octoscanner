@@ -1814,7 +1814,7 @@ def may_be_another_argument(vals):
     sink(n)  # found
     o = src()
     unnamed(o, value=\"x\")
-    sink(o)
+    sink(o)  # found
 
 def inner():
     p = src()
@@ -1923,7 +1923,7 @@ func literals(flag bool) {
 func unpacked(vals []any) {
 \to := src()
 \tp.Set(&o, vals...)
-\tsink(o)
+\tsink(o) // found
 }
 ";
     assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
@@ -2247,4 +2247,142 @@ func two(o string, t T, p *T, list []string) {
 }
 ";
     assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
+}
+
+/// What an entry writes into what a parameter got stays there when the parameter is bound anew.
+#[test]
+fn a_write_into_a_parameter_reaches_the_caller_also_if_it_is_bound_anew() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, function: put, flows: [{from: arg1, to: arg0, write: replace}]}
+";
+    let main = "from customlib import fill, put
+
+def filled(out):
+    fill(out, src())
+    out = []
+
+def replaced(out):
+    put(out, src())
+    out = []
+
+def cleaned(out):
+    put(out, src())
+    put(out, \"x\")
+    out = []
+
+def inner(out):
+    fill(out, src())
+
+def around(out):
+    inner(out)
+    out = []
+
+def later(out):
+    out = []
+    fill(out, src())
+    out = []
+
+def main():
+    a, b, c, d, e = [], [], [], [], []
+    filled(a)
+    sink(a)  # found
+    replaced(b)
+    sink(b)  # found
+    cleaned(c)
+    sink(c)
+    around(d)
+    sink(d)  # found
+    later(e)
+    sink(e)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+
+    let entries = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+func filled(o *T) {
+\tp.Fill(o, src())
+\to = &T{}
+}
+func later(o *T) {
+\to = &T{}
+\tp.Fill(o, src())
+\to = &T{}
+}
+func set(o *string) {
+\t*o = src()
+}
+func around(o *string) {
+\tset(o)
+\to = nil
+}
+func main() {
+\ta, b := &T{}, &T{}
+\tfilled(a)
+\tsink(a.Name) // found
+\tlater(b)
+\tsink(b.Name)
+\tvar x string
+\taround(&x)
+\tsink(x) // found
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// A function may write nothing where no source of its flow is surely passed, as `vs...` that is
+/// empty.
+#[test]
+fn replace_needs_a_source_that_is_surely_passed() {
+    let entries =
+        "  - {package: p, function: Set, flows: [{from: arg1.., to: arg0, write: replace}]}\n";
+    let main = "package app
+import \"p\"
+func pack(vs []string) {
+\to := src()
+\tp.Set(&o, vs...)
+\tsink(o) // found
+}
+func none() {
+\to := src()
+\tp.Set(&o)
+\tsink(o) // found
+}
+func one() {
+\to := src()
+\tp.Set(&o, \"x\")
+\tsink(o)
+}
+func oneAndMore(vs []string) {
+\to := src()
+\tp.Set(&o, \"x\", vs...)
+\tsink(o)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// What is made at the call, as `a + b`, is not written into what it is made of.
+#[test]
+fn a_value_that_is_made_at_the_call_is_not_written() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "from customlib import fill
+
+def add(a, b):
+    fill(a + b, src())
+    sink(a)
+    sink(b)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+    let entries = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "package app
+import \"p\"
+func add(a, b string) {
+\tp.Fill(a+b, src())
+\tsink(a)
+\tsink(b)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
 }

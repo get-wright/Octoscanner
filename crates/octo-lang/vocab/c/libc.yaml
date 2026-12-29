@@ -27,7 +27,8 @@
 # `write` says what is left of what the destination held. `part`, which counts if it is missing, and
 # `append` keep its taint, and `replace` does not. For `result` only `append` differs: the value is
 # added as an element. A write to `receiver` always adds. Only an argument that is surely the one
-# written, and is a whole value, is left without what it held.
+# written, and is a whole value, is left without what it held, and only if a source of the write is
+# surely passed.
 #
 # `flows: []` passes nothing on. `flows: unknown` does not say: the effect is guessed, as for a
 # function without an entry. An entry with only `{from: arg0.., to: result}` is what is guessed too;
