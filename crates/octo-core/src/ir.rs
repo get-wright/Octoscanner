@@ -288,6 +288,14 @@ impl CallInstr {
         let mut names = self.kwargs.iter().map(|(name, _)| name);
         names.any(|name| name == UNPACKED_ARGS_MARKER)
     }
+
+    /// Whether `input` may stand for several arguments: `*xs`, `**kw` or `xs...`. Which argument
+    /// of a Python call is unpacked is not kept, so each may be.
+    pub fn may_be_unpacked(&self, input: Input) -> bool {
+        let is_last = |at| at + 1 == self.args.len();
+        self.unpacks_arguments()
+            || self.packs() > 0 && matches!(input, Input::Arg(at) if is_last(at))
+    }
 }
 
 /// One value a call passes, by its place in the [`CallInstr`].
@@ -443,9 +451,10 @@ pub struct FunctionCfg {
     pub written_through: BTreeSet<SymbolId>,
     /// Symbols of Go that are written through two pointers, as in `**q = v` and `(*q).v = v`.
     pub written_deeper: BTreeSet<SymbolId>,
-    /// Call arguments of C and C++ that name a whole value: an array, or a pointer that cannot
-    /// have moved from where it first pointed. A write that goes there and ends the value leaves
-    /// nothing of the old one.
+    /// Call arguments that name a whole value. A write that goes there and ends the value leaves
+    /// nothing of the old one. In C and C++: an array, or a pointer that cannot have moved from
+    /// where it first pointed. In Python and Go: a variable, or its address, passed to a call
+    /// that has a full name and surely runs before what follows it.
     pub whole_args: FxHashSet<AstNodeId>,
     /// Variables of this callable that no flow is followed through, with the place that shows it:
     /// another callable in the file reads a module variable, or a pointer to the variable.

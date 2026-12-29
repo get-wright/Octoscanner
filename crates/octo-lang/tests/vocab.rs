@@ -366,7 +366,7 @@ fn the_shipped_files_load() {
             .is_some_and(|method| method.flows.is_none())
     );
     // That a function only reads is not written down: it follows from its flows.
-    let only_reads = |name| c.function(name).is_some_and(LibraryModel::only_reads);
+    let only_reads = |name| c.function(name).is_some_and(LibraryModel::changes_nothing);
     assert!(only_reads("strlen") && only_reads("abort"));
     assert!(!only_reads("strcpy") && !only_reads("fgets") && !only_reads("read"));
     // Neither says anything of the taint that is not guessed without an entry.
@@ -393,7 +393,7 @@ fn the_shipped_files_of_python_and_go_load() {
     assert!(go.function("len").is_some_and(|len| len.flows.is_none()));
     assert!(
         go.in_package("unsafe", "Sizeof")
-            .is_some_and(LibraryModel::only_reads)
+            .is_some_and(LibraryModel::changes_nothing)
     );
     assert!(go.function("Sizeof").is_none());
     let flow = |from, to, write| Flow { from, to, write };

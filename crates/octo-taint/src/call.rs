@@ -204,8 +204,8 @@ impl<'a> LibraryCalls<'a> {
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
-    /// The entry of the library function that `call` surely calls, found by its full name. Only a
-    /// user describes functions that way.
+    /// The entry of the library function that `call` surely calls, found by its full name: a
+    /// user's, or a shipped one of `unsafe`.
     pub(crate) fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         let model = self.vocab.of_full_name(self.cfg, call)?;
         // Source in the scan wins over an entry: that of its package, and what the call may go to.
@@ -370,13 +370,11 @@ impl<'a> LibraryCalls<'a> {
 /// Whether the argument `input` of `call` is the one at `place`, and not only may be.
 fn is_surely_at(call: &CallInstr, model: &LibraryModel, input: Input, place: Place) -> bool {
     let position = match input {
-        // `xs...` stands for several arguments, and none of them is `xs`.
-        Input::Arg(at) if call.packs() > 0 && at + 1 == call.args.len() => None,
         Input::Arg(at) => Some(at),
         Input::Kwarg(at) => model.position_of(&call.kwargs[at].0),
         Input::Receiver => None,
     };
-    !call.unpacks_arguments() && position.is_some_and(|position| place.has_arg(position))
+    !call.may_be_unpacked(input) && position.is_some_and(|position| place.has_arg(position))
 }
 
 /// The name of the function or method that `call` names.

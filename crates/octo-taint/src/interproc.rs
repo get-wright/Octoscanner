@@ -4082,22 +4082,13 @@ impl<'a> InterprocTransferCtx<'a> {
         env: &mut SymEnv,
     ) {
         for (from, buffer) in self.library.written_arguments(instr, model, call) {
-            let given = self.joined(from.iter().flat_map(|&from| values.at(model, from)));
+            let mut given = self.joined(from.iter().flat_map(|&from| values.at(model, from)));
+            // A user's entry, which is found by the full name, says that data arrives, not under
+            // which name: all of it is on the whole of what is written.
+            if self.cfg.full_name(call).is_some() {
+                given = SymShape::from_set(given.flatten_with_results(self.depth_exceeded));
+            }
             self.fill_buffer(&buffer, given, env);
-        }
-    }
-
-    /// Writes what a user's entry says `call` writes. A rule that names the call as a sanitizer
-    /// or as a source speaks of what it returns, and what it writes is written all the same.
-    fn fill_as_described(
-        &mut self,
-        instr: IlNodeId,
-        call: &CallInstr,
-        values: &CallValues<'_, SymShape>,
-        env: &mut SymEnv,
-    ) {
-        if let Some(model) = self.library.described(instr, call) {
-            self.fill_arguments(instr, model, call, values, env);
         }
     }
 
@@ -4900,14 +4891,22 @@ impl<'a> InterprocTransferCtx<'a> {
                 // A sanitizer cleans what the call returns, not what it writes.
                 self.fill_exposed_places(instr, call, recv_shape.as_ref(), &arg_shapes, env);
 
-                let passed = CallValues {
-                    call,
-                    receiver: recv_shape.as_ref(),
-                    args: &arg_shapes,
-                    kwargs: &kwarg_shapes,
-                };
+                // A rule that names the call as a sanitizer or as a source speaks of what it
+                // returns. What a user's entry says is written is written all the same.
+                let is_source = self.specs.sources.contains_key(&instr.id);
+                if (is_sanitized || is_source)
+                    && let Some(model) = self.library.described(instr.id, call)
+                {
+                    let values = CallValues {
+                        call,
+                        receiver: recv_shape.as_ref(),
+                        args: &arg_shapes,
+                        kwargs: &kwarg_shapes,
+                    };
+                    self.fill_arguments(instr.id, model, call, &values, env);
+                }
+
                 if is_sanitized {
-                    self.fill_as_described(instr.id, call, &passed, env);
                     if let Some(d) = dst {
                         self.write_to(d, SymShape::bot(), env);
                     }
@@ -4923,7 +4922,6 @@ impl<'a> InterprocTransferCtx<'a> {
                             self.depth_exceeded,
                         );
                     }
-                    self.fill_as_described(instr.id, call, &passed, env);
                     for buffer in self.library.filled_by_source(instr.id, call) {
                         self.fill_buffer(&buffer, out.clone(), env);
                     }
@@ -5303,25 +5301,28 @@ impl<'a> InterprocTransferCtx<'a> {
                 // buffers is all that is left. Values share their taint sets, and a set is copied
                 // when a value that shares it is written: what a buffer held is let go before the
                 // write, or the write would copy it.
-                if dst.is_none()
-                    && let Some(model) = call_model
-                    && !model.stores_in_receiver()
-                    && !model.is_about_result
+                let only_writes = call_model.filter(|model| {
+                    dst.is_none() && !model.stores_in_receiver() && !model.is_about_result
+                });
+                let mut arg_shapes = arg_shapes;
+                // With `*xs`, `**kw` or `xs...`, a value may be at another position.
+                let is_as_written = !call.unpacks_arguments() && call.packs() == 0;
+                if let Some(model) = only_writes
+                    && is_as_written
                 {
-                    let mut given = arg_shapes;
-                    // With `*xs`, `**kw` or `xs...`, a value may be at another position.
-                    let is_as_written = !call.unpacks_arguments() && call.packs() == 0;
-                    for (position, value) in given.iter_mut().enumerate() {
-                        if is_as_written && !model.writes_from(position) {
+                    for (position, value) in arg_shapes.iter_mut().enumerate() {
+                        if !model.writes_from(position) {
                             *value = SymShape::bot();
                         }
                     }
-                    let values = CallValues {
-                        call,
-                        receiver: recv_shape.as_ref(),
-                        args: &given,
-                        kwargs: &kwarg_shapes,
-                    };
+                }
+                let values = CallValues {
+                    call,
+                    receiver: recv_shape.as_ref(),
+                    args: &arg_shapes,
+                    kwargs: &kwarg_shapes,
+                };
+                if let Some(model) = only_writes {
                     self.fill_arguments(instr.id, model, call, &values, env);
                     return ControlFlow::Continue(());
                 }
@@ -5334,12 +5335,6 @@ impl<'a> InterprocTransferCtx<'a> {
                     arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
                 }
 
-                let values = CallValues {
-                    call,
-                    receiver: recv_shape.as_ref(),
-                    args: &arg_shapes,
-                    kwargs: &kwarg_shapes,
-                };
                 if let Some(model) = call_model
                     && let Some(recv_lval) = filled_receiver(model, call)
                 {

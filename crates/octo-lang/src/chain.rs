@@ -253,20 +253,20 @@ fn whole_args(
 }
 
 /// The arguments of the calls that have a full name, which only those do that a user can describe,
-/// that are written as a variable, or in Go as its address (`&x`).
+/// that are written as a variable, or in Go as its address (`&x`), and whose call surely runs
+/// before what follows it.
 fn variable_args(cfg: &FunctionCfg, ast: &NormalizedAst) -> FxHashSet<AstNodeId> {
     let is_variable = |id| ast.node(id).kind == AstNodeKind::Identifier;
     // In `b[1:]`, what is passed names `b` and is not the whole of it.
     let is_argument = |id| {
-        ast.node(id).parent.is_some_and(|parent| {
-            let call = ast.node(parent);
-            // A goroutine may write later than what follows it.
-            let around = call.parent.map(|around| ast.node(around).detail);
-            let is_argument = matches!(
-                call.kind,
-                AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast | AstNodeKind::KeywordArg
-            );
-            is_argument && around != Some(AstNodeDetail::Spawn)
+        let mut parent = ast.node(id).parent;
+        if let Some(keyword) = parent.filter(|&at| ast.node(at).kind == AstNodeKind::KeywordArg) {
+            parent = ast.node(keyword).parent;
+        }
+        parent.is_some_and(|call| {
+            let kind = ast.node(call).kind;
+            let is_call = matches!(kind, AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast);
+            is_call && surely_runs(ast, call)
         })
     };
     let is_address = |id| {
@@ -287,6 +287,35 @@ fn variable_args(cfg: &FunctionCfg, ast: &NormalizedAst) -> FxHashSet<AstNodeId>
     let nodes = passed.filter_map(|value| value.origin_ast);
     let whole = nodes.filter(|&id| is_argument(id) && (is_variable(id) || is_address(id)));
     whole.collect()
+}
+
+/// Whether the call `id` surely runs before what follows it: it is a statement, or what an
+/// assignment or `return` gets, maybe awaited, and no `with`, whose manager may swallow an
+/// exception, or construct that is not modeled, such as `match`, is around. A condition, a
+/// comprehension, a lambda, `go`, `defer` and every other place count as not sure.
+fn surely_runs(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let mut above = std::iter::successors(ast.node(id).parent, |&at| ast.node(at).parent);
+    let is_statement = |kind| {
+        matches!(
+            kind,
+            AstNodeKind::Assign
+                | AstNodeKind::AugAssign
+                | AstNodeKind::ExprStmt
+                | AstNodeKind::Return
+        )
+    };
+    // `return a, f()` and `x = await f()` have a node between the call and the statement.
+    let statement = above.find(|&at| {
+        let node = ast.node(at);
+        let is_between = node.kind == AstNodeKind::Await
+            || node.detail == AstNodeDetail::Container(ContainerKind::Tuple);
+        !is_between
+    });
+    statement.is_some_and(|at| is_statement(ast.node(at).kind))
+        && !above.any(|at| {
+            let kind = ast.node(at).kind;
+            matches!(kind, AstNodeKind::With | AstNodeKind::Opaque(_))
+        })
 }
 
 /// `id` and everything below it.

@@ -3,8 +3,8 @@
 //! one of them is not that function. The entries come from vocab files (ADR 0006).
 
 use crate::{
-    CallInstr, CallTarget, FunctionCfg, Input, Rval, RvalKind, VarBase, extract_buffer_lval,
-    without_std_prefix,
+    CallInstr, CallTarget, FunctionCfg, Input, PACK_MARKER, Rval, RvalKind, UNPACKED_ARGS_MARKER,
+    VarBase, extract_buffer_lval, without_std_prefix,
 };
 use rustc_hash::FxHashMap;
 use std::ops::RangeInclusive;
@@ -114,15 +114,26 @@ impl LibraryModel {
         }
         // Only a user's entry is found by a full name. The shipped ones write in C, where no call
         // has one, and where a write that is not followed gets no note.
-        cfg.full_name(call).is_none() || self.writes_are_followed(call)
+        cfg.full_name(call).is_none() || self.names_keywords(call) && self.writes_are_followed(call)
+    }
+
+    /// Whether `parameters` names every keyword of `call`. Another one may be a parameter that
+    /// the entry is wrong about.
+    fn names_keywords(&self, call: &CallInstr) -> bool {
+        let mut names = call.kwargs.iter().map(|(name, _)| name.as_str());
+        let is_marker = |name| name == PACK_MARKER || name == UNPACKED_ARGS_MARKER;
+        names.all(|name| is_marker(name) || self.position_of(name).is_some())
     }
 
     /// Whether every write that the flows say happens at `call` lands in a variable or a part of
-    /// one, or in a literal, which holds nothing. A deferred call of Go passes temporaries.
+    /// one, or in a literal, which holds nothing. A deferred call of Go passes temporaries. A
+    /// write to what is unpacked lands in the list, not in what it holds.
     fn writes_are_followed(&self, call: &CallInstr) -> bool {
         let flows = self.flows.iter().flatten();
         let mut written = flows.flat_map(|flow| self.arguments_at(call, flow.to));
-        written.all(|input| input.rval(call).is_none_or(is_followed_write))
+        written.all(|input| {
+            !call.may_be_unpacked(input) && input.rval(call).is_none_or(is_followed_write)
+        })
     }
 
     /// The position of the parameter `name`, if the entry names it.
@@ -212,7 +223,7 @@ impl LibraryModel {
 
     /// Whether the function changes nothing that the caller has: all that it passes on is in its
     /// result, and nothing comes in from outside.
-    pub fn only_reads(&self) -> bool {
+    pub fn changes_nothing(&self) -> bool {
         let to_result = |flows: &Vec<Flow>| flows.iter().all(|flow| flow.to == Place::Result);
         self.fills.is_empty() && self.flows.as_ref().is_some_and(to_result)
     }

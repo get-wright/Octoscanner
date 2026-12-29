@@ -74,7 +74,7 @@ impl Default for Vocabs {
 /// the program has.
 pub(crate) fn only_reads(name: &str, written: usize) -> bool {
     let function = c().function(name);
-    function.is_some_and(|function| function.only_reads() && function.may_take(written, 0))
+    function.is_some_and(|function| function.changes_nothing() && function.may_take(written, 0))
 }
 
 /// `vocab` and the entries of a shipped file.
@@ -476,6 +476,11 @@ impl Reader<'_> {
         // A user describes no methods yet, so no place of theirs is a receiver.
         let known = place(written).filter(|&place| !self.is_user() || place != Place::Receiver);
         known.or(named.map(Place::Arg)).ok_or_else(|| {
+            // The span of a list ends before its last bracket.
+            if matches!(node.data, YamlData::Sequence(_) | YamlData::Mapping(_)) {
+                let message = "a place is one name, such as `arg0`, not a list or a mapping";
+                return self.error(node, message);
+            }
             let written = self.index.slice_span(node.span).unwrap_or_default();
             let receiver = (!self.is_user()).then_some("receiver");
             let allowed = receiver.into_iter().chain(["argN", "argN..", "result"]);
