@@ -2098,3 +2098,80 @@ main(src(), src())
     let described = [&scan[..], &["--vocab", "vocab"]].concat();
     assert_eq!(project.run(&described).status.code(), Some(0));
 }
+
+/// A `watch` that is stopped when it goes out of scope.
+struct Watch(std::process::Child);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// After an edit of the file with the call, or of the module of the entry, `watch` reports what a
+/// new scan does.
+#[test]
+fn watch_follows_what_a_call_writes_like_a_new_scan() {
+    let project = Project::new();
+    let entry = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}\n";
+    project.write("vocab/python/a.yaml", &models(entry));
+    let call = |call: &str| {
+        format!("from customlib import fill\n\ndef main(out):\n    {call}\n    sink(out)\n")
+    };
+    project.write("src/a.py", &call("fill(out, src())"));
+    let options = [
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--report-lost-taint",
+        "--format",
+        "json",
+        "src",
+    ];
+    let child = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+        .args(["watch", "--debounce-ms", "50"])
+        .args(options)
+        .current_dir(&project.root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut watch = Watch(child);
+    let stdout = std::io::BufReader::new(watch.0.stdout.take().unwrap());
+    let (send, reports) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(stdout).map_while(Result::ok) {
+            let report: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if send.send(report).is_err() {
+                break;
+            }
+        }
+    });
+    let key = |report: &serde_json::Value| {
+        (report["findings"].clone(), report["completeness"].clone())
+    };
+    // Waits for the report that a new scan makes, which has `findings` findings.
+    let agrees = |findings: usize| {
+        let out = project.run(&[&["scan"][..], &options].concat());
+        let scanned = key(&serde_json::from_slice(&out.stdout).unwrap());
+        assert_eq!(scanned.0.as_array().unwrap().len(), findings);
+        loop {
+            let report = reports.recv_timeout(std::time::Duration::from_secs(30));
+            if key(&report.expect("a report that agrees with a new scan")) == scanned {
+                break;
+            }
+        }
+    };
+    agrees(1);
+    project.write("src/a.py", &call("fill(src(), out)"));
+    agrees(0);
+    project.write("src/a.py", &call("fill(out, value=src())"));
+    agrees(1);
+    // Its source says what it does, and it does nothing.
+    project.write("src/customlib.py", "def fill(a, value):\n    pass\n");
+    agrees(0);
+    fs::remove_file(project.root.join("src/customlib.py")).unwrap();
+    agrees(1);
+}
