@@ -276,7 +276,7 @@ impl LibraryPackages {
 }
 
 /// The library models of a language: those of functions and those of methods.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vocab {
     /// Functions of no package, by their plain names: built-ins, C and `std` functions.
     functions: FxHashMap<String, LibraryModel>,

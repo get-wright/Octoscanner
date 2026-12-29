@@ -78,8 +78,12 @@ found only under an alias, and a generic call such as `customlib.Count[int](x)` 
 - With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts for the
   positions after it too.
 - Not supported yet: calls of arguments, and C and C++.
-- A mistake in a file stops the command with exit code 2, before anything is searched. A folder
-  `vocab` in the scanned project counts only if you name it.
+- A folder `vocab` in the scanned project counts only if you name it. A mistake in a file at
+  startup stops the command with exit code 2, before anything is searched.
+- `watch` picks up files added, edited, renamed or removed in any named vocab folder. You can
+  start with an empty folder or one you haven't created yet. If a save breaks the vocab, `watch`
+  reports the error once on stderr and keeps using the last valid set until the files are valid
+  again. For a one-off `scan`, each named folder must contain a vocab file.
 
 ### Which entry counts
 
