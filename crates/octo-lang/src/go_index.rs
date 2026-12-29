@@ -935,9 +935,9 @@ pub struct GoCallHint {
     /// When `callee_name` is `pkg.Func` or `recv.Method`, holds `(prefix, member)`.
     pub receiver_expr: Option<String>,
     pub member_name: Option<String>,
-    /// The package of an entry of the vocab that says all the call does. See
+    /// The packages of the entries that explain the call. See
     /// [`Vocab::explaining_package`].
-    pub explained_by: Option<Box<Box<str>>>,
+    pub explained_by: Option<Box<octo_core::library::LibraryPackages>>,
 }
 
 /// Callable summary extracted from one Go file.
@@ -1225,7 +1225,11 @@ fn unquote_go_string(s: &str) -> String {
     t.to_string()
 }
 
-fn extract_type_decl(ast: &NormalizedAst, decl_id: AstNodeId, out: &mut Vec<GoTypeSummary>) {
+pub(crate) fn extract_type_decl(
+    ast: &NormalizedAst,
+    decl_id: AstNodeId,
+    out: &mut Vec<GoTypeSummary>,
+) {
     for &spec_id in ast.child_ids(decl_id) {
         let spec_kids = ast.child_ids(spec_id);
         if spec_kids.len() < 2 {
@@ -1319,7 +1323,7 @@ fn extract_interface_summary(ast: &NormalizedAst, iface_node: AstNodeId) -> GoTy
     GoTypeKindSummary::Interface { embeds, methods }
 }
 
-fn extract_named_type_ref(ast: &NormalizedAst, node_id: AstNodeId) -> Option<GoTypeRef> {
+pub(crate) fn extract_named_type_ref(ast: &NormalizedAst, node_id: AstNodeId) -> Option<GoTypeRef> {
     let node = ast.node(node_id);
     let text = ast.node_text(node_id).trim();
     match node.kind {
@@ -2327,7 +2331,8 @@ pub fn build_go_program_model_from_summaries(
 
             let own = &model.own_packages;
             let explained = call.explained_by.as_deref();
-            let is_explained = explained.is_some_and(|package| !own.holds(package, s.file_id))
+            let is_explained = explained
+                .is_some_and(|package| package.all_external(own, s.file_id))
                 && matches!(raw_resolution, CallResolution::Unresolved(_));
             if let Some(code) = diag.filter(|_| !is_explained) {
                 incomplete_set.insert(IncompleteSiteKey::new(

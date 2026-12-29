@@ -3,7 +3,7 @@
 //! one of them is not that function. The entries come from vocab files (ADR 0006).
 
 use crate::{CallInstr, CallTarget, FunctionCfg, without_std_prefix};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::RangeInclusive;
 
 /// Where data is taken from or written to in a call.
@@ -75,8 +75,10 @@ pub struct LibraryModel {
     /// does is not said: that is guessed as for any other call.
     pub flows: Option<Vec<Flow>>,
     pub fills: Vec<Fill>,
+    /// The fully qualified type of the result, when declared.
+    pub returns: Option<String>,
     /// Nothing is said of what the function does with its arguments beside the result, which is
-    /// guessed as without the entry. So are the entries of users.
+    /// guessed as without the entry. This applies to user entries without a receiver write.
     pub is_about_result: bool,
 }
 
@@ -151,13 +153,25 @@ impl LibraryModel {
     }
 }
 
+/// The packages which must be outside the project for a call to be explained by the vocab.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryPackages(Vec<Box<str>>);
+
+impl LibraryPackages {
+    pub fn all_external(&self, own: &crate::OwnPackages, file: crate::FileId) -> bool {
+        self.0.iter().all(|p| !own.holds(p, file))
+    }
+}
+
 /// The library models of a language: those of functions and those of methods.
 #[derive(Clone, Debug, Default)]
 pub struct Vocab {
     /// Functions of no package, by their plain names: built-ins, C and `std` functions.
     functions: FxHashMap<String, LibraryModel>,
-    /// Functions of packages, by the package and then the name.
+    /// Functions and methods of packages, by package and then name (`Type.method` for methods).
     packages: FxHashMap<String, FxHashMap<String, LibraryModel>>,
+    /// Fully qualified names of types with a method in `packages`.
+    types: FxHashSet<String>,
     /// By the name of the method alone, whatever the type of the object is.
     methods: FxHashMap<String, LibraryModel>,
 }
@@ -168,9 +182,17 @@ impl Vocab {
         self.functions.get(without_std_prefix(name))
     }
 
-    /// The entry of the function `name` of `package`.
+    /// The entry of the function or method `name` of `package`.
     pub fn in_package(&self, package: &str, name: &str) -> Option<&LibraryModel> {
         self.packages.get(package)?.get(name)
+    }
+
+    pub fn has_typed_methods(&self) -> bool {
+        !self.types.is_empty()
+    }
+
+    pub fn has_type(&self, full_type: &str) -> bool {
+        self.types.contains(full_type)
     }
 
     /// The packages that have entries.
@@ -192,14 +214,20 @@ impl Vocab {
         (model.flows.is_some() && fits).then_some(model)
     }
 
-    /// The package of the entry that says all `call` of `cfg` does: unless the scan holds it, the
+    /// The packages that explain `call` of `cfg`. Unless the scan holds any of them, the
     /// call is not one that could not be resolved.
     ///
-    /// Boxed twice: every call of a project keeps one, and a thin pointer is half as large.
-    pub fn explaining_package(&self, cfg: &FunctionCfg, call: &CallInstr) -> Option<Box<Box<str>>> {
+    /// Boxed to keep only a thin pointer per call in the index.
+    pub fn explaining_package(
+        &self,
+        cfg: &FunctionCfg,
+        call: &CallInstr,
+    ) -> Option<Box<LibraryPackages>> {
         let model = self.of_full_name(cfg, call)?;
         let (package, _) = cfg.full_name(call).filter(|_| model.explains(cfg, call))?;
-        Some(Box::new(package.into()))
+        let mut packages = vec![package.into()];
+        packages.extend_from_slice(cfg.factory_packages(call));
+        Some(Box::new(LibraryPackages(packages)))
     }
 
     /// The entry for a method called `name`, whatever the type of the object is.
@@ -212,9 +240,12 @@ impl Vocab {
         add(&mut self.functions, name, model)
     }
 
-    /// Adds the entry of the function `name` of `package`, or returns false if it has one.
+    /// Adds the entry of the function or method `name` of `package`, or returns false if it has one.
     pub fn add_in_package(&mut self, package: &str, name: &str, model: LibraryModel) -> bool {
         let functions = self.packages.entry(package.to_string()).or_default();
+        if let Some((of_type, _)) = name.split_once('.') {
+            self.types.insert(format!("{package}.{of_type}"));
+        }
         add(functions, name, model)
     }
 
@@ -226,6 +257,7 @@ impl Vocab {
     /// Takes over the functions of packages that `newer` has, each in place of the entry of the
     /// same function.
     pub fn add_packages_of(&mut self, newer: Self) {
+        self.types.extend(newer.types);
         for (package, functions) in newer.packages {
             self.packages.entry(package).or_default().extend(functions);
         }

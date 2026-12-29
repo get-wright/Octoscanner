@@ -226,7 +226,13 @@ impl<'a> LibraryCalls<'a> {
         // Source in the scan wins over an entry: that of its package, and what the call may go to.
         let (package, _) = self.cfg.full_name(call)?;
         let own = &self.model.own_packages;
-        let is_own = own.holds(package, self.cfg.file) || self.may_go_to_project(instr);
+        let is_own = own.holds(package, self.cfg.file)
+            || self
+                .cfg
+                .factory_packages(call)
+                .iter()
+                .any(|factory| own.holds(factory, self.cfg.file))
+            || self.may_go_to_project(instr);
         (!is_own).then_some(model)
     }
 

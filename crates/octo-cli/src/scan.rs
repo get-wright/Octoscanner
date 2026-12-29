@@ -177,6 +177,7 @@ fn relower_relevant_cfgs(
     pool: &rayon::ThreadPool,
     relevant_files: &BTreeSet<FileId>,
     lang: LanguageId,
+    vocabs: &vocab::Vocabs,
     file_abs_paths: &FxHashMap<FileId, PathBuf>,
     config: &ScanConfig,
     file_timeout: Duration,
@@ -293,7 +294,7 @@ fn relower_relevant_cfgs(
                         cancelled: false,
                     };
                 }
-                let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                let mut cfgs = vocabs.lower(&lowered.ast);
                 cfgs.drop_symbols();
                 drop(lowered.ast);
                 Pass2FileOutcome {
@@ -1425,7 +1426,7 @@ pub fn run_scan_with_cfg_threshold(
                     search_findings = match_out.findings;
 
                     if has_taint_rules {
-                        let mut file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
+                        let mut file_cfgs = vocabs.lower(&lowered.ast);
                         let lost = unanalyzed_matches(
                             &file_cfgs,
                             &lowered.ast,
@@ -1802,6 +1803,7 @@ pub fn run_scan_with_cfg_threshold(
                 })
                 .collect();
             let relower = Relower {
+                vocabs: &vocabs,
                 lang: LanguageId::Python,
                 config: &config,
                 file_timeout,
@@ -1875,6 +1877,7 @@ pub fn run_scan_with_cfg_threshold(
                 })
                 .collect();
             let relower = Relower {
+                vocabs: &vocabs,
                 lang: LanguageId::Go,
                 config: &config,
                 file_timeout,
@@ -2681,6 +2684,7 @@ struct TwoPassFile<'a> {
 
 /// What it takes to lower a file again.
 struct Relower<'a> {
+    vocabs: &'a vocab::Vocabs,
     lang: LanguageId,
     config: &'a ScanConfig,
     file_timeout: Duration,
@@ -2700,6 +2704,7 @@ impl Relower<'_> {
             ctx.pool,
             files,
             self.lang,
+            self.vocabs,
             ctx.file_abs_paths,
             self.config,
             self.file_timeout,
