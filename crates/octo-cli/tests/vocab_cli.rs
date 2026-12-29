@@ -163,7 +163,7 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             models("  - {package: p, function: f, flows: [], sanitizer: true}\n"),
-            "3:42: unknown key `sanitizer`: the keys are `package`, `function`, `flows`",
+            "3:42: unknown key `sanitizer`: the keys are `package`, `function`, `flows`, `only_reads`",
         ),
         (
             models("  - {package: p, function: f}\n"),
@@ -180,6 +180,16 @@ fn a_mistake_in_a_file_ends_the_scan() {
         (
             models("  - {package: p, function: f, flows: [{from: receiver, to: result}]}\n"),
             "3:46: unknown place `receiver`: a place is `argN`, `argN..` or `result`",
+        ),
+        (
+            models("  - {package: p, function: f, flows: [], only_reads: false}\n"),
+            "3:54: `only_reads` can only be `true`: leave it out otherwise",
+        ),
+        (
+            models(
+                "  - {package: p, function: f, only_reads: true, flows: [{from: arg0, to: arg1}]}\n",
+            ),
+            "3:43: `only_reads` says that no argument is written, and `flows` writes one",
         ),
         (
             models("  - {package: p, function: f, flows: unknown}\n"),
@@ -1517,4 +1527,23 @@ func decode() {
     let silent = "  - {package: p, function: Fill, flows: []}\n";
     let guessed = main.replace("// guess", "// found");
     assert_found("go", silent, &[GO_MOD, ("main.go", &guessed)]);
+}
+
+#[test]
+fn an_entry_that_only_reads_leaves_every_argument_as_it_was() {
+    let entries = "  - {package: p, function: Check, flows: [], only_reads: true}
+  - {package: p, function: Guess, flows: []}
+";
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+func main() {
+\tvar c, d T
+\tp.Check(src(), &c)
+\tp.Guess(src(), &d)
+\tsink(c.Name)
+\tsink(d.Name) // found
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
 }

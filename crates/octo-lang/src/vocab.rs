@@ -201,6 +201,7 @@ impl Reader<'_> {
             "unknown_receiver",
             "flows",
             "fills",
+            "only_reads",
         ];
         let values = self.mapping(node, keys)?;
         for (key, value) in keys.into_iter().zip(values) {
@@ -221,6 +222,7 @@ impl Reader<'_> {
             unknown_receiver,
             flows_at,
             fills_at,
+            only_reads,
         ] = values;
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
         let flows_at = flows_at.ok_or_else(|| self.missing(node, "flows"))?;
@@ -236,8 +238,12 @@ impl Reader<'_> {
             fills: fills.transpose()?.unwrap_or_default(),
             is_about_result: false,
         };
-        // Of a user's entry that writes no argument, what the function does with them is unknown.
-        model.is_about_result = self.is_user() && !model.writes_arguments();
+        if let Some(node) = only_reads {
+            self.check_only_reads(node, &model)?;
+        }
+        // Of a user's entry that does not say what is written, that is unknown.
+        let says_what_is_written = only_reads.is_some() || model.writes_arguments();
+        model.is_about_result = self.is_user() && !says_what_is_written;
         match (of_type, unknown_receiver) {
             (Some(of_type), _) => {
                 self.check_method(package, of_type, unknown_receiver)?;
@@ -249,6 +255,22 @@ impl Reader<'_> {
             )),
             (None, None) => self.add_function(vocab, function, package, name, model),
         }
+    }
+
+    fn check_only_reads(
+        &self,
+        node: &MarkedYaml<'_>,
+        model: &LibraryModel,
+    ) -> Result<(), VocabError> {
+        if !matches!(node.data, YamlData::Value(Scalar::Boolean(true))) {
+            let message = "`only_reads` can only be `true`: leave it out otherwise";
+            return Err(self.error(node, message));
+        }
+        if model.writes_arguments() {
+            let message = "`only_reads` says that no argument is written, and `flows` writes one";
+            return Err(self.error(node, message));
+        }
+        Ok(())
     }
 
     /// The `function` of an entry: the name alone.
