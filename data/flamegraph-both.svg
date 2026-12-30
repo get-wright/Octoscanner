@@ -1,0 +1,3151 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1400" height="350" onload="init(evt)" viewBox="0 0 1400 350" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:DejaVu Sans, Verdana, sans-serif; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1400.0" height="350.0" fill="url(#background)"  />
+<text id="title" x="700.00" y="24" >Processor time of one scan, same scale</text>
+<text id="subtitle" x="700.00" y="48" >Django 5.1.15, 174 rules, one thread</text>
+<text id="details" x="10.00" y="333" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1290.00" y="24" >Search</text>
+<text id="ignorecase" x="1374.00" y="24" >ic</text>
+<text id="matched" x="1290.00" y="333" > </text>
+<g id="frames">
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="165.1" y="205" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="168.10" y="215.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_class_definition (10,050 us, 0.04%)</title><rect x="303.9" y="173" width="0.5" height="15.0" fill="rgb(247,102,46)" rx="2" ry="2" />
+<text  x="306.87" y="183.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="411.7" y="61" width="0.8" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="414.73" y="71.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::with (685,346 us, 2.41%)</title><rect x="90.6" y="173" width="33.2" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="93.56" y="183.5" >Lo..</text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_root (10,050 us, 0.04%)</title><rect x="174.6" y="93" width="0.5" height="15.0" fill="rgb(241,205,39)" rx="2" ry="2" />
+<text  x="177.59" y="103.5" ></text>
+</g>
+<g >
+<title>Analyze_rule.regexp_prefilter_of_rule.regex_prefilter_fun (10,050 us, 0.04%)</title><rect x="162.2" y="253" width="0.5" height="15.0" fill="rgb(243,186,41)" rx="2" ry="2" />
+<text  x="165.18" y="263.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_deep (10,050 us, 0.04%)</title><rect x="180.2" y="61" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="183.19" y="71.5" ></text>
+</g>
+<g >
+<title>Match_taint_spec.taint_config_of_rule (502,511 us, 1.76%)</title><rect x="1363.0" y="221" width="24.3" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="1365.97" y="231.5" >M..</text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (50,250 us, 0.18%)</title><rect x="1387.6" y="237" width="2.4" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="1390.57" y="247.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (10,050 us, 0.04%)</title><rect x="294.6" y="61" width="0.5" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="297.62" y="71.5" ></text>
+</g>
+<g >
+<title>Octoscanner 0.1.0 (2,743,835 us, 9.63%)</title><rect x="10.0" y="285" width="132.9" height="15.0" fill="rgb(238,132,36)" rx="2" ry="2" />
+<text  x="13.00" y="295.5" >Octoscanner 0.1.0</text>
+</g>
+<g >
+<title>C code (25,126 us, 0.09%)</title><rect x="415.6" y="125" width="1.2" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="418.63" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (78,539 us, 0.28%)</title><rect x="123.8" y="141" width="3.8" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="126.77" y="151.5" ></text>
+</g>
+<g >
+<title>python_index::build_program_model_from_summaries (46,520 us, 0.16%)</title><rect x="10.5" y="221" width="2.3" height="15.0" fill="rgb(237,188,36)" rx="2" ry="2" />
+<text  x="13.51" y="231.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.transfer (10,050 us, 0.04%)</title><rect x="402.0" y="61" width="0.5" height="15.0" fill="rgb(241,94,40)" rx="2" ry="2" />
+<text  x="404.99" y="71.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (11,506 us, 0.04%)</title><rect x="89.1" y="61" width="0.5" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="92.09" y="71.5" ></text>
+</g>
+<g >
+<title>Parse_python.tokens.token (20,101 us, 0.07%)</title><rect x="403.9" y="77" width="1.0" height="15.0" fill="rgb(245,165,44)" rx="2" ry="2" />
+<text  x="406.94" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::run_steps (11,006 us, 0.04%)</title><rect x="34.8" y="93" width="0.6" height="15.0" fill="rgb(240,122,39)" rx="2" ry="2" />
+<text  x="37.82" y="103.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="165.6" y="189" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="168.58" y="199.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (15,075 us, 0.05%)</title><rect x="168.0" y="93" width="0.7" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="171.02" y="103.5" ></text>
+</g>
+<g >
+<title>FileIndexSummary]::drop_in_place (48,521 us, 0.17%)</title><rect x="10.4" y="237" width="2.4" height="15.0" fill="rgb(252,199,52)" rx="2" ry="2" />
+<text  x="13.41" y="247.5" ></text>
+</g>
+<g >
+<title>Taint tracking (567,836 us, 1.99%)</title><rect x="1362.5" y="269" width="27.5" height="15.0" fill="rgb(243,123,42)" rx="2" ry="2" />
+<text  x="1365.49" y="279.5" >T..</text>
+</g>
+<g >
+<title>names::text_matches (11,005 us, 0.04%)</title><rect x="71.6" y="189" width="0.6" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="74.63" y="199.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_env (25,514 us, 0.09%)</title><rect x="70.4" y="173" width="1.2" height="15.0" fill="rgb(237,86,35)" rx="2" ry="2" />
+<text  x="73.40" y="183.5" ></text>
+</g>
+<g >
+<title>chain::record_cfg_facts (35,016 us, 0.12%)</title><rect x="15.3" y="205" width="1.7" height="15.0" fill="rgb(237,129,35)" rx="2" ry="2" />
+<text  x="18.31" y="215.5" ></text>
+</g>
+<g >
+<title>python_index::leads_of (13,508 us, 0.05%)</title><rect x="11.8" y="125" width="0.6" height="15.0" fill="rgb(242,188,41)" rx="2" ry="2" />
+<text  x="14.79" y="135.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.matches_of_xpatterns (497,486 us, 1.75%)</title><rect x="1363.2" y="109" width="24.1" height="15.0" fill="rgb(242,102,40)" rx="2" ry="2" />
+<text  x="1366.22" y="119.5" >M..</text>
+</g>
+<g >
+<title>Match_tainting_mode.check_rule (512,561 us, 1.80%)</title><rect x="1362.7" y="237" width="24.9" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="1365.73" y="247.5" >M..</text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (13,006 us, 0.05%)</title><rect x="89.1" y="221" width="0.6" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="92.09" y="231.5" ></text>
+</g>
+<g >
+<title>relower_relevant_cfgs::call_mut (9,005 us, 0.03%)</title><rect x="90.1" y="237" width="0.5" height="15.0" fill="rgb(236,187,34)" rx="2" ry="2" />
+<text  x="93.13" y="247.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (10,050 us, 0.04%)</title><rect x="209.7" y="77" width="0.4" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="212.65" y="87.5" ></text>
+</g>
+<g >
+<title>FunctionCfg::add (11,504 us, 0.04%)</title><rect x="16.4" y="157" width="0.6" height="15.0" fill="rgb(253,188,53)" rx="2" ry="2" />
+<text  x="19.45" y="167.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check (427,135 us, 1.50%)</title><rect x="1366.6" y="93" width="20.7" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="1369.63" y="103.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (15,075 us, 0.05%)</title><rect x="1366.6" y="61" width="0.8" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="1369.63" y="71.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by_key (10,005 us, 0.04%)</title><rect x="62.3" y="93" width="0.5" height="15.0" fill="rgb(243,117,42)" rx="2" ry="2" />
+<text  x="65.30" y="103.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker (10,050 us, 0.04%)</title><rect x="402.0" y="109" width="0.5" height="15.0" fill="rgb(238,94,36)" rx="2" ry="2" />
+<text  x="404.99" y="119.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (10,050 us, 0.04%)</title><rect x="298.5" y="141" width="0.5" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="301.52" y="151.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker (45,226 us, 0.16%)</title><rect x="397.4" y="77" width="2.2" height="15.0" fill="rgb(238,94,36)" rx="2" ry="2" />
+<text  x="400.37" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (30,150 us, 0.11%)</title><rect x="411.2" y="93" width="1.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="414.24" y="103.5" ></text>
+</g>
+<g >
+<title>compiler::compile_positive_formula (36,517 us, 0.13%)</title><rect x="81.8" y="205" width="1.8" height="15.0" fill="rgb(226,149,23)" rx="2" ry="2" />
+<text  x="84.79" y="215.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (20,101 us, 0.07%)</title><rect x="257.1" y="77" width="1.0" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="260.13" y="87.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmts_deep (35,175 us, 0.12%)</title><rect x="192.6" y="93" width="1.7" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="195.61" y="103.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (15,075 us, 0.05%)</title><rect x="181.4" y="93" width="0.7" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="184.41" y="103.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.evaluate_formula_kind (15,075 us, 0.05%)</title><rect x="163.6" y="205" width="0.8" height="15.0" fill="rgb(248,102,48)" rx="2" ry="2" />
+<text  x="166.64" y="215.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.update (15,075 us, 0.05%)</title><rect x="417.1" y="61" width="0.7" height="15.0" fill="rgb(245,94,45)" rx="2" ry="2" />
+<text  x="420.09" y="71.5" ></text>
+</g>
+<g >
+<title>ts_parser__reduce (36,017 us, 0.13%)</title><rect x="86.3" y="93" width="1.8" height="15.0" fill="rgb(246,121,46)" rx="2" ry="2" />
+<text  x="89.32" y="103.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (10,050 us, 0.04%)</title><rect x="187.7" y="93" width="0.5" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="190.74" y="103.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="412.9" y="93" width="0.8" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="415.95" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_expr (15,075 us, 0.05%)</title><rect x="304.4" y="125" width="0.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="307.36" y="135.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (55,276 us, 0.19%)</title><rect x="390.5" y="141" width="2.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="393.55" y="151.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check (10,050 us, 0.04%)</title><rect x="386.9" y="205" width="0.5" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="389.90" y="215.5" ></text>
+</g>
+<g >
+<title>Parse_rule_formula.parse_pair_old.parse_listi (15,075 us, 0.05%)</title><rect x="434.6" y="173" width="0.7" height="15.0" fill="rgb(234,165,32)" rx="2" ry="2" />
+<text  x="437.62" y="183.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::handle_class_def (36,016 us, 0.13%)</title><rect x="29.6" y="205" width="1.8" height="15.0" fill="rgb(246,167,45)" rx="2" ry="2" />
+<text  x="32.63" y="215.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep (20,100 us, 0.07%)</title><rect x="177.0" y="93" width="1.0" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="180.03" y="103.5" ></text>
+</g>
+<g >
+<title>names::same_import (17,009 us, 0.06%)</title><rect x="67.9" y="93" width="0.9" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="70.93" y="103.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.update (20,100 us, 0.07%)</title><rect x="417.8" y="77" width="1.0" height="15.0" fill="rgb(245,94,45)" rx="2" ry="2" />
+<text  x="420.82" y="87.5" ></text>
+</g>
+<g >
+<title>Visit_function_defs.visitor#visit_definition (30,150 us, 0.11%)</title><rect x="1387.6" y="189" width="1.4" height="15.0" fill="rgb(247,129,46)" rx="2" ry="2" />
+<text  x="1390.57" y="199.5" ></text>
+</g>
+<g >
+<title>python_index::resolve_file_calls_with_resolver (32,514 us, 0.11%)</title><rect x="11.1" y="157" width="1.6" height="15.0" fill="rgb(238,188,37)" rx="2" ry="2" />
+<text  x="14.11" y="167.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (20,100 us, 0.07%)</title><rect x="412.9" y="141" width="1.0" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="415.95" y="151.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.matches_of_patterns (442,207 us, 1.55%)</title><rect x="387.4" y="205" width="21.4" height="15.0" fill="rgb(242,102,40)" rx="2" ry="2" />
+<text  x="390.38" y="215.5" >M..</text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_stmt (95,475 us, 0.34%)</title><rect x="299.2" y="173" width="4.7" height="15.0" fill="rgb(227,102,25)" rx="2" ry="2" />
+<text  x="302.25" y="183.5" ></text>
+</g>
+<g >
+<title>Parse_python.parse_with (236,181 us, 0.83%)</title><rect x="421.7" y="141" width="11.5" height="15.0" fill="rgb(235,165,33)" rx="2" ry="2" />
+<text  x="424.71" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (226,129 us, 0.79%)</title><rect x="282.9" y="109" width="11.0" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="285.94" y="119.5" ></text>
+</g>
+<g >
+<title>Runtime and C libraries (4,065,327 us, 14.27%)</title><rect x="1165.5" y="269" width="197.0" height="15.0" fill="rgb(237,172,36)" rx="2" ry="2" />
+<text  x="1168.52" y="279.5" >Runtime and C libraries</text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_definition (35,175 us, 0.12%)</title><rect x="295.1" y="141" width="1.7" height="15.0" fill="rgb(247,102,46)" rx="2" ry="2" />
+<text  x="298.11" y="151.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.update_svalue (15,075 us, 0.05%)</title><rect x="400.0" y="93" width="0.8" height="15.0" fill="rgb(245,94,44)" rx="2" ry="2" />
+<text  x="403.05" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_compiled_pattern (28,513 us, 0.10%)</title><rect x="34.6" y="173" width="1.4" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="37.62" y="183.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (115,578 us, 0.41%)</title><rect x="285.9" y="61" width="5.6" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="288.86" y="71.5" ></text>
+</g>
+<g >
+<title>AST_generic_helpers.range_visitor#visit_stmt (10,050 us, 0.04%)</title><rect x="409.3" y="93" width="0.5" height="15.0" fill="rgb(227,159,25)" rx="2" ry="2" />
+<text  x="412.30" y="103.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (50,251 us, 0.18%)</title><rect x="182.1" y="77" width="2.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="185.14" y="87.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (10,050 us, 0.04%)</title><rect x="173.9" y="61" width="0.4" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="176.86" y="71.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (20,100 us, 0.07%)</title><rect x="412.9" y="125" width="1.0" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="415.95" y="135.5" ></text>
+</g>
+<g >
+<title>all (28,482,481 us, 100%)</title><rect x="10.0" y="301" width="1380.0" height="15.0" fill="rgb(255,230,55)" rx="2" ry="2" />
+<text  x="13.00" y="311.5" ></text>
+</g>
+<g >
+<title>ts_parser__condense_stack (13,508 us, 0.05%)</title><rect x="122.7" y="77" width="0.7" height="15.0" fill="rgb(242,121,40)" rx="2" ry="2" />
+<text  x="125.73" y="87.5" ></text>
+</g>
+<g >
+<title>bind::bind_taint_specs_inner (87,543 us, 0.31%)</title><rect x="134.9" y="221" width="4.3" height="15.0" fill="rgb(244,129,43)" rx="2" ry="2" />
+<text  x="137.94" y="231.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.set_svalue_ref (10,050 us, 0.04%)</title><rect x="399.6" y="93" width="0.4" height="15.0" fill="rgb(245,94,44)" rx="2" ry="2" />
+<text  x="402.56" y="103.5" ></text>
+</g>
+<g >
+<title>names::resolve (117,052 us, 0.41%)</title><rect x="21.8" y="189" width="5.6" height="15.0" fill="rgb(244,181,43)" rx="2" ry="2" />
+<text  x="24.75" y="199.5" ></text>
+</g>
+<g >
+<title>Pfff_or_tree_sitter.run (125,629 us, 0.44%)</title><rect x="402.7" y="173" width="6.1" height="15.0" fill="rgb(243,195,41)" rx="2" ry="2" />
+<text  x="405.72" y="183.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (82,040 us, 0.29%)</title><rect x="123.8" y="173" width="3.9" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="126.77" y="183.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (10,050 us, 0.04%)</title><rect x="293.9" y="93" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="296.89" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (55,275 us, 0.19%)</title><rect x="171.9" y="125" width="2.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="174.91" y="135.5" ></text>
+</g>
+<g >
+<title>Parsing (1,005,015 us, 3.53%)</title><rect x="386.9" y="269" width="48.7" height="15.0" fill="rgb(243,165,42)" rx="2" ry="2" />
+<text  x="389.90" y="279.5" >Pars..</text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_root (10,050 us, 0.04%)</title><rect x="193.6" y="61" width="0.5" height="15.0" fill="rgb(241,205,39)" rx="2" ry="2" />
+<text  x="196.58" y="71.5" ></text>
+</g>
+<g >
+<title>Dataflow_tainting.fixpoint_aux (15,075 us, 0.05%)</title><rect x="1389.3" y="157" width="0.7" height="15.0" fill="rgb(246,94,45)" rx="2" ry="2" />
+<text  x="1392.27" y="167.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (12,506 us, 0.04%)</title><rect x="89.1" y="109" width="0.6" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="92.09" y="119.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_call_candidates (16,008 us, 0.06%)</title><rect x="34.7" y="157" width="0.8" height="15.0" fill="rgb(238,122,36)" rx="2" ry="2" />
+<text  x="37.70" y="167.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (106,052 us, 0.37%)</title><rect x="83.9" y="173" width="5.2" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="86.95" y="183.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (39,519 us, 0.14%)</title><rect x="27.5" y="125" width="1.9" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="30.50" y="135.5" ></text>
+</g>
+<g >
+<title>ts_parser__set_cached_token (24,512 us, 0.09%)</title><rect x="117.6" y="61" width="1.2" height="15.0" fill="rgb(245,121,44)" rx="2" ry="2" />
+<text  x="120.64" y="71.5" ></text>
+</g>
+<g >
+<title>Parse_target.parse_and_resolve_name (442,207 us, 1.55%)</title><rect x="387.4" y="189" width="21.4" height="15.0" fill="rgb(241,165,40)" rx="2" ry="2" />
+<text  x="390.38" y="199.5" >P..</text>
+</g>
+<g >
+<title>AST_generic_helpers.extract_ranges_with_anys (15,075 us, 0.05%)</title><rect x="409.1" y="173" width="0.7" height="15.0" fill="rgb(244,159,43)" rx="2" ry="2" />
+<text  x="412.05" y="183.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (15,075 us, 0.05%)</title><rect x="271.0" y="61" width="0.7" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="274.01" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (205,604 us, 0.72%)</title><rect x="53.2" y="141" width="10.0" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="56.19" y="151.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="1388.1" y="141" width="0.4" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="1391.05" y="151.5" ></text>
+</g>
+<g >
+<title>Naming_AST.resolve (40,200 us, 0.14%)</title><rect x="409.1" y="189" width="1.9" height="15.0" fill="rgb(244,117,43)" rx="2" ry="2" />
+<text  x="412.05" y="199.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::join_nested (50,027 us, 0.18%)</title><rect x="66.3" y="157" width="2.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="69.33" y="167.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (124,061 us, 0.44%)</title><rect x="55.1" y="77" width="6.0" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="58.13" y="87.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_expr (15,075 us, 0.05%)</title><rect x="296.1" y="77" width="0.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="299.08" y="87.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmts_deep (50,251 us, 0.18%)</title><rect x="291.5" y="77" width="2.4" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="294.46" y="87.5" ></text>
+</g>
+<g >
+<title>bind::unanalyzed_matches (72,035 us, 0.25%)</title><rect x="139.2" y="237" width="3.5" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="142.18" y="247.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_stmt (10,050 us, 0.04%)</title><rect x="187.7" y="109" width="0.5" height="15.0" fill="rgb(227,102,25)" rx="2" ry="2" />
+<text  x="190.74" y="119.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (35,176 us, 0.12%)</title><rect x="391.0" y="77" width="1.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="394.04" y="87.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (155,777 us, 0.55%)</title><rect x="393.2" y="125" width="7.6" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="396.23" y="135.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (39,017 us, 0.14%)</title><rect x="25.5" y="109" width="1.9" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="28.51" y="119.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (768,386 us, 2.70%)</title><rect x="90.6" y="205" width="37.2" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="93.56" y="215.5" >pyt..</text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (10,050 us, 0.04%)</title><rect x="188.5" y="109" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="191.47" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (391,956 us, 1.38%)</title><rect x="191.4" y="109" width="19.0" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="194.39" y="119.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (21,012 us, 0.07%)</title><rect x="133.8" y="253" width="1.0" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="136.76" y="263.5" ></text>
+</g>
+<g >
+<title>ts_parser__advance (572,789 us, 2.01%)</title><rect x="93.9" y="77" width="27.7" height="15.0" fill="rgb(251,121,51)" rx="2" ry="2" />
+<text  x="96.86" y="87.5" >t..</text>
+</g>
+<g >
+<title>OptRuleMatcher::eval_formula (39,019 us, 0.14%)</title><rect x="34.4" y="205" width="1.9" height="15.0" fill="rgb(226,122,23)" rx="2" ry="2" />
+<text  x="37.38" y="215.5" ></text>
+</g>
+<g >
+<title>compiler::compile_rules (43,521 us, 0.15%)</title><rect x="32.2" y="253" width="2.1" height="15.0" fill="rgb(244,149,43)" rx="2" ry="2" />
+<text  x="35.18" y="263.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (10,050 us, 0.04%)</title><rect x="186.3" y="93" width="0.5" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="189.28" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (15,075 us, 0.05%)</title><rect x="180.7" y="77" width="0.7" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="183.68" y="87.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (15,075 us, 0.05%)</title><rect x="178.2" y="61" width="0.8" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="181.24" y="71.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="192.1" y="93" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="195.12" y="103.5" ></text>
+</g>
+<g >
+<title>Match_tainting_mode.check_fundef (20,100 us, 0.07%)</title><rect x="1387.6" y="157" width="0.9" height="15.0" fill="rgb(246,102,45)" rx="2" ry="2" />
+<text  x="1390.57" y="167.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_env (23,013 us, 0.08%)</title><rect x="64.2" y="157" width="1.1" height="15.0" fill="rgb(237,86,35)" rx="2" ry="2" />
+<text  x="67.17" y="167.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (354,150 us, 1.24%)</title><rect x="14.8" y="253" width="17.1" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="17.77" y="263.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="409.3" y="77" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="412.30" y="87.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (685,346 us, 2.41%)</title><rect x="90.6" y="141" width="33.2" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="93.56" y="151.5" >pa..</text>
+</g>
+<g >
+<title>Lowerer::lower_current (12,506 us, 0.04%)</title><rect x="89.1" y="173" width="0.6" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="92.09" y="183.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (35,175 us, 0.12%)</title><rect x="167.3" y="141" width="1.7" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="170.29" y="151.5" ></text>
+</g>
+<g >
+<title>Parse_python.parse_with (110,554 us, 0.39%)</title><rect x="402.7" y="109" width="5.4" height="15.0" fill="rgb(235,165,33)" rx="2" ry="2" />
+<text  x="405.72" y="119.5" ></text>
+</g>
+<g >
+<title>ts_parser__lex (238,619 us, 0.84%)</title><rect x="95.5" y="61" width="11.5" height="15.0" fill="rgb(252,121,52)" rx="2" ry="2" />
+<text  x="98.48" y="71.5" ></text>
+</g>
+<g >
+<title>Matching_generic.m_bracket (50,251 us, 0.18%)</title><rect x="291.5" y="93" width="2.4" height="15.0" fill="rgb(234,102,32)" rx="2" ry="2" />
+<text  x="294.46" y="103.5" ></text>
+</g>
+<g >
+<title>Parse_target.run_analyses_after_name_resolution (40,200 us, 0.14%)</title><rect x="411.0" y="189" width="1.9" height="15.0" fill="rgb(247,165,46)" rx="2" ry="2" />
+<text  x="414.00" y="199.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker (10,050 us, 0.04%)</title><rect x="1389.3" y="141" width="0.5" height="15.0" fill="rgb(238,94,36)" rx="2" ry="2" />
+<text  x="1392.27" y="151.5" ></text>
+</g>
+<g >
+<title>Operating system (186,093 us, 0.65%)</title><rect x="72.7" y="269" width="9.0" height="15.0" fill="rgb(231,131,29)" rx="2" ry="2" />
+<text  x="75.72" y="279.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (162,073 us, 0.57%)</title><rect x="21.7" y="221" width="7.8" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="24.68" y="231.5" ></text>
+</g>
+<g >
+<title>Naming_AST.with_class_or_type_binding (25,125 us, 0.09%)</title><rect x="389.3" y="125" width="1.2" height="15.0" fill="rgb(243,117,42)" rx="2" ry="2" />
+<text  x="392.33" y="135.5" ></text>
+</g>
+<g >
+<title>Parsing_stat.default_stat (15,075 us, 0.05%)</title><rect x="432.4" y="125" width="0.8" height="15.0" fill="rgb(229,165,26)" rx="2" ry="2" />
+<text  x="435.43" y="135.5" ></text>
+</g>
+<g >
+<title>Match_taint_spec.source_sink_matches_of_taint_rule (502,511 us, 1.76%)</title><rect x="1363.0" y="205" width="24.3" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="1365.97" y="215.5" >M..</text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="304.4" y="93" width="0.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="307.36" y="103.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (95,477 us, 0.34%)</title><rect x="250.6" y="77" width="4.6" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="253.55" y="87.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;!&gt;) (15,075 us, 0.05%)</title><rect x="283.4" y="93" width="0.8" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="286.42" y="103.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (20,100 us, 0.07%)</title><rect x="387.6" y="125" width="1.0" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="390.63" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (36,018 us, 0.13%)</title><rect x="27.6" y="77" width="1.8" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="30.62" y="87.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmt (10,050 us, 0.04%)</title><rect x="274.7" y="77" width="0.4" height="15.0" fill="rgb(227,205,25)" rx="2" ry="2" />
+<text  x="277.66" y="87.5" ></text>
+</g>
+<g >
+<title>Pfff_or_tree_sitter.run_either (110,554 us, 0.39%)</title><rect x="402.7" y="157" width="5.4" height="15.0" fill="rgb(240,195,38)" rx="2" ry="2" />
+<text  x="405.72" y="167.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (175,588 us, 0.62%)</title><rect x="53.8" y="125" width="8.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="56.80" y="135.5" ></text>
+</g>
+<g >
+<title>FunctionCfg]::drop_in_place (8,506 us, 0.03%)</title><rect x="134.3" y="237" width="0.4" height="15.0" fill="rgb(252,188,52)" rx="2" ry="2" />
+<text  x="137.31" y="247.5" ></text>
+</g>
+<g >
+<title>Opengrep 2.2.0 (25,738,646 us, 90.37%)</title><rect x="142.9" y="285" width="1247.1" height="15.0" fill="rgb(237,131,35)" rx="2" ry="2" />
+<text  x="145.94" y="295.5" >Opengrep 2.2.0</text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (30,151 us, 0.11%)</title><rect x="281.0" y="61" width="1.4" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="283.99" y="71.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="305.3" y="173" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="308.33" y="183.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.set_svalue_ref (15,075 us, 0.05%)</title><rect x="418.8" y="125" width="0.7" height="15.0" fill="rgb(245,94,44)" rx="2" ry="2" />
+<text  x="421.79" y="135.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (40,201 us, 0.14%)</title><rect x="390.8" y="125" width="1.9" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="393.79" y="135.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="299.5" y="141" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="302.49" y="151.5" ></text>
+</g>
+<g >
+<title>Match_patterns.match_sts_sts (10,050 us, 0.04%)</title><rect x="194.3" y="93" width="0.5" height="15.0" fill="rgb(234,102,32)" rx="2" ry="2" />
+<text  x="197.31" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_expr (20,100 us, 0.07%)</title><rect x="275.1" y="109" width="1.0" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="278.14" y="119.5" ></text>
+</g>
+<g >
+<title>PythonIndexState::resolve_file_calls_into (38,016 us, 0.13%)</title><rect x="10.8" y="173" width="1.9" height="15.0" fill="rgb(245,204,44)" rx="2" ry="2" />
+<text  x="13.85" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (10,004 us, 0.04%)</title><rect x="35.5" y="157" width="0.5" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="38.52" y="167.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmts_deep (10,050 us, 0.04%)</title><rect x="303.4" y="109" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="306.39" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check (2,899,465 us, 10.18%)</title><rect x="165.6" y="205" width="140.5" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="168.58" y="215.5" >Match_patterns.ch..</text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep_implict (10,050 us, 0.04%)</title><rect x="180.2" y="77" width="0.5" height="15.0" fill="rgb(238,205,36)" rx="2" ry="2" />
+<text  x="183.19" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (99,050 us, 0.35%)</title><rect x="45.8" y="141" width="4.8" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="48.77" y="151.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (20,100 us, 0.07%)</title><rect x="175.6" y="77" width="0.9" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="178.57" y="87.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="409.1" y="157" width="0.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="412.05" y="167.5" ></text>
+</g>
+<g >
+<title>C code (15,075 us, 0.05%)</title><rect x="173.1" y="61" width="0.8" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="176.13" y="71.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="184.1" y="61" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="187.09" y="71.5" ></text>
+</g>
+<g >
+<title>matcher_opt::merge_slots (48,026 us, 0.17%)</title><rect x="66.4" y="141" width="2.4" height="15.0" fill="rgb(237,86,35)" rx="2" ry="2" />
+<text  x="69.42" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (80,400 us, 0.28%)</title><rect x="300.0" y="141" width="3.9" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="302.98" y="151.5" ></text>
+</g>
+<g >
+<title>names::imported_matches (11,506 us, 0.04%)</title><rect x="62.3" y="125" width="0.6" height="15.0" fill="rgb(238,181,36)" rx="2" ry="2" />
+<text  x="65.30" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (11,507 us, 0.04%)</title><rect x="54.4" y="93" width="0.6" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="57.45" y="103.5" ></text>
+</g>
+<g >
+<title>Visit_function_defs.visitor#visit_definition (40,200 us, 0.14%)</title><rect x="400.8" y="141" width="1.9" height="15.0" fill="rgb(247,129,46)" rx="2" ry="2" />
+<text  x="403.78" y="151.5" ></text>
+</g>
+<g >
+<title>C code (15,075 us, 0.05%)</title><rect x="200.4" y="61" width="0.7" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="203.40" y="71.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.fixpoint_with_env (40,200 us, 0.14%)</title><rect x="416.8" y="125" width="2.0" height="15.0" fill="rgb(237,94,35)" rx="2" ry="2" />
+<text  x="419.84" y="135.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (35,175 us, 0.12%)</title><rect x="388.8" y="141" width="1.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="391.85" y="151.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::eval_pattern_ref (31,015 us, 0.11%)</title><rect x="34.6" y="189" width="1.5" height="15.0" fill="rgb(245,122,44)" rx="2" ry="2" />
+<text  x="37.55" y="199.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (65,327 us, 0.23%)</title><rect x="246.2" y="61" width="3.1" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="249.17" y="71.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (15,075 us, 0.05%)</title><rect x="182.1" y="61" width="0.8" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="185.14" y="71.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (39,519 us, 0.14%)</title><rect x="27.5" y="141" width="1.9" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="30.50" y="151.5" ></text>
+</g>
+<g >
+<title>AST_generic_helpers.range_visitor#visit_stmt (15,075 us, 0.05%)</title><rect x="409.1" y="141" width="0.7" height="15.0" fill="rgb(227,159,25)" rx="2" ry="2" />
+<text  x="412.05" y="151.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (41,019 us, 0.14%)</title><rect x="27.4" y="173" width="2.0" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="30.43" y="183.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (195,977 us, 0.69%)</title><rect x="393.2" y="157" width="9.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="396.23" y="167.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_deep (15,075 us, 0.05%)</title><rect x="178.2" y="77" width="0.8" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="181.24" y="87.5" ></text>
+</g>
+<g >
+<title>ByteSpan, usize)]::sort_unstable (14,508 us, 0.05%)</title><rect x="65.6" y="157" width="0.7" height="15.0" fill="rgb(241,156,40)" rx="2" ry="2" />
+<text  x="68.57" y="167.5" ></text>
+</g>
+<g >
+<title>ts_language_table_entry (61,031 us, 0.21%)</title><rect x="90.7" y="93" width="3.0" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="93.71" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_stmt_sequence (47,023 us, 0.17%)</title><rect x="50.6" y="157" width="2.2" height="15.0" fill="rgb(251,122,51)" rx="2" ry="2" />
+<text  x="53.57" y="167.5" ></text>
+</g>
+<g >
+<title>Operating system (1,402,010 us, 4.92%)</title><rect x="306.8" y="269" width="67.9" height="15.0" fill="rgb(231,131,29)" rx="2" ry="2" />
+<text  x="309.80" y="279.5" >Operati..</text>
+</g>
+<g >
+<title>Analyze_rule.regexp_prefilter_of_formula (10,050 us, 0.04%)</title><rect x="162.2" y="237" width="0.5" height="15.0" fill="rgb(226,186,23)" rx="2" ry="2" />
+<text  x="165.18" y="247.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep_implict (105,528 us, 0.37%)</title><rect x="203.6" y="61" width="5.1" height="15.0" fill="rgb(238,205,36)" rx="2" ry="2" />
+<text  x="206.56" y="71.5" ></text>
+</g>
+<g >
+<title>Parse_python.tokens.token (40,201 us, 0.14%)</title><rect x="423.4" y="109" width="2.0" height="15.0" fill="rgb(245,165,44)" rx="2" ry="2" />
+<text  x="426.42" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (25,125 us, 0.09%)</title><rect x="298.0" y="157" width="1.2" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="301.03" y="167.5" ></text>
+</g>
+<g >
+<title>ts_parser__reduce (217,109 us, 0.76%)</title><rect x="107.0" y="61" width="10.6" height="15.0" fill="rgb(246,121,46)" rx="2" ry="2" />
+<text  x="110.05" y="71.5" ></text>
+</g>
+<g >
+<title>control_flow::ControlFlow&gt;&gt; (18,510 us, 0.06%)</title><rect x="132.6" y="253" width="0.9" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="135.57" y="263.5" ></text>
+</g>
+<g >
+<title>Analyze_rule.compute_final_cnf (10,050 us, 0.04%)</title><rect x="162.2" y="221" width="0.5" height="15.0" fill="rgb(249,186,48)" rx="2" ry="2" />
+<text  x="165.18" y="231.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (9,004 us, 0.03%)</title><rect x="13.6" y="173" width="0.5" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="16.64" y="183.5" ></text>
+</g>
+<g >
+<title>Match_patterns.get_facts_of_stmt (10,050 us, 0.04%)</title><rect x="299.5" y="157" width="0.5" height="15.0" fill="rgb(227,102,25)" rx="2" ry="2" />
+<text  x="302.49" y="167.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (75,538 us, 0.27%)</title><rect x="123.8" y="93" width="3.6" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="126.77" y="103.5" ></text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (35,517 us, 0.12%)</title><rect x="81.8" y="157" width="1.8" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="84.84" y="167.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="393.2" y="109" width="0.8" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="396.23" y="119.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (40,200 us, 0.14%)</title><rect x="411.0" y="157" width="1.9" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="414.00" y="167.5" ></text>
+</g>
+<g >
+<title>compiler::compile_conjunction (37,517 us, 0.13%)</title><rect x="81.7" y="221" width="1.9" height="15.0" fill="rgb(247,149,46)" rx="2" ry="2" />
+<text  x="84.74" y="231.5" ></text>
+</g>
+<g >
+<title>C code (20,101 us, 0.07%)</title><rect x="391.8" y="61" width="0.9" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="394.77" y="71.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (119,058 us, 0.42%)</title><rect x="83.9" y="237" width="5.8" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="86.95" y="247.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="419.0" y="93" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="422.04" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (118,059 us, 0.41%)</title><rect x="55.2" y="61" width="5.7" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="58.23" y="71.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmt (15,075 us, 0.05%)</title><rect x="300.0" y="109" width="0.7" height="15.0" fill="rgb(227,205,25)" rx="2" ry="2" />
+<text  x="302.98" y="119.5" ></text>
+</g>
+<g >
+<title>Pfff_or_tree_sitter.run (241,206 us, 0.85%)</title><rect x="421.7" y="205" width="11.7" height="15.0" fill="rgb(243,195,41)" rx="2" ry="2" />
+<text  x="424.71" y="215.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="299.5" y="93" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="302.49" y="103.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="393.2" y="77" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="396.23" y="87.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (12,506 us, 0.04%)</title><rect x="89.1" y="125" width="0.6" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="92.09" y="135.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_hit (56,029 us, 0.20%)</title><rect x="68.9" y="189" width="2.7" height="15.0" fill="rgb(232,86,30)" rx="2" ry="2" />
+<text  x="71.92" y="199.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_name (10,050 us, 0.04%)</title><rect x="268.8" y="61" width="0.5" height="15.0" fill="rgb(241,205,40)" rx="2" ry="2" />
+<text  x="271.81" y="71.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (150,753 us, 0.53%)</title><rect x="284.2" y="93" width="7.3" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="287.15" y="103.5" ></text>
+</g>
+<g >
+<title>Naming_AST.with_class_or_type_binding (10,050 us, 0.04%)</title><rect x="410.5" y="157" width="0.5" height="15.0" fill="rgb(243,117,42)" rx="2" ry="2" />
+<text  x="413.51" y="167.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (276,381 us, 0.97%)</title><rect x="213.1" y="93" width="13.4" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="216.06" y="103.5" ></text>
+</g>
+<g >
+<title>Parse_rule.parse_file (10,050 us, 0.04%)</title><rect x="433.9" y="237" width="0.5" height="15.0" fill="rgb(237,165,35)" rx="2" ry="2" />
+<text  x="436.89" y="247.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_function_definition (20,100 us, 0.07%)</title><rect x="300.0" y="125" width="1.0" height="15.0" fill="rgb(247,205,46)" rx="2" ry="2" />
+<text  x="302.98" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (12,506 us, 0.04%)</title><rect x="89.1" y="157" width="0.6" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="92.09" y="167.5" ></text>
+</g>
+<g >
+<title>Dataflow_tainting.transfer (10,050 us, 0.04%)</title><rect x="1389.3" y="93" width="0.5" height="15.0" fill="rgb(241,94,40)" rx="2" ry="2" />
+<text  x="1392.27" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (15,075 us, 0.05%)</title><rect x="272.5" y="77" width="0.7" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="275.47" y="87.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse_with_options (106,052 us, 0.37%)</title><rect x="83.9" y="141" width="5.2" height="15.0" fill="rgb(244,121,43)" rx="2" ry="2" />
+<text  x="86.95" y="151.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="296.1" y="61" width="0.7" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="299.08" y="71.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (35,176 us, 0.12%)</title><rect x="280.7" y="77" width="1.7" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="283.74" y="87.5" ></text>
+</g>
+<g >
+<title>Building the program model (452,690 us, 1.59%)</title><rect x="10.0" y="269" width="21.9" height="15.0" fill="rgb(236,117,34)" rx="2" ry="2" />
+<text  x="13.00" y="279.5" >B..</text>
+</g>
+<g >
+<title>Analyze_rule.regexp_prefilter_of_rule (15,075 us, 0.05%)</title><rect x="161.4" y="253" width="0.8" height="15.0" fill="rgb(237,186,35)" rx="2" ry="2" />
+<text  x="164.44" y="263.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_deep (20,100 us, 0.07%)</title><rect x="167.8" y="109" width="0.9" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="170.78" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (60,300 us, 0.21%)</title><rect x="166.1" y="189" width="2.9" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="169.07" y="199.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (74,538 us, 0.26%)</title><rect x="123.8" y="77" width="3.6" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="126.77" y="87.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (25,512 us, 0.09%)</title><rect x="25.5" y="93" width="1.2" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="28.51" y="103.5" ></text>
+</g>
+<g >
+<title>Parse_rule_formula.parse_pair_old (15,075 us, 0.05%)</title><rect x="434.6" y="141" width="0.7" height="15.0" fill="rgb(243,165,41)" rx="2" ry="2" />
+<text  x="437.62" y="151.5" ></text>
+</g>
+<g >
+<title>Visit_function_defs.visitor#visit_definition (20,100 us, 0.07%)</title><rect x="1389.0" y="221" width="1.0" height="15.0" fill="rgb(247,129,46)" rx="2" ry="2" />
+<text  x="1392.03" y="231.5" ></text>
+</g>
+<g >
+<title>Taint_timing.accum (15,075 us, 0.05%)</title><rect x="1389.3" y="173" width="0.7" height="15.0" fill="rgb(229,123,27)" rx="2" ry="2" />
+<text  x="1392.27" y="183.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (50,250 us, 0.18%)</title><rect x="301.0" y="125" width="2.4" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="303.95" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::run_steps (8,504 us, 0.03%)</title><rect x="61.2" y="109" width="0.4" height="15.0" fill="rgb(240,122,39)" rx="2" ry="2" />
+<text  x="64.16" y="119.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.fixpoint_with_env (45,226 us, 0.16%)</title><rect x="397.4" y="93" width="2.2" height="15.0" fill="rgb(237,94,35)" rx="2" ry="2" />
+<text  x="400.37" y="103.5" ></text>
+</g>
+<g >
+<title>C code (15,075 us, 0.05%)</title><rect x="1365.9" y="93" width="0.7" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="1368.90" y="103.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (180,902 us, 0.64%)</title><rect x="412.9" y="189" width="8.8" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="415.95" y="199.5" ></text>
+</g>
+<g >
+<title>Parsing_helpers.tokenize_and_adjust_pos.adjust_info (65,327 us, 0.23%)</title><rect x="404.9" y="77" width="3.2" height="15.0" fill="rgb(248,165,47)" rx="2" ry="2" />
+<text  x="407.91" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (2,643,190 us, 9.28%)</title><rect x="169.7" y="173" width="128.1" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="172.72" y="183.5" >AST_generic.iter..</text>
+</g>
+<g >
+<title>Pfff_or_tree_sitter.run_parser (236,181 us, 0.83%)</title><rect x="421.7" y="173" width="11.5" height="15.0" fill="rgb(240,195,39)" rx="2" ry="2" />
+<text  x="424.71" y="183.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse_with_options (684,846 us, 2.40%)</title><rect x="90.6" y="109" width="33.1" height="15.0" fill="rgb(244,121,43)" rx="2" ry="2" />
+<text  x="93.56" y="119.5" >ts..</text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (40,519 us, 0.14%)</title><rect x="27.4" y="157" width="2.0" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="30.45" y="167.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (25,125 us, 0.09%)</title><rect x="411.5" y="77" width="1.2" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="414.49" y="87.5" ></text>
+</g>
+<g >
+<title>Pfff_or_tree_sitter.throw_tokens (110,554 us, 0.39%)</title><rect x="402.7" y="125" width="5.4" height="15.0" fill="rgb(242,195,41)" rx="2" ry="2" />
+<text  x="405.72" y="135.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.matches_of_xpatterns (452,257 us, 1.59%)</title><rect x="386.9" y="221" width="21.9" height="15.0" fill="rgb(242,102,40)" rx="2" ry="2" />
+<text  x="389.90" y="231.5" >M..</text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (10,050 us, 0.04%)</title><rect x="1386.6" y="61" width="0.5" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="1389.59" y="71.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (15,075 us, 0.05%)</title><rect x="177.3" y="61" width="0.7" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="180.27" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::track (27,514 us, 0.10%)</title><rect x="22.6" y="157" width="1.3" height="15.0" fill="rgb(242,181,40)" rx="2" ry="2" />
+<text  x="25.60" y="167.5" ></text>
+</g>
+<g >
+<title>Resolver::enter (10,006 us, 0.04%)</title><rect x="25.0" y="125" width="0.5" height="15.0" fill="rgb(240,181,38)" rx="2" ry="2" />
+<text  x="28.03" y="135.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (95,475 us, 0.34%)</title><rect x="174.6" y="141" width="4.6" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="177.59" y="151.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (79,539 us, 0.28%)</title><rect x="123.8" y="157" width="3.8" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="126.77" y="167.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.run (15,075 us, 0.05%)</title><rect x="417.1" y="77" width="0.7" height="15.0" fill="rgb(243,94,41)" rx="2" ry="2" />
+<text  x="420.09" y="87.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (150,752 us, 0.53%)</title><rect x="412.9" y="157" width="7.4" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="415.95" y="167.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (1,396,976 us, 4.90%)</title><rect x="210.4" y="125" width="67.7" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="213.38" y="135.5" >Matchin..</text>
+</g>
+<g >
+<title>OptRuleMatcher::match_compiled_pattern (382,691 us, 1.34%)</title><rect x="45.0" y="173" width="18.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="48.00" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (51,526 us, 0.18%)</title><rect x="46.7" y="61" width="2.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="49.74" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::eval_pattern_ref (458,732 us, 1.61%)</title><rect x="43.1" y="189" width="22.2" height="15.0" fill="rgb(245,122,44)" rx="2" ry="2" />
+<text  x="46.06" y="199.5" >O..</text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (125,562 us, 0.44%)</title><rect x="55.1" y="93" width="6.1" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="58.08" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_body (49,523 us, 0.17%)</title><rect x="25.0" y="157" width="2.4" height="15.0" fill="rgb(250,181,49)" rx="2" ry="2" />
+<text  x="28.00" y="167.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (95,475 us, 0.34%)</title><rect x="174.6" y="157" width="4.6" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="177.59" y="167.5" ></text>
+</g>
+<g >
+<title>Sites::inside (15,508 us, 0.05%)</title><rect x="140.1" y="205" width="0.8" height="15.0" fill="rgb(245,149,44)" rx="2" ry="2" />
+<text  x="143.11" y="215.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="392.7" y="125" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="395.74" y="135.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::walk_block (22,009 us, 0.08%)</title><rect x="30.1" y="189" width="1.1" height="15.0" fill="rgb(240,167,39)" rx="2" ry="2" />
+<text  x="33.09" y="199.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.transfer (15,075 us, 0.05%)</title><rect x="418.1" y="61" width="0.7" height="15.0" fill="rgb(241,94,40)" rx="2" ry="2" />
+<text  x="421.06" y="71.5" ></text>
+</g>
+<g >
+<title>ts_language_lookup (46,023 us, 0.16%)</title><rect x="91.4" y="77" width="2.3" height="15.0" fill="rgb(236,121,34)" rx="2" ry="2" />
+<text  x="94.44" y="87.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (25,125 us, 0.09%)</title><rect x="298.0" y="173" width="1.2" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="301.03" y="183.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (25,125 us, 0.09%)</title><rect x="293.9" y="109" width="1.2" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="296.89" y="119.5" ></text>
+</g>
+<g >
+<title>Matching_generic.wipe_wildcard_imports (10,050 us, 0.04%)</title><rect x="272.0" y="61" width="0.5" height="15.0" fill="rgb(235,102,33)" rx="2" ry="2" />
+<text  x="274.98" y="71.5" ></text>
+</g>
+<g >
+<title>Match_taint_spec.find_range_w_metas (502,511 us, 1.76%)</title><rect x="1363.0" y="173" width="24.3" height="15.0" fill="rgb(230,102,28)" rx="2" ry="2" />
+<text  x="1365.97" y="183.5" >M..</text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (1,085,425 us, 3.81%)</title><rect x="212.8" y="109" width="52.6" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="215.82" y="119.5" >AST_g..</text>
+</g>
+<g >
+<title>bind::collect_sites (14,507 us, 0.05%)</title><rect x="141.3" y="205" width="0.7" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="144.29" y="215.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.run (10,050 us, 0.04%)</title><rect x="1389.3" y="125" width="0.5" height="15.0" fill="rgb(243,94,41)" rx="2" ry="2" />
+<text  x="1392.27" y="135.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (30,150 us, 0.11%)</title><rect x="179.9" y="109" width="1.5" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="182.95" y="119.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::with (28,014 us, 0.10%)</title><rect x="81.9" y="125" width="1.4" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="84.94" y="135.5" ></text>
+</g>
+<g >
+<title>ts_parser__balance_subtree (23,012 us, 0.08%)</title><rect x="121.6" y="77" width="1.1" height="15.0" fill="rgb(246,121,46)" rx="2" ry="2" />
+<text  x="124.61" y="87.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_stmt (286,430 us, 1.01%)</title><rect x="280.0" y="141" width="13.9" height="15.0" fill="rgb(227,102,25)" rx="2" ry="2" />
+<text  x="283.01" y="151.5" ></text>
+</g>
+<g >
+<title>Analyze_rule.or_step1 (10,050 us, 0.04%)</title><rect x="162.2" y="189" width="0.5" height="15.0" fill="rgb(233,186,31)" rx="2" ry="2" />
+<text  x="165.18" y="199.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (10,050 us, 0.04%)</title><rect x="301.4" y="93" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="304.44" y="103.5" ></text>
+</g>
+<g >
+<title>Visit_function_defs.visitor#visit_definition (30,150 us, 0.11%)</title><rect x="420.3" y="173" width="1.4" height="15.0" fill="rgb(247,129,46)" rx="2" ry="2" />
+<text  x="423.25" y="183.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (45,225 us, 0.16%)</title><rect x="186.0" y="125" width="2.2" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="189.04" y="135.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::walk_block (43,519 us, 0.15%)</title><rect x="29.6" y="221" width="2.1" height="15.0" fill="rgb(240,167,39)" rx="2" ry="2" />
+<text  x="32.63" y="231.5" ></text>
+</g>
+<g >
+<title>Sites::of (8,504 us, 0.03%)</title><rect x="140.9" y="205" width="0.4" height="15.0" fill="rgb(243,149,42)" rx="2" ry="2" />
+<text  x="143.86" y="215.5" ></text>
+</g>
+<g >
+<title>Match_patterns.match_sts_sts (10,050 us, 0.04%)</title><rect x="213.3" y="77" width="0.5" height="15.0" fill="rgb(234,102,32)" rx="2" ry="2" />
+<text  x="216.30" y="87.5" ></text>
+</g>
+<g >
+<title>bind::collect_rval_sites (20,010 us, 0.07%)</title><rect x="137.5" y="189" width="1.0" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="140.49" y="199.5" ></text>
+</g>
+<g >
+<title>MatchHit]::drop_in_place (18,009 us, 0.06%)</title><rect x="42.2" y="189" width="0.8" height="15.0" fill="rgb(252,102,52)" rx="2" ry="2" />
+<text  x="45.16" y="199.5" ></text>
+</g>
+<g >
+<title>semantics::align_call (9,005 us, 0.03%)</title><rect x="49.7" y="77" width="0.5" height="15.0" fill="rgb(230,176,28)" rx="2" ry="2" />
+<text  x="52.72" y="87.5" ></text>
+</g>
+<g >
+<title>Other (251,256 us, 0.88%)</title><rect x="374.7" y="269" width="12.2" height="15.0" fill="rgb(240,101,38)" rx="2" ry="2" />
+<text  x="377.72" y="279.5" ></text>
+</g>
+<g >
+<title>Match_tainting_mode.check_rule (30,150 us, 0.11%)</title><rect x="1387.6" y="173" width="1.4" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="1390.57" y="183.5" ></text>
+</g>
+<g >
+<title>python_cfg::lower_function_def (87,533 us, 0.31%)</title><rect x="17.4" y="189" width="4.3" height="15.0" fill="rgb(246,188,45)" rx="2" ry="2" />
+<text  x="20.44" y="199.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_exact_children (26,014 us, 0.09%)</title><rect x="51.0" y="109" width="1.3" height="15.0" fill="rgb(248,122,47)" rx="2" ry="2" />
+<text  x="54.01" y="119.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_deep (70,352 us, 0.25%)</title><rect x="196.7" y="61" width="3.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="199.75" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (49,523 us, 0.17%)</title><rect x="25.0" y="141" width="2.4" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="28.00" y="151.5" ></text>
+</g>
+<g >
+<title>Python_to_generic.stmt_aux (15,075 us, 0.05%)</title><rect x="408.1" y="141" width="0.7" height="15.0" fill="rgb(246,204,45)" rx="2" ry="2" />
+<text  x="411.08" y="151.5" ></text>
+</g>
+<g >
+<title>Dataflow_tainting.fixpoint_aux (10,050 us, 0.04%)</title><rect x="1388.5" y="125" width="0.5" height="15.0" fill="rgb(246,94,45)" rx="2" ry="2" />
+<text  x="1391.54" y="135.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.evaluate_formula (15,075 us, 0.05%)</title><rect x="163.6" y="221" width="0.8" height="15.0" fill="rgb(226,102,23)" rx="2" ry="2" />
+<text  x="166.64" y="231.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (19,510 us, 0.07%)</title><rect x="51.1" y="61" width="1.0" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="54.13" y="71.5" ></text>
+</g>
+<g >
+<title>ts_tree_delete (50,526 us, 0.18%)</title><rect x="127.8" y="205" width="2.5" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="130.82" y="215.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="412.9" y="109" width="0.8" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="415.95" y="119.5" ></text>
+</g>
+<g >
+<title>Matching patterns (840,420 us, 2.95%)</title><rect x="31.9" y="269" width="40.8" height="15.0" fill="rgb(242,102,40)" rx="2" ry="2" />
+<text  x="34.93" y="279.5" >Mat..</text>
+</g>
+<g >
+<title>ts_parser_parse (97,548 us, 0.34%)</title><rect x="84.4" y="125" width="4.7" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="87.36" y="135.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (684,846 us, 2.40%)</title><rect x="90.6" y="125" width="33.1" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="93.56" y="135.5" >py..</text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (13,008 us, 0.05%)</title><rect x="34.8" y="109" width="0.6" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="37.77" y="119.5" ></text>
+</g>
+<g >
+<title>ts_parser__advance (86,542 us, 0.30%)</title><rect x="84.5" y="109" width="4.1" height="15.0" fill="rgb(251,121,51)" rx="2" ry="2" />
+<text  x="87.46" y="119.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="293.2" y="61" width="0.4" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="296.16" y="71.5" ></text>
+</g>
+<g >
+<title>compiler::compile_single_rule (45,520 us, 0.16%)</title><rect x="81.7" y="237" width="2.2" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="84.74" y="247.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.run (20,100 us, 0.07%)</title><rect x="417.8" y="93" width="1.0" height="15.0" fill="rgb(243,94,41)" rx="2" ry="2" />
+<text  x="420.82" y="103.5" ></text>
+</g>
+<g >
+<title>CompiledPlan::build (10,004 us, 0.04%)</title><rect x="33.0" y="237" width="0.5" height="15.0" fill="rgb(238,165,37)" rx="2" ry="2" />
+<text  x="36.00" y="247.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (8,505 us, 0.03%)</title><rect x="90.1" y="189" width="0.4" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="93.13" y="199.5" ></text>
+</g>
+<g >
+<title>Option)]]::concat (9,505 us, 0.03%)</title><rect x="66.5" y="125" width="0.5" height="15.0" fill="rgb(232,122,30)" rx="2" ry="2" />
+<text  x="69.54" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (15,008 us, 0.05%)</title><rect x="34.7" y="125" width="0.8" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="37.74" y="135.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (10,005 us, 0.04%)</title><rect x="19.7" y="109" width="0.5" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="22.67" y="119.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="304.4" y="109" width="0.7" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="307.36" y="119.5" ></text>
+</g>
+<g >
+<title>Parse_target.run_analyses_after_name_resolution (55,276 us, 0.19%)</title><rect x="390.5" y="157" width="2.7" height="15.0" fill="rgb(247,165,46)" rx="2" ry="2" />
+<text  x="393.55" y="167.5" ></text>
+</g>
+<g >
+<title>compiler::compile_single_rule (16,008 us, 0.06%)</title><rect x="33.5" y="237" width="0.8" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="36.51" y="247.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (80,401 us, 0.28%)</title><rect x="181.4" y="109" width="3.9" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="184.41" y="119.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (15,075 us, 0.05%)</title><rect x="301.9" y="93" width="0.8" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="304.93" y="103.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (10,050 us, 0.04%)</title><rect x="298.0" y="141" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="301.03" y="151.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (819,412 us, 2.88%)</title><rect x="90.6" y="221" width="39.7" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="93.56" y="231.5" >oct..</text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (30,150 us, 0.11%)</title><rect x="1387.6" y="205" width="1.4" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="1390.57" y="215.5" ></text>
+</g>
+<g >
+<title>Parse_rule_formula.parse_pair_old.parse_listi (10,050 us, 0.04%)</title><rect x="434.9" y="125" width="0.4" height="15.0" fill="rgb(234,165,32)" rx="2" ry="2" />
+<text  x="437.86" y="135.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="387.9" y="77" width="0.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="390.87" y="87.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_field (20,101 us, 0.07%)</title><rect x="296.8" y="141" width="1.0" height="15.0" fill="rgb(241,102,40)" rx="2" ry="2" />
+<text  x="299.81" y="151.5" ></text>
+</g>
+<g >
+<title>Pfff_or_tree_sitter.run_either (236,181 us, 0.83%)</title><rect x="421.7" y="189" width="11.5" height="15.0" fill="rgb(240,195,38)" rx="2" ry="2" />
+<text  x="424.71" y="199.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_call (8,504 us, 0.03%)</title><rect x="18.9" y="141" width="0.4" height="15.0" fill="rgb(230,136,28)" rx="2" ry="2" />
+<text  x="21.87" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (25,125 us, 0.09%)</title><rect x="180.2" y="93" width="1.2" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="183.19" y="103.5" ></text>
+</g>
+<g >
+<title>Parse_target.just_resolve_name (266,327 us, 0.94%)</title><rect x="408.8" y="205" width="12.9" height="15.0" fill="rgb(241,165,40)" rx="2" ry="2" />
+<text  x="411.81" y="215.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (13,006 us, 0.05%)</title><rect x="89.1" y="205" width="0.6" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="92.09" y="215.5" ></text>
+</g>
+<g >
+<title>Match_tainting_mode.check_fundef_with_cfg (10,050 us, 0.04%)</title><rect x="1388.5" y="157" width="0.5" height="15.0" fill="rgb(244,102,43)" rx="2" ry="2" />
+<text  x="1391.54" y="167.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (15,075 us, 0.05%)</title><rect x="304.4" y="61" width="0.7" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="307.36" y="71.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.evaluate_formula (15,075 us, 0.05%)</title><rect x="163.6" y="189" width="0.8" height="15.0" fill="rgb(226,102,23)" rx="2" ry="2" />
+<text  x="166.64" y="199.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.update (10,050 us, 0.04%)</title><rect x="402.0" y="77" width="0.5" height="15.0" fill="rgb(245,94,45)" rx="2" ry="2" />
+<text  x="404.99" y="87.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (10,050 us, 0.04%)</title><rect x="276.8" y="61" width="0.5" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="279.85" y="71.5" ></text>
+</g>
+<g >
+<title>AST_generic_helpers.range_of_any_opt (10,050 us, 0.04%)</title><rect x="262.0" y="61" width="0.5" height="15.0" fill="rgb(240,159,38)" rx="2" ry="2" />
+<text  x="265.00" y="71.5" ></text>
+</g>
+<g >
+<title>names::meant_names (13,007 us, 0.05%)</title><rect x="68.1" y="77" width="0.7" height="15.0" fill="rgb(243,181,42)" rx="2" ry="2" />
+<text  x="71.12" y="87.5" ></text>
+</g>
+<g >
+<title>Match_taint_spec.concat_map_with_expls (502,511 us, 1.76%)</title><rect x="1363.0" y="189" width="24.3" height="15.0" fill="rgb(233,102,31)" rx="2" ry="2" />
+<text  x="1365.97" y="199.5" >M..</text>
+</g>
+<g >
+<title>Parse_rule.parse_and_filter_invalid_rules (30,150 us, 0.11%)</title><rect x="433.9" y="253" width="1.4" height="15.0" fill="rgb(244,165,43)" rx="2" ry="2" />
+<text  x="436.89" y="263.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (82,540 us, 0.29%)</title><rect x="123.8" y="189" width="4.0" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="126.77" y="199.5" ></text>
+</g>
+<g >
+<title>Visit_function_defs.visitor#visit_definition (130,652 us, 0.46%)</title><rect x="413.9" y="141" width="6.4" height="15.0" fill="rgb(247,129,46)" rx="2" ry="2" />
+<text  x="416.92" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (15,075 us, 0.05%)</title><rect x="302.7" y="77" width="0.7" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="305.66" y="87.5" ></text>
+</g>
+<g >
+<title>Parsing_helpers.tokenize_and_adjust_pos.tokens_aux (85,428 us, 0.30%)</title><rect x="403.9" y="93" width="4.2" height="15.0" fill="rgb(246,165,45)" rx="2" ry="2" />
+<text  x="406.94" y="103.5" ></text>
+</g>
+<g >
+<title>Parse_rule.parse_generic_ast (20,100 us, 0.07%)</title><rect x="434.4" y="237" width="0.9" height="15.0" fill="rgb(238,165,36)" rx="2" ry="2" />
+<text  x="437.37" y="247.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (30,150 us, 0.11%)</title><rect x="276.6" y="93" width="1.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="279.61" y="103.5" ></text>
+</g>
+<g >
+<title>matcher::match_file_with_mode (747,377 us, 2.62%)</title><rect x="36.4" y="237" width="36.3" height="15.0" fill="rgb(250,86,49)" rx="2" ry="2" />
+<text  x="39.44" y="247.5" >mat..</text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="386.9" y="173" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="389.90" y="183.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (10,050 us, 0.04%)</title><rect x="187.7" y="77" width="0.5" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="190.74" y="87.5" ></text>
+</g>
+<g >
+<title>matcher_opt::match_file_opt_with_mode (41,019 us, 0.14%)</title><rect x="34.3" y="221" width="2.0" height="15.0" fill="rgb(250,86,49)" rx="2" ry="2" />
+<text  x="37.28" y="231.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_for (9,503 us, 0.03%)</title><rect x="18.3" y="157" width="0.4" height="15.0" fill="rgb(242,136,41)" rx="2" ry="2" />
+<text  x="21.26" y="167.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (25,125 us, 0.09%)</title><rect x="273.9" y="93" width="1.2" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="276.93" y="103.5" ></text>
+</g>
+<g >
+<title>Matching patterns (3,381,875 us, 11.87%)</title><rect x="142.9" y="269" width="163.9" height="15.0" fill="rgb(242,102,40)" rx="2" ry="2" />
+<text  x="145.94" y="279.5" >Matching patterns</text>
+</g>
+<g >
+<title>parser_pool::with_parser (28,014 us, 0.10%)</title><rect x="81.9" y="141" width="1.4" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="84.94" y="151.5" ></text>
+</g>
+<g >
+<title>Parse_rule_formula.parse_pair_old (15,075 us, 0.05%)</title><rect x="434.6" y="189" width="0.7" height="15.0" fill="rgb(243,165,41)" rx="2" ry="2" />
+<text  x="437.62" y="199.5" ></text>
+</g>
+<g >
+<title>ts_tree_delete (8,504 us, 0.03%)</title><rect x="89.7" y="237" width="0.4" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="92.72" y="247.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (106,052 us, 0.37%)</title><rect x="83.9" y="189" width="5.2" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="86.95" y="199.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (45,017 us, 0.16%)</title><rect x="18.7" y="157" width="2.2" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="21.72" y="167.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::with (106,052 us, 0.37%)</title><rect x="83.9" y="205" width="5.2" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="86.95" y="215.5" ></text>
+</g>
+<g >
+<title>octo_lang::lower_file_to_cfgs (142,056 us, 0.50%)</title><rect x="14.8" y="237" width="6.9" height="15.0" fill="rgb(237,196,35)" rx="2" ry="2" />
+<text  x="17.80" y="247.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (40,200 us, 0.14%)</title><rect x="411.0" y="125" width="1.9" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="414.00" y="135.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.set_svalue_ref (10,050 us, 0.04%)</title><rect x="421.2" y="157" width="0.5" height="15.0" fill="rgb(245,94,44)" rx="2" ry="2" />
+<text  x="424.23" y="167.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (216,076 us, 0.76%)</title><rect x="179.2" y="157" width="10.5" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="182.22" y="167.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="275.4" y="61" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="278.39" y="71.5" ></text>
+</g>
+<g >
+<title>Match_tainting_mode.check_rules (562,811 us, 1.98%)</title><rect x="1362.7" y="253" width="27.3" height="15.0" fill="rgb(244,102,43)" rx="2" ry="2" />
+<text  x="1365.73" y="263.5" >M..</text>
+</g>
+<g >
+<title>matcher_opt::match_file_opt_with_mode (745,876 us, 2.62%)</title><rect x="36.5" y="221" width="36.2" height="15.0" fill="rgb(250,86,49)" rx="2" ry="2" />
+<text  x="39.51" y="231.5" >mat..</text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (10,050 us, 0.04%)</title><rect x="277.3" y="61" width="0.5" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="280.34" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::eval_formula (678,845 us, 2.38%)</title><rect x="39.3" y="205" width="32.9" height="15.0" fill="rgb(226,122,23)" rx="2" ry="2" />
+<text  x="42.28" y="215.5" >Op..</text>
+</g>
+<g >
+<title>Matching_generic.wipe_wildcard_imports (10,050 us, 0.04%)</title><rect x="294.6" y="77" width="0.5" height="15.0" fill="rgb(235,102,33)" rx="2" ry="2" />
+<text  x="297.62" y="87.5" ></text>
+</g>
+<g >
+<title>Visit_function_defs.visitor#visit_definition (140,702 us, 0.49%)</title><rect x="394.0" y="109" width="6.8" height="15.0" fill="rgb(247,129,46)" rx="2" ry="2" />
+<text  x="396.96" y="119.5" ></text>
+</g>
+<g >
+<title>matcher::match_file_with_mode (41,019 us, 0.14%)</title><rect x="34.3" y="237" width="2.0" height="15.0" fill="rgb(250,86,49)" rx="2" ry="2" />
+<text  x="37.28" y="247.5" ></text>
+</g>
+<g >
+<title>python_index::extract_file_index_summary (49,521 us, 0.17%)</title><rect x="29.5" y="237" width="2.4" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="32.53" y="247.5" ></text>
+</g>
+<g >
+<title>ts_stack_halted_version_count (18,509 us, 0.06%)</title><rect x="86.7" y="77" width="0.9" height="15.0" fill="rgb(238,121,36)" rx="2" ry="2" />
+<text  x="89.73" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (50,251 us, 0.18%)</title><rect x="258.6" y="77" width="2.4" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="261.59" y="87.5" ></text>
+</g>
+<g >
+<title>python_names::import_bindings (10,007 us, 0.04%)</title><rect x="23.5" y="141" width="0.4" height="15.0" fill="rgb(240,188,39)" rx="2" ry="2" />
+<text  x="26.45" y="151.5" ></text>
+</g>
+<g >
+<title>matcher_opt::remap_cached_hit (30,017 us, 0.11%)</title><rect x="63.8" y="173" width="1.5" height="15.0" fill="rgb(232,86,30)" rx="2" ry="2" />
+<text  x="66.83" y="183.5" ></text>
+</g>
+<g >
+<title>compiler::compile_pattern_scalar (35,517 us, 0.12%)</title><rect x="81.8" y="189" width="1.8" height="15.0" fill="rgb(238,149,36)" rx="2" ry="2" />
+<text  x="84.84" y="199.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (161,579 us, 0.57%)</title><rect x="134.8" y="253" width="7.9" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="137.85" y="263.5" ></text>
+</g>
+<g >
+<title>AST_generic_helpers.extract_ranges_with_anys (20,100 us, 0.07%)</title><rect x="387.6" y="141" width="1.0" height="15.0" fill="rgb(244,159,43)" rx="2" ry="2" />
+<text  x="390.63" y="151.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (10,050 us, 0.04%)</title><rect x="176.5" y="93" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="179.54" y="103.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmts_deep (30,151 us, 0.11%)</title><rect x="214.3" y="61" width="1.4" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="217.28" y="71.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_if (18,509 us, 0.06%)</title><rect x="19.5" y="141" width="0.9" height="15.0" fill="rgb(237,136,35)" rx="2" ry="2" />
+<text  x="22.55" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (95,476 us, 0.34%)</title><rect x="181.4" y="125" width="4.6" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="184.41" y="135.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.check_rule (452,257 us, 1.59%)</title><rect x="386.9" y="253" width="21.9" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="389.90" y="263.5" >M..</text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (10,004 us, 0.04%)</title><rect x="35.5" y="141" width="0.5" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="38.52" y="151.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (20,100 us, 0.07%)</title><rect x="188.2" y="125" width="1.0" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="191.23" y="135.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="387.9" y="93" width="0.7" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="390.87" y="103.5" ></text>
+</g>
+<g >
+<title>AST_generic_helpers.range_visitor#visit_stmt (15,075 us, 0.05%)</title><rect x="387.9" y="61" width="0.7" height="15.0" fill="rgb(227,159,25)" rx="2" ry="2" />
+<text  x="390.87" y="71.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (25,125 us, 0.09%)</title><rect x="186.0" y="109" width="1.3" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="189.04" y="119.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_deep (20,100 us, 0.07%)</title><rect x="177.0" y="77" width="1.0" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="180.03" y="87.5" ></text>
+</g>
+<g >
+<title>Parse_target.just_resolve_name (316,578 us, 1.11%)</title><rect x="387.4" y="173" width="15.3" height="15.0" fill="rgb(241,165,40)" rx="2" ry="2" />
+<text  x="390.38" y="183.5" ></text>
+</g>
+<g >
+<title>Parse_rule.parse_search_fields (15,075 us, 0.05%)</title><rect x="434.6" y="205" width="0.7" height="15.0" fill="rgb(245,165,44)" rx="2" ry="2" />
+<text  x="437.62" y="215.5" ></text>
+</g>
+<g >
+<title>python_index::resolve_call (20,511 us, 0.07%)</title><rect x="11.7" y="141" width="1.0" height="15.0" fill="rgb(230,188,28)" rx="2" ry="2" />
+<text  x="14.70" y="151.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (40,201 us, 0.14%)</title><rect x="390.8" y="109" width="1.9" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="393.79" y="119.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.no_cycles_in_svalue (15,075 us, 0.05%)</title><rect x="418.8" y="109" width="0.7" height="15.0" fill="rgb(245,94,44)" rx="2" ry="2" />
+<text  x="421.79" y="119.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (20,101 us, 0.07%)</title><rect x="255.9" y="61" width="1.0" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="258.91" y="71.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (2,231,139 us, 7.83%)</title><rect x="189.7" y="157" width="108.1" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="192.69" y="167.5" >VisitorsRunti..</text>
+</g>
+<g >
+<title>ImportedNames::has (10,005 us, 0.04%)</title><rect x="62.3" y="109" width="0.5" height="15.0" fill="rgb(230,142,28)" rx="2" ry="2" />
+<text  x="65.30" y="119.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (20,509 us, 0.07%)</title><rect x="24.0" y="141" width="1.0" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="26.96" y="151.5" ></text>
+</g>
+<g >
+<title>nesting::add_left_behind (12,004 us, 0.04%)</title><rect x="16.4" y="189" width="0.6" height="15.0" fill="rgb(248,197,48)" rx="2" ry="2" />
+<text  x="19.42" y="199.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="303.9" y="157" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="306.87" y="167.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_expr (15,075 us, 0.05%)</title><rect x="264.7" y="77" width="0.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="267.68" y="87.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (55,275 us, 0.19%)</title><rect x="269.8" y="77" width="2.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="272.79" y="87.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (127,562 us, 0.45%)</title><rect x="83.9" y="253" width="6.2" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="86.95" y="263.5" ></text>
+</g>
+<g >
+<title>FunctionCfg]::iter (11,504 us, 0.04%)</title><rect x="16.4" y="173" width="0.6" height="15.0" fill="rgb(240,188,38)" rx="2" ry="2" />
+<text  x="19.45" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (9,004 us, 0.03%)</title><rect x="35.5" y="125" width="0.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="38.52" y="135.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (20,100 us, 0.07%)</title><rect x="389.3" y="93" width="1.0" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="392.33" y="103.5" ></text>
+</g>
+<g >
+<title>python_cfg::lower_nested_function_defs (96,537 us, 0.34%)</title><rect x="17.0" y="205" width="4.7" height="15.0" fill="rgb(239,188,37)" rx="2" ry="2" />
+<text  x="20.00" y="215.5" ></text>
+</g>
+<g >
+<title>AST_generic_helpers.range_visitor#visit_stmt (20,100 us, 0.07%)</title><rect x="387.6" y="109" width="1.0" height="15.0" fill="rgb(227,159,25)" rx="2" ry="2" />
+<text  x="390.63" y="119.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_order (15,075 us, 0.05%)</title><rect x="397.4" y="61" width="0.7" height="15.0" fill="rgb(243,94,41)" rx="2" ry="2" />
+<text  x="400.37" y="71.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="385.4" y="237" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="388.44" y="247.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (12,506 us, 0.04%)</title><rect x="24.3" y="125" width="0.7" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="27.35" y="135.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (40,200 us, 0.14%)</title><rect x="411.0" y="141" width="1.9" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="414.00" y="151.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (155,777 us, 0.55%)</title><rect x="393.2" y="141" width="7.6" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="396.23" y="151.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.run (10,050 us, 0.04%)</title><rect x="402.0" y="93" width="0.5" height="15.0" fill="rgb(243,94,41)" rx="2" ry="2" />
+<text  x="404.99" y="103.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="410.5" y="141" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="413.51" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.wipe_wildcard_imports (15,075 us, 0.05%)</title><rect x="302.7" y="93" width="0.7" height="15.0" fill="rgb(235,102,33)" rx="2" ry="2" />
+<text  x="305.66" y="103.5" ></text>
+</g>
+<g >
+<title>Pfff_or_tree_sitter.throw_tokens (236,181 us, 0.83%)</title><rect x="421.7" y="157" width="11.5" height="15.0" fill="rgb(242,195,41)" rx="2" ry="2" />
+<text  x="424.71" y="167.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (28,014 us, 0.10%)</title><rect x="81.9" y="93" width="1.4" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="84.94" y="103.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (10,005 us, 0.04%)</title><rect x="19.7" y="125" width="0.5" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="22.67" y="135.5" ></text>
+</g>
+<g >
+<title>Match_tainting_mode.check_rules (507,533 us, 1.78%)</title><rect x="408.8" y="253" width="24.6" height="15.0" fill="rgb(244,102,43)" rx="2" ry="2" />
+<text  x="411.81" y="263.5" >M..</text>
+</g>
+<g >
+<title>C code (65,327 us, 0.23%)</title><rect x="429.3" y="93" width="3.1" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="432.26" y="103.5" ></text>
+</g>
+<g >
+<title>PythonIndexAdapter::build_model (53,024 us, 0.19%)</title><rect x="10.4" y="253" width="2.6" height="15.0" fill="rgb(236,204,34)" rx="2" ry="2" />
+<text  x="13.41" y="263.5" ></text>
+</g>
+<g >
+<title>ts_subtree_release (43,022 us, 0.15%)</title><rect x="128.2" y="189" width="2.1" height="15.0" fill="rgb(247,121,46)" rx="2" ry="2" />
+<text  x="131.18" y="199.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse_with_options (28,014 us, 0.10%)</title><rect x="81.9" y="61" width="1.4" height="15.0" fill="rgb(244,121,43)" rx="2" ry="2" />
+<text  x="84.94" y="71.5" ></text>
+</g>
+<g >
+<title>names::resolve (15,504 us, 0.05%)</title><rect x="13.3" y="221" width="0.8" height="15.0" fill="rgb(244,181,43)" rx="2" ry="2" />
+<text  x="16.32" y="231.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="304.4" y="157" width="0.7" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="307.36" y="167.5" ></text>
+</g>
+<g >
+<title>python_index::build_program_model_with_state (46,520 us, 0.16%)</title><rect x="10.5" y="205" width="2.3" height="15.0" fill="rgb(245,188,45)" rx="2" ry="2" />
+<text  x="13.51" y="215.5" ></text>
+</g>
+<g >
+<title>Python_to_generic.list_stmt (15,075 us, 0.05%)</title><rect x="408.1" y="157" width="0.7" height="15.0" fill="rgb(227,204,25)" rx="2" ry="2" />
+<text  x="411.08" y="167.5" ></text>
+</g>
+<g >
+<title>compiler::compile_rules (45,520 us, 0.16%)</title><rect x="81.7" y="253" width="2.2" height="15.0" fill="rgb(244,149,43)" rx="2" ry="2" />
+<text  x="84.74" y="263.5" ></text>
+</g>
+<g >
+<title>bind::bind_chain_bases (21,511 us, 0.08%)</title><rect x="136.2" y="205" width="1.0" height="15.0" fill="rgb(239,129,37)" rx="2" ry="2" />
+<text  x="139.15" y="215.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep_implict (80,402 us, 0.28%)</title><rect x="196.3" y="77" width="3.9" height="15.0" fill="rgb(238,205,36)" rx="2" ry="2" />
+<text  x="199.26" y="87.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_root (25,125 us, 0.09%)</title><rect x="170.7" y="93" width="1.2" height="15.0" fill="rgb(241,205,39)" rx="2" ry="2" />
+<text  x="173.70" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::join_nested (72,039 us, 0.25%)</title><rect x="65.3" y="189" width="3.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="68.28" y="199.5" ></text>
+</g>
+<g >
+<title>Parsing_helpers.tokenize_and_adjust_pos.adjust_info (145,729 us, 0.51%)</title><rect x="425.4" y="109" width="7.0" height="15.0" fill="rgb(248,165,47)" rx="2" ry="2" />
+<text  x="428.37" y="119.5" ></text>
+</g>
+<g >
+<title>Resolver::define (9,502 us, 0.03%)</title><rect x="22.1" y="157" width="0.4" height="15.0" fill="rgb(246,181,46)" rx="2" ry="2" />
+<text  x="25.07" y="167.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="304.4" y="141" width="0.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="307.36" y="151.5" ></text>
+</g>
+<g >
+<title>compiler::compile_conjunction (10,004 us, 0.04%)</title><rect x="33.5" y="221" width="0.5" height="15.0" fill="rgb(247,149,46)" rx="2" ry="2" />
+<text  x="36.53" y="231.5" ></text>
+</g>
+<g >
+<title>python_cfg::lower_file_to_cfgs (141,556 us, 0.50%)</title><rect x="14.8" y="221" width="6.9" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="17.82" y="231.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_stmt (9,005 us, 0.03%)</title><rect x="19.7" y="93" width="0.4" height="15.0" fill="rgb(227,136,25)" rx="2" ry="2" />
+<text  x="22.69" y="103.5" ></text>
+</g>
+<g >
+<title>octo_lang::with_names (15,504 us, 0.05%)</title><rect x="13.3" y="237" width="0.8" height="15.0" fill="rgb(243,196,42)" rx="2" ry="2" />
+<text  x="16.32" y="247.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (2,824,090 us, 9.92%)</title><rect x="169.0" y="189" width="136.8" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="171.99" y="199.5" >Matching_visitor...</text>
+</g>
+<g >
+<title>C code (25,126 us, 0.09%)</title><rect x="160.2" y="205" width="1.2" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="163.23" y="215.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (25,125 us, 0.09%)</title><rect x="409.8" y="173" width="1.2" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="412.78" y="183.5" ></text>
+</g>
+<g >
+<title>relower_relevant_cfgs::call_once (9,005 us, 0.03%)</title><rect x="90.1" y="253" width="0.5" height="15.0" fill="rgb(251,187,51)" rx="2" ry="2" />
+<text  x="93.13" y="263.5" ></text>
+</g>
+<g >
+<title>Analyze_rule.and_step1 (10,050 us, 0.04%)</title><rect x="162.2" y="205" width="0.5" height="15.0" fill="rgb(233,186,31)" rx="2" ry="2" />
+<text  x="165.18" y="215.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (28,014 us, 0.10%)</title><rect x="81.9" y="109" width="1.4" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="84.94" y="119.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.no_cycles_in_svalue (10,050 us, 0.04%)</title><rect x="421.2" y="141" width="0.5" height="15.0" fill="rgb(245,94,44)" rx="2" ry="2" />
+<text  x="424.23" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_attribute (10,050 us, 0.04%)</title><rect x="305.3" y="157" width="0.5" height="15.0" fill="rgb(240,102,38)" rx="2" ry="2" />
+<text  x="308.33" y="167.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep (10,050 us, 0.04%)</title><rect x="285.1" y="61" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="288.13" y="71.5" ></text>
+</g>
+<g >
+<title>C code (15,075 us, 0.05%)</title><rect x="249.8" y="77" width="0.8" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="252.82" y="87.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.matches_of_formula (452,257 us, 1.59%)</title><rect x="386.9" y="237" width="21.9" height="15.0" fill="rgb(226,102,23)" rx="2" ry="2" />
+<text  x="389.90" y="247.5" >M..</text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="303.4" y="93" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="306.39" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_body (9,004 us, 0.03%)</title><rect x="13.6" y="189" width="0.5" height="15.0" fill="rgb(250,181,49)" rx="2" ry="2" />
+<text  x="16.64" y="199.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (106,052 us, 0.37%)</title><rect x="83.9" y="157" width="5.2" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="86.95" y="167.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="389.3" y="61" width="0.8" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="392.33" y="71.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (236,179 us, 0.83%)</title><rect x="282.4" y="125" width="11.5" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="285.45" y="135.5" ></text>
+</g>
+<g >
+<title>bind::collect_sites (36,018 us, 0.13%)</title><rect x="137.2" y="205" width="1.7" height="15.0" fill="rgb(238,129,36)" rx="2" ry="2" />
+<text  x="140.20" y="215.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.matches_of_formula (2,944,690 us, 10.34%)</title><rect x="163.6" y="237" width="142.7" height="15.0" fill="rgb(226,102,23)" rx="2" ry="2" />
+<text  x="166.64" y="247.5" >Match_search_mode...</text>
+</g>
+<g >
+<title>python_index::extract_cfg_facts (13,005 us, 0.05%)</title><rect x="30.5" y="157" width="0.7" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="33.53" y="167.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_deep (30,150 us, 0.11%)</title><rect x="172.9" y="77" width="1.4" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="175.89" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (20,101 us, 0.07%)</title><rect x="257.1" y="61" width="1.0" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="260.13" y="71.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="393.2" y="61" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="396.23" y="71.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_stmt (25,125 us, 0.09%)</title><rect x="273.9" y="109" width="1.2" height="15.0" fill="rgb(227,102,25)" rx="2" ry="2" />
+<text  x="276.93" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (15,075 us, 0.05%)</title><rect x="181.4" y="77" width="0.7" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="184.41" y="87.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (50,250 us, 0.18%)</title><rect x="172.2" y="109" width="2.4" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="175.16" y="119.5" ></text>
+</g>
+<g >
+<title>[usize]::partition_point (9,005 us, 0.03%)</title><rect x="140.3" y="189" width="0.4" height="15.0" fill="rgb(238,164,36)" rx="2" ry="2" />
+<text  x="143.28" y="199.5" ></text>
+</g>
+<g >
+<title>Match_tainting_mode.check_fundef_with_cfg (15,075 us, 0.05%)</title><rect x="1389.3" y="189" width="0.7" height="15.0" fill="rgb(244,102,43)" rx="2" ry="2" />
+<text  x="1392.27" y="199.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (10,050 us, 0.04%)</title><rect x="272.5" y="61" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="275.47" y="71.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (130,650 us, 0.46%)</title><rect x="266.9" y="93" width="6.3" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="269.87" y="103.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (9,005 us, 0.03%)</title><rect x="26.1" y="61" width="0.5" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="29.12" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (15,508 us, 0.05%)</title><rect x="34.7" y="141" width="0.8" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="37.72" y="151.5" ></text>
+</g>
+<g >
+<title>python_index::build_program_model_with_state_inner (45,519 us, 0.16%)</title><rect x="10.6" y="189" width="2.2" height="15.0" fill="rgb(244,188,43)" rx="2" ry="2" />
+<text  x="13.56" y="199.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (150,752 us, 0.53%)</title><rect x="412.9" y="173" width="7.4" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="415.95" y="183.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (11,006 us, 0.04%)</title><rect x="34.8" y="77" width="0.6" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="37.82" y="87.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="265.4" y="109" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="268.41" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (25,125 us, 0.09%)</title><rect x="293.9" y="125" width="1.2" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="296.89" y="135.5" ></text>
+</g>
+<g >
+<title>chain::record_unfollowed (15,008 us, 0.05%)</title><rect x="15.7" y="189" width="0.7" height="15.0" fill="rgb(245,129,44)" rx="2" ry="2" />
+<text  x="18.70" y="199.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (12,506 us, 0.04%)</title><rect x="89.1" y="141" width="0.6" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="92.09" y="151.5" ></text>
+</g>
+<g >
+<title>SummaryExtractor::handle_function_def (21,509 us, 0.08%)</title><rect x="30.1" y="173" width="1.1" height="15.0" fill="rgb(246,167,45)" rx="2" ry="2" />
+<text  x="33.12" y="183.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (39,019 us, 0.14%)</title><rect x="27.5" y="109" width="1.9" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="30.50" y="119.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (648,241 us, 2.28%)</title><rect x="226.7" y="93" width="31.4" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="229.69" y="103.5" >Ma..</text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmts_deep (10,050 us, 0.04%)</title><rect x="166.6" y="157" width="0.4" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="169.56" y="167.5" ></text>
+</g>
+<g >
+<title>python_lower::parse_and_lower_python (43,020 us, 0.15%)</title><rect x="27.4" y="205" width="2.1" height="15.0" fill="rgb(248,188,47)" rx="2" ry="2" />
+<text  x="30.43" y="215.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (130,653 us, 0.46%)</title><rect x="285.1" y="77" width="6.4" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="288.13" y="87.5" ></text>
+</g>
+<g >
+<title>ts_parser__shift (19,010 us, 0.07%)</title><rect x="118.8" y="61" width="0.9" height="15.0" fill="rgb(234,121,32)" rx="2" ry="2" />
+<text  x="121.82" y="71.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep_implict (20,100 us, 0.07%)</title><rect x="175.6" y="109" width="0.9" height="15.0" fill="rgb(238,205,36)" rx="2" ry="2" />
+<text  x="178.57" y="119.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (55,275 us, 0.19%)</title><rect x="176.5" y="109" width="2.7" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="179.54" y="119.5" ></text>
+</g>
+<g >
+<title>ts_parser__call_main_lex_fn (10,005 us, 0.04%)</title><rect x="85.2" y="77" width="0.5" height="15.0" fill="rgb(244,121,42)" rx="2" ry="2" />
+<text  x="88.23" y="87.5" ></text>
+</g>
+<g >
+<title>python_names::resolve (111,049 us, 0.39%)</title><rect x="22.0" y="173" width="5.4" height="15.0" fill="rgb(244,188,43)" rx="2" ry="2" />
+<text  x="25.04" y="183.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmts_deep (35,175 us, 0.12%)</title><rect x="170.2" y="125" width="1.7" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="173.21" y="135.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_children (78,539 us, 0.28%)</title><rect x="123.8" y="125" width="3.8" height="15.0" fill="rgb(248,141,47)" rx="2" ry="2" />
+<text  x="126.77" y="135.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (819,412 us, 2.88%)</title><rect x="90.6" y="253" width="39.7" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="93.56" y="263.5" >run..</text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_expr (20,101 us, 0.07%)</title><rect x="255.9" y="77" width="1.0" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="258.91" y="87.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (15,075 us, 0.05%)</title><rect x="208.7" y="61" width="0.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="211.68" y="71.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep_implict (20,100 us, 0.07%)</title><rect x="178.0" y="93" width="1.0" height="15.0" fill="rgb(238,205,36)" rx="2" ry="2" />
+<text  x="181.00" y="103.5" ></text>
+</g>
+<g >
+<title>Match_tainting_mode.check_rule (20,100 us, 0.07%)</title><rect x="1389.0" y="205" width="1.0" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="1392.03" y="215.5" ></text>
+</g>
+<g >
+<title>Regular expressions (PCRE2) (15,065,327 us, 52.89%)</title><rect x="435.6" y="269" width="729.9" height="15.0" fill="rgb(240,181,38)" rx="2" ry="2" />
+<text  x="438.59" y="279.5" >Regular expressions (PCRE2)</text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="186.8" y="93" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="189.77" y="103.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="278.1" y="125" width="0.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="281.07" y="135.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmt (30,150 us, 0.11%)</title><rect x="170.5" y="109" width="1.4" height="15.0" fill="rgb(227,205,25)" rx="2" ry="2" />
+<text  x="173.45" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.get_facts_of_stmt (45,226 us, 0.16%)</title><rect x="280.3" y="125" width="2.1" height="15.0" fill="rgb(227,102,25)" rx="2" ry="2" />
+<text  x="283.26" y="135.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (40,200 us, 0.14%)</title><rect x="411.0" y="109" width="1.9" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="414.00" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (65,327 us, 0.23%)</title><rect x="261.0" y="77" width="3.2" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="264.02" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (20,101 us, 0.07%)</title><rect x="292.2" y="61" width="1.0" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="295.19" y="71.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_name (10,050 us, 0.04%)</title><rect x="270.5" y="61" width="0.5" height="15.0" fill="rgb(241,205,40)" rx="2" ry="2" />
+<text  x="273.52" y="71.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (391,960 us, 1.38%)</title><rect x="1367.6" y="61" width="19.0" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="1370.60" y="71.5" ></text>
+</g>
+<g >
+<title>Taint tracking (168,581 us, 0.59%)</title><rect x="134.8" y="269" width="8.1" height="15.0" fill="rgb(243,123,42)" rx="2" ry="2" />
+<text  x="137.77" y="279.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_expr (15,075 us, 0.05%)</title><rect x="296.1" y="125" width="0.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="299.08" y="135.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (20,100 us, 0.07%)</title><rect x="275.1" y="93" width="1.0" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="278.14" y="103.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (20,100 us, 0.07%)</title><rect x="188.2" y="141" width="1.0" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="191.23" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (40,200 us, 0.14%)</title><rect x="301.4" y="109" width="2.0" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="304.44" y="119.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="409.3" y="125" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="412.30" y="135.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_all (22,009 us, 0.08%)</title><rect x="23.9" y="157" width="1.1" height="15.0" fill="rgb(230,181,28)" rx="2" ry="2" />
+<text  x="26.94" y="167.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.update (10,050 us, 0.04%)</title><rect x="1389.3" y="109" width="0.5" height="15.0" fill="rgb(245,94,45)" rx="2" ry="2" />
+<text  x="1392.27" y="119.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="264.7" y="61" width="0.7" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="267.68" y="71.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (20,100 us, 0.07%)</title><rect x="170.9" y="77" width="1.0" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="173.94" y="87.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (40,200 us, 0.14%)</title><rect x="411.0" y="173" width="1.9" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="414.00" y="183.5" ></text>
+</g>
+<g >
+<title>Analyze_rule.run_cnf_step2 (291,458 us, 1.02%)</title><rect x="147.3" y="221" width="14.1" height="15.0" fill="rgb(249,186,48)" rx="2" ry="2" />
+<text  x="150.32" y="231.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="410.5" y="109" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="413.51" y="119.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (45,226 us, 0.16%)</title><rect x="280.3" y="109" width="2.1" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="283.26" y="119.5" ></text>
+</g>
+<g >
+<title>Parse_target.parse_and_resolve_name (507,533 us, 1.78%)</title><rect x="408.8" y="221" width="24.6" height="15.0" fill="rgb(241,165,40)" rx="2" ry="2" />
+<text  x="411.81" y="231.5" >P..</text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="389.3" y="77" width="0.8" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="392.33" y="87.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.fixpoint_with_env (10,050 us, 0.04%)</title><rect x="402.0" y="125" width="0.5" height="15.0" fill="rgb(237,94,35)" rx="2" ry="2" />
+<text  x="404.99" y="135.5" ></text>
+</g>
+<g >
+<title>bind::sink_places (9,003 us, 0.03%)</title><rect x="142.2" y="205" width="0.5" height="15.0" fill="rgb(242,129,40)" rx="2" ry="2" />
+<text  x="145.24" y="215.5" ></text>
+</g>
+<g >
+<title>Resolver::walk_if (14,007 us, 0.05%)</title><rect x="26.1" y="77" width="0.6" height="15.0" fill="rgb(237,181,35)" rx="2" ry="2" />
+<text  x="29.07" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (10,050 us, 0.04%)</title><rect x="299.5" y="109" width="0.5" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="302.49" y="119.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_loop_common (9,503 us, 0.03%)</title><rect x="18.3" y="141" width="0.4" height="15.0" fill="rgb(253,136,53)" rx="2" ry="2" />
+<text  x="21.26" y="151.5" ></text>
+</g>
+<g >
+<title>[usize]::binary_search_by (9,005 us, 0.03%)</title><rect x="140.3" y="173" width="0.4" height="15.0" fill="rgb(234,164,32)" rx="2" ry="2" />
+<text  x="143.28" y="183.5" ></text>
+</g>
+<g >
+<title>Naming_AST.resolve (60,300 us, 0.21%)</title><rect x="387.6" y="157" width="2.9" height="15.0" fill="rgb(244,117,43)" rx="2" ry="2" />
+<text  x="390.63" y="167.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (412,060 us, 1.45%)</title><rect x="1367.4" y="77" width="19.9" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="1370.36" y="87.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="299.5" y="125" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="302.49" y="135.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::lower_block_stmts (57,020 us, 0.20%)</title><rect x="18.2" y="173" width="2.8" height="15.0" fill="rgb(239,136,37)" rx="2" ry="2" />
+<text  x="21.19" y="183.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (15,075 us, 0.05%)</title><rect x="294.4" y="93" width="0.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="297.38" y="103.5" ></text>
+</g>
+<g >
+<title>Analyze_rule.eval_and (331,659 us, 1.16%)</title><rect x="145.4" y="237" width="16.0" height="15.0" fill="rgb(254,186,54)" rx="2" ry="2" />
+<text  x="148.38" y="247.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (30,150 us, 0.11%)</title><rect x="1387.6" y="221" width="1.4" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="1390.57" y="231.5" ></text>
+</g>
+<g >
+<title>bind::bind_taint_specs (89,544 us, 0.31%)</title><rect x="134.8" y="237" width="4.4" height="15.0" fill="rgb(242,129,41)" rx="2" ry="2" />
+<text  x="137.85" y="247.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (10,050 us, 0.04%)</title><rect x="187.3" y="109" width="0.4" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="190.25" y="119.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="410.5" y="93" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="413.51" y="103.5" ></text>
+</g>
+<g >
+<title>LanguageRegistry::parse_pattern (35,517 us, 0.12%)</title><rect x="81.8" y="173" width="1.8" height="15.0" fill="rgb(247,130,46)" rx="2" ry="2" />
+<text  x="84.84" y="183.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.no_cycles_in_svalue (10,050 us, 0.04%)</title><rect x="399.6" y="77" width="0.4" height="15.0" fill="rgb(245,94,44)" rx="2" ry="2" />
+<text  x="402.56" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::for_nested (71,539 us, 0.25%)</title><rect x="65.3" y="173" width="3.5" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="68.31" y="183.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.matches_of_xpatterns (2,924,590 us, 10.27%)</title><rect x="164.6" y="221" width="141.7" height="15.0" fill="rgb(242,102,40)" rx="2" ry="2" />
+<text  x="167.61" y="231.5" >Match_search_mode...</text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (15,075 us, 0.05%)</title><rect x="276.6" y="77" width="0.7" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="279.61" y="87.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmt (10,050 us, 0.04%)</title><rect x="174.6" y="109" width="0.5" height="15.0" fill="rgb(227,205,25)" rx="2" ry="2" />
+<text  x="177.59" y="119.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (10,050 us, 0.04%)</title><rect x="302.2" y="77" width="0.5" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="305.17" y="87.5" ></text>
+</g>
+<g >
+<title>ts_stack_renumber_version (36,018 us, 0.13%)</title><rect x="119.7" y="61" width="1.8" height="15.0" fill="rgb(247,121,46)" rx="2" ry="2" />
+<text  x="122.75" y="71.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (15,075 us, 0.05%)</title><rect x="279.3" y="125" width="0.7" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="282.28" y="135.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker (35,175 us, 0.12%)</title><rect x="417.1" y="109" width="1.7" height="15.0" fill="rgb(238,94,36)" rx="2" ry="2" />
+<text  x="420.09" y="119.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_expr (20,100 us, 0.07%)</title><rect x="304.4" y="173" width="0.9" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="307.36" y="183.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (12,006 us, 0.04%)</title><rect x="89.1" y="77" width="0.6" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="92.09" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (71,036 us, 0.25%)</title><rect x="46.1" y="77" width="3.5" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="49.11" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (1,819,082 us, 6.39%)</title><rect x="190.7" y="141" width="88.1" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="193.66" y="151.5" >AST_generi..</text>
+</g>
+<g >
+<title>Resolver::walk (39,017 us, 0.14%)</title><rect x="25.5" y="125" width="1.9" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="28.51" y="135.5" ></text>
+</g>
+<g >
+<title>Taint_timing.accum (10,050 us, 0.04%)</title><rect x="1388.5" y="141" width="0.5" height="15.0" fill="rgb(229,123,27)" rx="2" ry="2" />
+<text  x="1391.54" y="151.5" ></text>
+</g>
+<g >
+<title>python_lower::lower_python_tree (43,020 us, 0.15%)</title><rect x="27.4" y="189" width="2.1" height="15.0" fill="rgb(246,188,46)" rx="2" ry="2" />
+<text  x="30.43" y="199.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_call_candidates (102,052 us, 0.36%)</title><rect x="45.6" y="157" width="5.0" height="15.0" fill="rgb(238,122,36)" rx="2" ry="2" />
+<text  x="48.63" y="167.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.evaluate_formula_kind (15,075 us, 0.05%)</title><rect x="163.6" y="173" width="0.8" height="15.0" fill="rgb(248,102,48)" rx="2" ry="2" />
+<text  x="166.64" y="183.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmt (25,125 us, 0.09%)</title><rect x="192.9" y="77" width="1.2" height="15.0" fill="rgb(227,205,25)" rx="2" ry="2" />
+<text  x="195.85" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::try_candidate (214,108 us, 0.75%)</title><rect x="53.0" y="157" width="10.4" height="15.0" fill="rgb(245,122,45)" rx="2" ry="2" />
+<text  x="56.02" y="167.5" ></text>
+</g>
+<g >
+<title>bind::unanalyzed_matches_by_role (70,534 us, 0.25%)</title><rect x="139.3" y="221" width="3.4" height="15.0" fill="rgb(241,129,39)" rx="2" ry="2" />
+<text  x="142.26" y="231.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (12,506 us, 0.04%)</title><rect x="89.1" y="189" width="0.6" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="92.09" y="199.5" ></text>
+</g>
+<g >
+<title>Analyze_rule.regexp_prefilter_of_formula (331,659 us, 1.16%)</title><rect x="145.4" y="253" width="16.0" height="15.0" fill="rgb(226,186,23)" rx="2" ry="2" />
+<text  x="148.38" y="263.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (261,306 us, 0.92%)</title><rect x="213.8" y="77" width="12.7" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="216.79" y="87.5" ></text>
+</g>
+<g >
+<title>Parse_rule.parse_one_rule (20,100 us, 0.07%)</title><rect x="434.4" y="221" width="0.9" height="15.0" fill="rgb(237,165,35)" rx="2" ry="2" />
+<text  x="437.37" y="231.5" ></text>
+</g>
+<g >
+<title>FileIndex::build (26,012 us, 0.09%)</title><rect x="37.8" y="205" width="1.2" height="15.0" fill="rgb(238,199,37)" rx="2" ry="2" />
+<text  x="40.77" y="215.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.run (25,126 us, 0.09%)</title><rect x="398.1" y="61" width="1.2" height="15.0" fill="rgb(243,94,41)" rx="2" ry="2" />
+<text  x="401.10" y="71.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="386.9" y="157" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="389.90" y="167.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (40,201 us, 0.14%)</title><rect x="259.1" y="61" width="1.9" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="262.08" y="71.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (80,400 us, 0.28%)</title><rect x="300.0" y="157" width="3.9" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="302.98" y="167.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (10,050 us, 0.04%)</title><rect x="187.7" y="61" width="0.5" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="190.74" y="71.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (100,503 us, 0.35%)</title><rect x="227.4" y="61" width="4.9" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="230.42" y="71.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_stmts_deep (10,050 us, 0.04%)</title><rect x="174.6" y="125" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="177.59" y="135.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (45,226 us, 0.16%)</title><rect x="280.3" y="93" width="2.1" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="283.26" y="103.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (35,176 us, 0.12%)</title><rect x="262.5" y="61" width="1.7" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="265.48" y="71.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_with_limits (162,073 us, 0.57%)</title><rect x="21.7" y="237" width="7.8" height="15.0" fill="rgb(233,196,31)" rx="2" ry="2" />
+<text  x="24.68" y="247.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (55,276 us, 0.19%)</title><rect x="182.1" y="93" width="2.7" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="185.14" y="103.5" ></text>
+</g>
+<g >
+<title>C code (20,101 us, 0.07%)</title><rect x="407.1" y="61" width="1.0" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="410.11" y="71.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (106,052 us, 0.37%)</title><rect x="83.9" y="221" width="5.2" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="86.95" y="231.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_stmt (10,050 us, 0.04%)</title><rect x="276.1" y="109" width="0.5" height="15.0" fill="rgb(227,102,25)" rx="2" ry="2" />
+<text  x="279.12" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (15,075 us, 0.05%)</title><rect x="185.3" y="109" width="0.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="188.30" y="119.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_with_limits (819,412 us, 2.88%)</title><rect x="90.6" y="237" width="39.7" height="15.0" fill="rgb(233,196,31)" rx="2" ry="2" />
+<text  x="93.56" y="247.5" >oct..</text>
+</g>
+<g >
+<title>python_pattern::parse_python_pattern (28,014 us, 0.10%)</title><rect x="81.9" y="77" width="1.4" height="15.0" fill="rgb(247,188,46)" rx="2" ry="2" />
+<text  x="84.94" y="87.5" ></text>
+</g>
+<g >
+<title>LocalKey&gt;::try_with (685,346 us, 2.41%)</title><rect x="90.6" y="157" width="33.2" height="15.0" fill="rgb(235,167,33)" rx="2" ry="2" />
+<text  x="93.56" y="167.5" >Lo..</text>
+</g>
+<g >
+<title>matcher::match_file_with_control (41,019 us, 0.14%)</title><rect x="34.3" y="253" width="2.0" height="15.0" fill="rgb(235,86,33)" rx="2" ry="2" />
+<text  x="37.28" y="263.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep (10,050 us, 0.04%)</title><rect x="195.8" y="77" width="0.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="198.77" y="87.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_filled (9,505 us, 0.03%)</title><rect x="46.3" y="61" width="0.4" height="15.0" fill="rgb(252,122,52)" rx="2" ry="2" />
+<text  x="49.28" y="71.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (71,036 us, 0.25%)</title><rect x="123.8" y="61" width="3.4" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="126.77" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (35,018 us, 0.12%)</title><rect x="50.8" y="125" width="1.7" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="53.84" y="135.5" ></text>
+</g>
+<g >
+<title>parser_pool::with_parser (685,346 us, 2.41%)</title><rect x="90.6" y="189" width="33.2" height="15.0" fill="rgb(240,149,39)" rx="2" ry="2" />
+<text  x="93.56" y="199.5" >pa..</text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="409.3" y="61" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="412.30" y="71.5" ></text>
+</g>
+<g >
+<title>Resolver::walk (11,006 us, 0.04%)</title><rect x="24.4" y="109" width="0.6" height="15.0" fill="rgb(232,181,29)" rx="2" ry="2" />
+<text  x="27.42" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (85,427 us, 0.30%)</title><rect x="251.0" y="61" width="4.2" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="254.04" y="71.5" ></text>
+</g>
+<g >
+<title>AST_generic_helpers.name_of_dot_access (10,050 us, 0.04%)</title><rect x="301.4" y="77" width="0.5" height="15.0" fill="rgb(237,159,35)" rx="2" ry="2" />
+<text  x="304.44" y="87.5" ></text>
+</g>
+<g >
+<title>Dataflow_svalue.update_svalue (15,075 us, 0.05%)</title><rect x="419.5" y="125" width="0.8" height="15.0" fill="rgb(245,94,44)" rx="2" ry="2" />
+<text  x="422.52" y="135.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (85,425 us, 0.30%)</title><rect x="175.1" y="125" width="4.1" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="178.08" y="135.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (10,050 us, 0.04%)</title><rect x="187.3" y="93" width="0.4" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="190.25" y="103.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_wrap (10,050 us, 0.04%)</title><rect x="385.4" y="253" width="0.5" height="15.0" fill="rgb(237,159,35)" rx="2" ry="2" />
+<text  x="388.44" y="263.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (10,050 us, 0.04%)</title><rect x="386.9" y="189" width="0.5" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="389.90" y="199.5" ></text>
+</g>
+<g >
+<title>Analyze_pattern.extract_strings_and_mvars (10,050 us, 0.04%)</title><rect x="162.2" y="141" width="0.5" height="15.0" fill="rgb(241,186,39)" rx="2" ry="2" />
+<text  x="165.18" y="151.5" ></text>
+</g>
+<g >
+<title>Parse_rule.parse_yaml_rule_file (10,050 us, 0.04%)</title><rect x="433.9" y="221" width="0.5" height="15.0" fill="rgb(237,165,35)" rx="2" ry="2" />
+<text  x="436.89" y="231.5" ></text>
+</g>
+<g >
+<title>Parsing_helpers.tokenize_and_adjust_pos.tokens_aux (190,955 us, 0.67%)</title><rect x="423.2" y="125" width="9.2" height="15.0" fill="rgb(246,165,45)" rx="2" ry="2" />
+<text  x="426.17" y="135.5" ></text>
+</g>
+<g >
+<title>Pfff_or_tree_sitter.run_parser (110,554 us, 0.39%)</title><rect x="402.7" y="141" width="5.4" height="15.0" fill="rgb(240,195,39)" rx="2" ry="2" />
+<text  x="405.72" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (195,979 us, 0.69%)</title><rect x="200.2" y="77" width="9.5" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="203.16" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (15,075 us, 0.05%)</title><rect x="296.1" y="109" width="0.7" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="299.08" y="119.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (20,511 us, 0.07%)</title><rect x="51.1" y="77" width="1.0" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="54.08" y="87.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (20,100 us, 0.07%)</title><rect x="389.3" y="109" width="1.0" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="392.33" y="119.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (155,775 us, 0.55%)</title><rect x="265.9" y="109" width="7.5" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="268.89" y="119.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_with_limits (9,005 us, 0.03%)</title><rect x="90.1" y="221" width="0.5" height="15.0" fill="rgb(233,196,31)" rx="2" ry="2" />
+<text  x="93.13" y="231.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep (45,226 us, 0.16%)</title><rect x="201.4" y="61" width="2.2" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="204.37" y="71.5" ></text>
+</g>
+<g >
+<title>Lowerer::lower_current (37,518 us, 0.13%)</title><rect x="27.6" y="93" width="1.8" height="15.0" fill="rgb(241,141,39)" rx="2" ry="2" />
+<text  x="30.57" y="103.5" ></text>
+</g>
+<g >
+<title>Analyze_rule.xpat_step1 (10,050 us, 0.04%)</title><rect x="162.2" y="157" width="0.5" height="15.0" fill="rgb(233,186,31)" rx="2" ry="2" />
+<text  x="165.18" y="167.5" ></text>
+</g>
+<g >
+<title>nesting::link_inner_functions (10,503 us, 0.04%)</title><rect x="16.5" y="141" width="0.5" height="15.0" fill="rgb(244,197,43)" rx="2" ry="2" />
+<text  x="19.50" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (211,055 us, 0.74%)</title><rect x="216.0" y="61" width="10.2" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="218.98" y="71.5" ></text>
+</g>
+<g >
+<title>Parse_rule_formula.parse_pair_old.parse_pattern (15,075 us, 0.05%)</title><rect x="434.6" y="157" width="0.7" height="15.0" fill="rgb(247,165,46)" rx="2" ry="2" />
+<text  x="437.62" y="167.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="296.1" y="93" width="0.7" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="299.08" y="103.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (15,075 us, 0.05%)</title><rect x="304.4" y="77" width="0.7" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="307.36" y="87.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="400.3" y="77" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="403.29" y="87.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr (30,150 us, 0.11%)</title><rect x="267.8" y="77" width="1.5" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="270.84" y="87.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.check_rule (2,949,715 us, 10.36%)</title><rect x="163.4" y="253" width="142.9" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="166.39" y="263.5" >Match_search_mode...</text>
+</g>
+<g >
+<title>bind::mark_tests (10,005 us, 0.04%)</title><rect x="138.5" y="189" width="0.4" height="15.0" fill="rgb(234,129,32)" rx="2" ry="2" />
+<text  x="141.46" y="199.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (30,150 us, 0.11%)</title><rect x="179.9" y="125" width="1.5" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="182.95" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_exact_children (126,563 us, 0.44%)</title><rect x="55.0" y="109" width="6.2" height="15.0" fill="rgb(248,122,47)" rx="2" ry="2" />
+<text  x="58.03" y="119.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="184.8" y="93" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="187.82" y="103.5" ></text>
+</g>
+<g >
+<title>ts_parser_parse (614,311 us, 2.16%)</title><rect x="93.8" y="93" width="29.7" height="15.0" fill="rgb(243,121,42)" rx="2" ry="2" />
+<text  x="96.76" y="103.5" >ts..</text>
+</g>
+<g >
+<title>Match_taint_spec.range_w_metas_of_formula (502,511 us, 1.76%)</title><rect x="1363.0" y="141" width="24.3" height="15.0" fill="rgb(226,102,23)" rx="2" ry="2" />
+<text  x="1365.97" y="151.5" >M..</text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_fields (100,500 us, 0.35%)</title><rect x="169.7" y="157" width="4.9" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="172.72" y="167.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker.run.rounds (15,075 us, 0.05%)</title><rect x="417.1" y="93" width="0.7" height="15.0" fill="rgb(243,94,42)" rx="2" ry="2" />
+<text  x="420.09" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (10,050 us, 0.04%)</title><rect x="209.7" y="61" width="0.4" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="212.65" y="71.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (38,019 us, 0.13%)</title><rect x="50.8" y="141" width="1.9" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="53.84" y="151.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (9,005 us, 0.03%)</title><rect x="90.1" y="205" width="0.5" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="93.13" y="215.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#visit_attribute (25,125 us, 0.09%)</title><rect x="293.9" y="141" width="1.2" height="15.0" fill="rgb(240,102,38)" rx="2" ry="2" />
+<text  x="296.89" y="151.5" ></text>
+</g>
+<g >
+<title>Objects::leads (13,008 us, 0.05%)</title><rect x="11.8" y="109" width="0.6" height="15.0" fill="rgb(244,75,43)" rx="2" ry="2" />
+<text  x="14.82" y="119.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="410.5" y="125" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="413.51" y="135.5" ></text>
+</g>
+<g >
+<title>Matching_generic.m_bracket (10,050 us, 0.04%)</title><rect x="303.4" y="125" width="0.5" height="15.0" fill="rgb(234,102,32)" rx="2" ry="2" />
+<text  x="306.39" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (97,049 us, 0.34%)</title><rect x="45.8" y="125" width="4.7" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="48.82" y="135.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (15,075 us, 0.05%)</title><rect x="277.3" y="77" width="0.8" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="280.34" y="87.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#visit_expr (25,125 us, 0.09%)</title><rect x="278.8" y="141" width="1.2" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="281.80" y="151.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_deep (20,100 us, 0.07%)</title><rect x="175.6" y="93" width="0.9" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="178.57" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::run_steps (71,036 us, 0.25%)</title><rect x="46.1" y="93" width="3.5" height="15.0" fill="rgb(240,122,39)" rx="2" ry="2" />
+<text  x="49.11" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;||&gt;) (10,050 us, 0.04%)</title><rect x="209.7" y="93" width="0.4" height="15.0" fill="rgb(242,102,41)" rx="2" ry="2" />
+<text  x="212.65" y="103.5" ></text>
+</g>
+<g >
+<title>Parsing (tree-sitter) (1,001,499 us, 3.52%)</title><rect x="81.7" y="269" width="48.6" height="15.0" fill="rgb(245,165,44)" rx="2" ry="2" />
+<text  x="84.74" y="279.5" >Pars..</text>
+</g>
+<g >
+<title>octo_lang::with_names (117,552 us, 0.41%)</title><rect x="21.7" y="205" width="5.7" height="15.0" fill="rgb(243,196,42)" rx="2" ry="2" />
+<text  x="24.73" y="215.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (306,531 us, 1.08%)</title><rect x="194.8" y="93" width="14.9" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="197.80" y="103.5" ></text>
+</g>
+<g >
+<title>Dataflow_core.Make.weak_topological_worker (10,050 us, 0.04%)</title><rect x="1388.5" y="109" width="0.5" height="15.0" fill="rgb(238,94,36)" rx="2" ry="2" />
+<text  x="1391.54" y="119.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_plain (88,544 us, 0.31%)</title><rect x="46.0" y="109" width="4.3" height="15.0" fill="rgb(247,122,46)" rx="2" ry="2" />
+<text  x="48.97" y="119.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (15,075 us, 0.05%)</title><rect x="393.2" y="93" width="0.8" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="396.23" y="103.5" ></text>
+</g>
+<g >
+<title>Match_tainting_mode.check_rule (507,533 us, 1.78%)</title><rect x="408.8" y="237" width="24.6" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="411.81" y="247.5" >M..</text>
+</g>
+<g >
+<title>Scan control and output (93,051 us, 0.33%)</title><rect x="130.3" y="269" width="4.5" height="15.0" fill="rgb(234,202,31)" rx="2" ry="2" />
+<text  x="133.26" y="279.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (25,126 us, 0.09%)</title><rect x="182.9" y="61" width="1.2" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="185.87" y="71.5" ></text>
+</g>
+<g >
+<title>Parse_gitignore.any_match (10,050 us, 0.04%)</title><rect x="433.4" y="237" width="0.5" height="15.0" fill="rgb(242,165,41)" rx="2" ry="2" />
+<text  x="436.40" y="247.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (30,150 us, 0.11%)</title><rect x="276.6" y="109" width="1.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="279.61" y="119.5" ></text>
+</g>
+<g >
+<title>octo_lang::parse_and_lower_file_in_project (22,506 us, 0.08%)</title><rect x="13.3" y="253" width="1.1" height="15.0" fill="rgb(241,196,39)" rx="2" ry="2" />
+<text  x="16.32" y="263.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (55,275 us, 0.19%)</title><rect x="166.3" y="173" width="2.7" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="169.31" y="183.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (95,475 us, 0.34%)</title><rect x="170.0" y="141" width="4.6" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="172.97" y="151.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (10,050 us, 0.04%)</title><rect x="302.9" y="61" width="0.5" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="305.90" y="71.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (10,050 us, 0.04%)</title><rect x="409.3" y="109" width="0.5" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="412.30" y="119.5" ></text>
+</g>
+<g >
+<title>python_names::resolve (15,504 us, 0.05%)</title><rect x="13.3" y="205" width="0.8" height="15.0" fill="rgb(244,188,43)" rx="2" ry="2" />
+<text  x="16.32" y="215.5" ></text>
+</g>
+<g >
+<title>stack__iter (18,009 us, 0.06%)</title><rect x="86.8" y="61" width="0.8" height="15.0" fill="rgb(240,156,38)" rx="2" ry="2" />
+<text  x="89.76" y="71.5" ></text>
+</g>
+<g >
+<title>C code (15,075 us, 0.05%)</title><rect x="396.6" y="93" width="0.8" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="399.64" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_visitor.matching_visitor#v_stmts (286,432 us, 1.01%)</title><rect x="232.3" y="61" width="13.9" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="235.29" y="71.5" ></text>
+</g>
+<g >
+<title>Match_patterns.set_last_matched_rule (10,050 us, 0.04%)</title><rect x="162.9" y="253" width="0.5" height="15.0" fill="rgb(237,102,35)" rx="2" ry="2" />
+<text  x="165.91" y="263.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (20,100 us, 0.07%)</title><rect x="275.1" y="77" width="1.0" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="278.14" y="87.5" ></text>
+</g>
+<g >
+<title>matcher_opt::slots_agree (36,020 us, 0.13%)</title><rect x="67.0" y="125" width="1.8" height="15.0" fill="rgb(246,86,46)" rx="2" ry="2" />
+<text  x="70.00" y="135.5" ></text>
+</g>
+<g >
+<title>NameUse)]::binary_search_by (10,005 us, 0.04%)</title><rect x="62.3" y="77" width="0.5" height="15.0" fill="rgb(234,117,32)" rx="2" ry="2" />
+<text  x="65.30" y="87.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (36,018 us, 0.13%)</title><rect x="27.6" y="61" width="1.8" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="30.62" y="71.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (75,538 us, 0.27%)</title><rect x="123.8" y="109" width="3.6" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="126.77" y="119.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_list__m_stmt (15,075 us, 0.05%)</title><rect x="284.4" y="77" width="0.7" height="15.0" fill="rgb(227,205,25)" rx="2" ry="2" />
+<text  x="287.40" y="87.5" ></text>
+</g>
+<g >
+<title>ts_parser__lex (33,016 us, 0.12%)</title><rect x="84.7" y="93" width="1.6" height="15.0" fill="rgb(252,121,52)" rx="2" ry="2" />
+<text  x="87.72" y="103.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::match_node (24,513 us, 0.09%)</title><rect x="51.1" y="93" width="1.1" height="15.0" fill="rgb(250,122,49)" rx="2" ry="2" />
+<text  x="54.06" y="103.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (170,851 us, 0.60%)</title><rect x="179.9" y="141" width="8.3" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="182.95" y="151.5" ></text>
+</g>
+<g >
+<title>run_scan_with_cfg_threshold::call_mut (747,377 us, 2.62%)</title><rect x="36.4" y="253" width="36.3" height="15.0" fill="rgb(236,156,34)" rx="2" ry="2" />
+<text  x="39.44" y="263.5" >run..</text>
+</g>
+<g >
+<title>semantics::align (11,006 us, 0.04%)</title><rect x="49.6" y="93" width="0.6" height="15.0" fill="rgb(244,176,43)" rx="2" ry="2" />
+<text  x="52.63" y="103.5" ></text>
+</g>
+<g >
+<title>Matching_generic.(&gt;&gt;=) (40,200 us, 0.14%)</title><rect x="167.0" y="157" width="2.0" height="15.0" fill="rgb(245,102,44)" rx="2" ry="2" />
+<text  x="170.04" y="167.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep (30,150 us, 0.11%)</title><rect x="172.9" y="93" width="1.4" height="15.0" fill="rgb(245,205,44)" rx="2" ry="2" />
+<text  x="175.89" y="103.5" ></text>
+</g>
+<g >
+<title>Generic_vs_generic.m_expr_deep_implict (20,100 us, 0.07%)</title><rect x="167.8" y="125" width="0.9" height="15.0" fill="rgb(238,205,36)" rx="2" ry="2" />
+<text  x="170.78" y="135.5" ></text>
+</g>
+<g >
+<title>VisitorsRuntime.iter#visit_list (150,753 us, 0.53%)</title><rect x="258.1" y="93" width="7.3" height="15.0" fill="rgb(232,129,30)" rx="2" ry="2" />
+<text  x="261.10" y="103.5" ></text>
+</g>
+<g >
+<title>CfgBuilder::finish (15,007 us, 0.05%)</title><rect x="17.5" y="173" width="0.7" height="15.0" fill="rgb(236,136,34)" rx="2" ry="2" />
+<text  x="20.46" y="183.5" ></text>
+</g>
+<g >
+<title>python_cfg::compute_temp_liveness (12,506 us, 0.04%)</title><rect x="17.6" y="157" width="0.6" height="15.0" fill="rgb(237,188,35)" rx="2" ry="2" />
+<text  x="20.59" y="167.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (407,031 us, 1.43%)</title><rect x="190.7" y="125" width="19.7" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="193.66" y="135.5" ></text>
+</g>
+<g >
+<title>OptRuleMatcher::bind_slot (15,009 us, 0.05%)</title><rect x="54.3" y="109" width="0.7" height="15.0" fill="rgb(243,122,42)" rx="2" ry="2" />
+<text  x="57.30" y="119.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (35,176 us, 0.12%)</title><rect x="391.0" y="93" width="1.7" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="394.04" y="103.5" ></text>
+</g>
+<g >
+<title>Match_search_mode.matches_of_formula (502,511 us, 1.76%)</title><rect x="1363.0" y="125" width="24.3" height="15.0" fill="rgb(226,102,23)" rx="2" ry="2" />
+<text  x="1365.97" y="135.5" >M..</text>
+</g>
+<g >
+<title>Formula_cache.cached_find_opt (502,511 us, 1.76%)</title><rect x="1363.0" y="157" width="24.3" height="15.0" fill="rgb(240,205,38)" rx="2" ry="2" />
+<text  x="1365.97" y="167.5" >F..</text>
+</g>
+<g >
+<title>Analyze_rule.option_map (10,050 us, 0.04%)</title><rect x="162.2" y="173" width="0.5" height="15.0" fill="rgb(240,186,39)" rx="2" ry="2" />
+<text  x="165.18" y="183.5" ></text>
+</g>
+<g >
+<title>Match_patterns.check_visitor#v_stmts (15,075 us, 0.05%)</title><rect x="1366.6" y="77" width="0.8" height="15.0" fill="rgb(239,102,37)" rx="2" ry="2" />
+<text  x="1369.63" y="87.5" ></text>
+</g>
+<g >
+<title>TreeCursor::goto_next_sibling (12,006 us, 0.04%)</title><rect x="89.1" y="93" width="0.6" height="15.0" fill="rgb(243,161,42)" rx="2" ry="2" />
+<text  x="92.09" y="103.5" ></text>
+</g>
+<g >
+<title>AST_generic.iter_parent#visit_bracket (457,287 us, 1.61%)</title><rect x="227.2" y="77" width="22.1" height="15.0" fill="rgb(234,159,32)" rx="2" ry="2" />
+<text  x="230.18" y="87.5" >A..</text>
+</g>
+<g >
+<title>Parse_gitignore.pattern_gen.matcher (10,050 us, 0.04%)</title><rect x="433.4" y="253" width="0.5" height="15.0" fill="rgb(240,165,38)" rx="2" ry="2" />
+<text  x="436.40" y="263.5" ></text>
+</g>
+<g >
+<title>matcher_opt::nodes_equal (24,013 us, 0.08%)</title><rect x="67.6" y="109" width="1.2" height="15.0" fill="rgb(224,86,21)" rx="2" ry="2" />
+<text  x="70.59" y="119.5" ></text>
+</g>
+<g >
+<title>C code (10,050 us, 0.04%)</title><rect x="195.0" y="77" width="0.5" height="15.0" fill="rgb(250,113,49)" rx="2" ry="2" />
+<text  x="198.04" y="87.5" ></text>
+</g>
+</g>
+</svg>
