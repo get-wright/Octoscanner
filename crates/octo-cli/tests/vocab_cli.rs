@@ -163,7 +163,7 @@ fn a_mistake_in_a_file_ends_the_scan() {
         ),
         (
             models("  - {package: p, function: f, flows: [], sanitizer: true}\n"),
-            "3:42: unknown key `sanitizer`: the keys are `package`, `type`, `function`, `returns`, `override`, `flows`",
+            "3:42: unknown key `sanitizer`: the keys are `package`, `type`, `function`, `returns`, `override`, `flows`, `only_reads`, `parameters`",
         ),
         (
             models("  - {package: p, function: f}\n"),
@@ -186,8 +186,54 @@ fn a_mistake_in_a_file_ends_the_scan() {
             "3:28: `receiver` is for a method, which has a `type`",
         ),
         (
-            models("  - {package: p, function: f, flows: [{from: arg0, to: arg1}]}\n"),
-            "3:56: a flow to an argument is not supported yet",
+            models("  - {package: p, function: f, flows: [], only_reads: false}\n"),
+            "3:54: `only_reads` can only be `true`: leave it out otherwise",
+        ),
+        (
+            models(
+                "  - {package: p, function: f, only_reads: true, flows: [{from: arg0, to: arg1}]}\n",
+            ),
+            "3:43: `only_reads` says that no argument is written, and `flows` writes one",
+        ),
+        (
+            models(
+                "  - {package: p, type: T, function: f, only_reads: true, flows: [{from: arg0, to: receiver}]}\n",
+            ),
+            "3:52: `only_reads` says that nothing is written, and `flows` writes `receiver`",
+        ),
+        (
+            models(
+                "  - {package: p, function: f, parameters: [a, b], flows: [{from: c, to: a}]}\n",
+            ),
+            "3:66: unknown place `c`: a place is `receiver`, `argN`, `argN..`, `result`, `a` or `b`",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: a, flows: []}\n"),
+            "3:43: expected a list",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [a, a], flows: []}\n"),
+            "3:47: the parameter `a` is named twice",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [a.b], flows: []}\n"),
+            "3:44: expected the name of a parameter",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [result], flows: []}\n"),
+            "3:44: `result` is a place, not the name of a parameter",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [receiver], flows: []}\n"),
+            "3:44: `receiver` is a place, not the name of a parameter",
+        ),
+        (
+            models("  - {package: p, function: f, parameters: [a, arg3], flows: []}\n"),
+            "3:47: `arg3` is a place, not the name of a parameter",
+        ),
+        (
+            models("  - {package: p, function: f, flows: [{from: [arg1, arg2], to: result}]}\n"),
+            "3:46: a place is one name, such as `arg0`, not a list or a mapping",
         ),
         (
             models("  - {package: p, function: f, flows: unknown}\n"),
@@ -404,6 +450,48 @@ fn other_files_in_a_vocab_folder_are_ignored() {
     let out = project.run(&["scan", "--rules", "rules.yaml", "--vocab", "vocab", "src"]);
     let errors = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{errors}");
+}
+
+/// Python code names the object in the definition of a method, but a call does not pass it. In Go,
+/// and for a function, `self` is a name like any other.
+#[test]
+fn the_parameters_of_a_python_method_leave_out_self() {
+    let method = "  - {package: p, type: T, function: f, parameters: [self, x], flows: [{from: x, to: receiver}]}\n";
+    assert_refused(
+        &[("vocab/python/a.yaml", &models(method))],
+        &["vocab"],
+        "3:53: leave out `self`: a call passes only what comes after it",
+    );
+    let function =
+        "  - {package: p, function: f, parameters: [self, x], flows: [{from: x, to: self}]}\n";
+    let project = Project::new();
+    project.write("src/a.py", "sink(1)\n");
+    project.write("vocab/python/a.yaml", &models(function));
+    project.write("vocab/go/a.yaml", &models(method));
+    let out = project.run(&["scan", "--rules", "rules.yaml", "--vocab", "vocab", "src"]);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{errors}");
+}
+
+/// `cls` is an argument of `def register(self, cls, out)`.
+#[test]
+fn the_first_parameter_of_a_python_method_may_be_cls() {
+    let entry = "  - {package: customlib, type: Box, function: register, parameters: [cls, out], flows: [{from: cls, to: out}]}\n";
+    let text = "from customlib import Box
+
+def f():
+    box = Box()
+    a = []
+    box.register(cls=src(), out=a)
+    sink(a)  # found
+    b = []
+    box.register(src(), b)
+    sink(b)  # found
+    c = []
+    box.register(\"x\", c)
+    sink(c)
+";
+    assert_found("python", entry, &[("a.py", text)]);
 }
 
 /// Like a rule file, a vocab file that cannot be read is an error, not one to leave out.
@@ -1671,6 +1759,1259 @@ fn assert_found(language: &str, models_yaml: &str, files: &[(&str, &str)]) {
     assert_eq!(project.reported(&["vocab"]), found);
 }
 
+#[test]
+fn a_python_entry_says_that_a_function_writes_an_argument() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "from customlib import fill
+
+def param(out):
+    fill(out, src())
+    sink(out)  # found
+
+def local_dict():
+    out = {}
+    fill(out, src())
+    sink(out)  # found
+
+def local_list():
+    out = []
+    fill(out, src())
+    sink(out)  # found
+
+def attribute(self):
+    fill(self.out, src())
+    sink(self.out)  # found
+    sink(self.other)
+
+def key(d, e):
+    fill(d[\"k\"], src())
+    sink(d[\"k\"])  # found
+    sink(e[\"k\"])
+
+def element(xs):
+    fill(xs[0], src())
+    sink(xs[0])  # found
+
+def write(o):
+    fill(o, src())
+
+def caller():
+    out = []
+    write(out)
+    sink(out)  # found
+
+def loop(xs):
+    out = []
+    for x in xs:
+        fill(out, src())
+    sink(out)  # found
+
+def branch(c):
+    out = []
+    if c:
+        fill(out, src())
+    sink(out)  # found
+
+def clean(out):
+    fill(out, \"x\")
+    sink(out)
+
+def other_way(out):
+    fill(src(), out)
+    sink(out)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+#[test]
+fn a_go_entry_says_that_a_function_writes_an_argument() {
+    let entries = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}
+  - {package: p, function: Scan, flows: [{from: arg0, to: arg1..}]}
+";
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+type S struct{ f, g string }
+func address() {
+\tvar o string
+\tp.Fill(&o, src())
+\tsink(o) // found
+}
+func pointer() {
+\to := &T{}
+\tp.Fill(o, src())
+\tsink(o.Name) // found
+}
+func param(o *T) {
+\tp.Fill(o, src())
+\tsink(o.Name) // found
+}
+func field() {
+\tvar s S
+\tp.Fill(&s.f, src())
+\tsink(s.f) // found
+\tsink(s.g)
+}
+func slice() {
+\tb := make([]byte, 10)
+\tp.Fill(b, src())
+\tsink(b) // found
+}
+func part() {
+\tb := make([]byte, 10)
+\tp.Fill(b[1:], src())
+\tsink(b) // found
+}
+func aMap() {
+\tm := map[string]string{}
+\tp.Fill(m, src())
+\tsink(m[\"a\"]) // found
+}
+func secondPointer() {
+\tvar o string
+\tq := &o
+\tp.Fill(q, src())
+\tsink(o) // found
+}
+func write(o *string) {
+\tp.Fill(o, src())
+}
+func caller() {
+\tvar o string
+\twrite(&o)
+\tsink(o) // found
+}
+func every() {
+\tvar a, b string
+\tp.Scan(src(), &a, &b)
+\tsink(a) // found
+\tsink(b) // found
+}
+func clean() {
+\tvar o string
+\tp.Fill(&o, \"x\")
+\tsink(o)
+}
+func otherWay() {
+\tvar o string
+\tp.Fill(src(), &o)
+\tsink(o)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// An entry that writes an argument does not change the others. One without such a flow is about
+/// the result, and what is written is guessed.
+#[test]
+fn a_flow_into_an_argument_says_that_the_others_are_not_changed() {
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+func only() {
+\tvar o, q string
+\tp.Fill(&o, src(), &q)
+\tsink(o) // found
+\tsink(q) // guess
+}
+func decode() {
+\tvar c T
+\terr := p.Fill(&c, src())
+\tsink(c.Name) // found
+\tsink(err)
+}
+";
+    let fill = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}\n";
+    let written = main.replace(" // guess", "");
+    assert_found("go", fill, &[GO_MOD, ("main.go", &written)]);
+    let silent = "  - {package: p, function: Fill, flows: []}\n";
+    let guessed = main.replace("// guess", "// found");
+    assert_found("go", silent, &[GO_MOD, ("main.go", &guessed)]);
+}
+
+#[test]
+fn an_entry_that_only_reads_leaves_every_argument_as_it_was() {
+    let entries = "  - {package: p, function: Check, flows: [], only_reads: true}
+  - {package: p, function: Guess, flows: []}
+";
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+func main() {
+\tvar c, d T
+\tp.Check(src(), &c)
+\tp.Guess(src(), &d)
+\tsink(c.Name)
+\tsink(d.Name) // found
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+#[test]
+fn a_parameter_name_stands_for_its_position_also_for_keywords() {
+    let entries = "  - package: customlib
+    function: fill
+    parameters: [target, value]
+    flows: [{from: value, to: target}]
+";
+    let main = "from customlib import fill
+
+def positional():
+    a = []
+    fill(a, src())
+    sink(a)  # found
+
+def keyword_value():
+    b = []
+    fill(b, value=src())
+    sink(b)  # found
+
+def keywords():
+    v = []
+    c = []
+    fill(value=src(), target=c)
+    sink(c)  # found
+    fill(value=v, target=c)
+    sink(v)
+
+def another_keyword():
+    d = []
+    e = []
+    fill(d, \"x\", mode=src(), log=e)
+    sink(d)
+    sink(e)
+
+def keyword_target():
+    f = []
+    g = []
+    fill(value=src(), other=g)
+    fill(target=f, value=\"x\")
+    sink(f)
+    sink(g)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+/// Without `parameters`, a keyword argument may be at every position that is not written.
+#[test]
+fn a_keyword_argument_without_parameters_may_be_any_that_is_not_written() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "from customlib import fill
+
+def keyword_value():
+    b = []
+    fill(b, value=src())
+    sink(b)  # found
+
+def keywords():
+    c = []
+    v = []
+    fill(value=src(), target=c)
+    sink(c)  # found
+    fill(value=v, target=src())
+    sink(v)  # found
+
+def positional():
+    d = []
+    e = []
+    fill(d, \"x\", log=e)
+    sink(d)
+    sink(e)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+#[test]
+fn what_is_unpacked_may_be_any_argument() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, function: third, flows: [{from: arg2, to: arg0}]}
+";
+    let main = "from customlib import fill, third
+
+def star():
+    a = []
+    vals = [src()]
+    fill(a, *vals)
+    sink(a)  # found
+
+def stars():
+    b = []
+    kw = {\"value\": src()}
+    fill(b, **kw)
+    sink(b)  # found
+
+def later():
+    c = []
+    vals = [src()]
+    third(c, *vals)
+    sink(c)  # found
+
+def clean():
+    d = []
+    vals = [\"x\"]
+    third(d, *vals)
+    sink(d)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+    let entries = "  - {package: p, function: Third, flows: [{from: arg2, to: arg0}]}\n";
+    let main = "package app
+import \"p\"
+func pack() {
+\tvar o string
+\tvals := []string{src()}
+\tp.Third(&o, vals...)
+\tsink(o) // found
+}
+func lone(two func() (*string, string)) {
+\tvar o string
+\tp.Third(two())
+\tsink(o)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// Several flows into one argument all count, and one that does not replace keeps what was there.
+#[test]
+fn flows_into_one_argument_count_together() {
+    let entries = "  - package: customlib
+    function: two
+    flows: [{from: arg1, to: arg0, write: replace}, {from: arg2, to: arg0, write: replace}]
+";
+    let main = "from customlib import two
+
+def first():
+    a = []
+    two(a, src(), \"x\")
+    sink(a)  # found
+
+def second():
+    b = []
+    two(b, \"x\", src())
+    sink(b)  # found
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+#[test]
+fn replace_cleans_a_whole_python_variable_and_nothing_else() {
+    let entries = "  - package: customlib
+    function: replace
+    parameters: [target, value]
+    flows: [{from: value, to: target, write: replace}]
+  - {package: customlib, function: unnamed, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: customlib, function: part, flows: [{from: arg1, to: arg0, write: part}]}
+  - {package: customlib, function: append, flows: [{from: arg1, to: arg0, write: append}]}
+  - {package: customlib, function: none, flows: [{from: arg1, to: arg0}]}
+";
+    let main = "from customlib import append, none, part, replace, unnamed
+
+def positional():
+    a = src()
+    replace(a, \"x\")
+    sink(a)
+
+def keywords():
+    b = src()
+    replace(value=\"x\", target=b)
+    sink(b)
+
+def tainted():
+    c = src()
+    replace(c, src())
+    sink(c)  # found
+
+def other_writes():
+    d = src()
+    part(d, \"x\")
+    sink(d)  # found
+    e = src()
+    append(e, \"x\")
+    sink(e)  # found
+    f = src()
+    none(f, \"x\")
+    sink(f)  # found
+    g = src()
+    replace(g)
+    sink(g)  # found
+
+def one_path(flag, many):
+    h = src()
+    i = src()
+    if flag:
+        replace(h, \"x\")
+    for x in many:
+        replace(i, \"x\")
+    sink(h)  # found
+    sink(i)  # found
+
+def a_part(self, o, d, xs):
+    o.f = src()
+    replace(o.g, \"x\")
+    sink(o.f)  # found
+    self.out = src()
+    replace(self.out, \"x\")
+    sink(self.out)  # found
+    d[\"k\"] = src()
+    replace(d[\"j\"], \"x\")
+    sink(d[\"k\"])  # found
+    xs = src()
+    replace(xs[1:], \"x\")
+    sink(xs)  # found
+
+def another_name():
+    j = src()
+    k = j
+    replace(j, \"x\")
+    sink(j)
+    sink(k)  # found
+
+def may_be_another_argument(vals):
+    m = src()
+    replace(m, *vals)
+    sink(m)  # found
+    n = src()
+    unnamed(target=n, value=\"x\")
+    sink(n)  # found
+    o = src()
+    unnamed(o, value=\"x\")
+    sink(o)  # found
+
+def inner():
+    p = src()
+    def clean():
+        replace(p, \"x\")
+    sink(p)  # found
+
+def called(flag):
+    q = src()
+    def clean():
+        if flag:
+            replace(q, \"x\")
+    clean()
+    sink(q)  # found
+";
+    assert_found("python", entries, &[("a.py", main)]);
+}
+
+#[test]
+fn replace_cleans_a_whole_go_variable_and_nothing_else() {
+    let entries = "  - {package: p, function: Set, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: p, function: Add, flows: [{from: arg1, to: arg0, write: append}]}
+";
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+type S struct{ f string }
+func address() {
+\to := src()
+\tp.Set(&o, \"x\")
+\tsink(o)
+}
+func variable() {
+\tb := src()
+\tp.Set(b, \"x\")
+\tsink(b)
+}
+func appended() {
+\to := src()
+\tp.Add(&o, \"x\")
+\tsink(o) // found
+}
+func part() {
+\tvar s S
+\ts.f = src()
+\tp.Set(&s.f, \"x\")
+\tsink(s.f) // found
+}
+func slice() {
+\tb := src()
+\tp.Set(b[1:], \"x\")
+\tsink(b) // found
+}
+func index(m map[string]string) {
+\tm[\"a\"] = src()
+\tp.Set(m[\"b\"], \"x\")
+\tsink(m[\"a\"]) // found
+}
+func anotherName() {
+\tc := &T{Name: src()}
+\td := c
+\tp.Set(c, \"x\")
+\tsink(c.Name)
+\tsink(d.Name) // found
+}
+func mayPointElsewhere(flag bool) {
+\to := src()
+\tr := \"y\"
+\tq := &o
+\tif flag {
+\t\tq = &r
+\t}
+\tp.Set(q, \"x\")
+\tsink(o) // found
+}
+func deferred() {
+\to := src()
+\tdefer p.Set(&o, \"x\")
+\tsink(o) // found
+}
+func started() {
+\to := src()
+\tgo p.Set(&o, \"x\")
+\tsink(o) // found
+}
+func literals(flag bool) {
+	o := src()
+	go func() { p.Set(&o, \"x\") }()
+	sink(o) // found
+	i := src()
+	defer func() { p.Set(&i, \"x\") }()
+	sink(i) // found
+	j := src()
+	clean := func() { p.Set(&j, \"x\") }
+	sink(j) // found
+	clean()
+	k := src()
+	run := func() {
+		if flag {
+			p.Set(&k, \"x\")
+		}
+	}
+	run()
+	sink(k) // found
+}
+func unpacked(vals []any) {
+\to := src()
+\tp.Set(&o, vals...)
+\tsink(o) // found
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// A rule that names a described call as source, sink or sanitizer counts as without the entry.
+/// What the entry says is written stays written, and a length that no flow names reaches nothing.
+#[test]
+fn a_rule_about_a_described_call_counts_beside_what_the_call_writes() {
+    let rules = "rules:
+  - id: flow
+    languages: [python, go]
+    severity: ERROR
+    message: flow
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+      - pattern: customlib.read(...)
+      - pattern: customlib.Read(...)
+    pattern-sanitizers:
+      - {pattern: customlib.clean(...), exact: true}
+      - {pattern: customlib.Clean(...), exact: true}
+    pattern-sinks:
+      - patterns:
+          - pattern: sink($X)
+          - focus-metavariable: $X
+      - patterns:
+          - pattern-either:
+              - pattern: customlib.copy($D, $S, $N)
+              - pattern: customlib.Copy($D, $S, $N)
+          - focus-metavariable: $N
+";
+    let python = "  - package: customlib
+    function: copy
+    flows: [{from: arg1, to: arg0}, {from: arg1, to: result}]
+  - {package: customlib, function: read, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, function: clean, flows: [{from: arg1, to: arg0}]}
+";
+    let go = "  - package: example.com/customlib
+    function: Copy
+    flows: [{from: arg1, to: arg0}, {from: arg1, to: result}]
+  - {package: example.com/customlib, function: Read, flows: [{from: arg1, to: arg0}]}
+  - {package: example.com/customlib, function: Clean, flows: [{from: arg1, to: arg0}]}
+";
+    let a_py = "import customlib
+
+def length():
+    out = []
+    n = customlib.copy(out, \"a\", src())  # found
+    sink(out)
+    sink(n)
+
+def source():
+    o = []
+    r = customlib.read(o, src())
+    sink(o)  # found
+    sink(r)  # found
+
+def sanitizer():
+    o = []
+    r = customlib.clean(o, src())
+    sink(o)  # found
+    sink(r)
+    p = []
+    customlib.clean(p, src())
+    sink(p)  # found
+";
+    let a_go = "package app
+import \"example.com/customlib\"
+func length() {
+\tvar out string
+\tn := customlib.Copy(&out, \"a\", src()) // found
+\tsink(out)
+\tsink(n)
+}
+func source() {
+\tvar o string
+\tr := customlib.Read(&o, src())
+\tsink(o) // found
+\tsink(r) // found
+}
+func sanitizer() {
+\tvar o, p string
+\tr := customlib.Clean(&o, src())
+\tsink(o) // found
+\tsink(r)
+\tcustomlib.Clean(&p, src())
+\tsink(p) // found
+}
+";
+    for (language, entries, path, text) in
+        [("python", python, "a.py", a_py), ("go", go, "a.go", a_go)]
+    {
+        let project = Project::new();
+        project.write("rules.yaml", rules);
+        project.write("src/go.mod", GO_MOD.1);
+        project.write(&format!("vocab/{language}/a.yaml"), &models(entries));
+        project.write(&format!("src/{path}"), text);
+        let lines = text.lines().enumerate();
+        let marked = lines.filter(|(_, line)| line.ends_with("found"));
+        let found = marked.map(|(number, _)| format!("{path}:{}", number + 1));
+        assert_eq!(project.reported(&["vocab"]), found.collect(), "{language}");
+    }
+}
+
+/// A flow into an argument and `only_reads` say all that a call does with what is passed: also
+/// that it calls none of it. So the note goes even for a function among the arguments, and stays
+/// only with an entry about the result.
+#[test]
+fn a_complete_entry_leaves_no_note_also_for_a_function_that_is_passed() {
+    let entries = "  - {package: customlib, function: join, flows: [{from: arg0.., to: result}], only_reads: true}
+  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, function: run, flows: [], only_reads: true}
+  - {package: customlib, function: apply, flows: []}
+";
+    let text = "import customlib
+
+def cb(x):
+    sink(x)
+
+def two(out, base, name):
+    customlib.join(base, name)  # explained
+    customlib.fill(out, base)  # explained
+    customlib.run(cb, src())  # explained
+    customlib.apply(cb, src())  # noted
+    customlib.apply(out, base)  # noted
+
+two(src(), src(), src())
+";
+    let runs: &[&[&str]] = &[&[], &["--report-lost-taint"]];
+    assert_noted("python", entries, "a.py", text, runs);
+
+    let entries =
+        "  - {package: example.com/customlib, function: Fill, flows: [{from: arg1, to: arg0}]}
+  - {package: example.com/customlib, function: Run, flows: [], only_reads: true}
+  - {package: example.com/customlib, function: Apply, flows: []}
+";
+    let text = "package app
+import \"example.com/customlib\"
+func cb(x string) { sink(x) }
+func main() {
+\ttwo(\"\", src(), src())
+}
+func two(out string, base string, name string) {
+\tcustomlib.Fill(&out, base) // explained
+\tcustomlib.Run(cb, src()) // explained
+\tcustomlib.Apply(cb, src()) // noted
+\tcustomlib.Apply(&out, base) // noted
+}
+";
+    assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
+}
+
+/// With complete entries for all its calls, a scan is complete.
+#[test]
+fn complete_entries_let_a_strict_scan_pass() {
+    let project = Project::new();
+    let entries = "  - {package: customlib, function: join, flows: [], only_reads: true}
+  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+";
+    project.write("vocab/python/a.yaml", &models(entries));
+    let main = "from customlib import fill, join
+
+def main(out, base):
+    join(base, src())
+    fill(out, src())
+
+main(src(), src())
+";
+    project.write("src/a.py", main);
+    let scan = [
+        "scan",
+        "--rules",
+        "rules.yaml",
+        "--strict-complete",
+        "--report-lost-taint",
+        "src",
+    ];
+    assert_eq!(project.run(&scan).status.code(), Some(3));
+    let described = [&scan[..], &["--vocab", "vocab"]].concat();
+    assert_eq!(project.run(&described).status.code(), Some(0));
+}
+
+/// A `watch` that is stopped when it goes out of scope.
+struct Watch(std::process::Child);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// After an edit of the file with the call, or of the module of the entry, `watch` reports what a
+/// new scan does.
+#[test]
+fn watch_follows_what_a_call_writes_like_a_new_scan() {
+    let project = Project::new();
+    let entry = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}\n";
+    project.write("vocab/python/a.yaml", &models(entry));
+    let call = |call: &str| {
+        format!("from customlib import fill\n\ndef main(out):\n    {call}\n    sink(out)\n")
+    };
+    project.write("src/a.py", &call("fill(out, src())"));
+    let options = [
+        "--rules",
+        "rules.yaml",
+        "--vocab",
+        "vocab",
+        "--report-lost-taint",
+        "--format",
+        "json",
+        "src",
+    ];
+    let child = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+        .args(["watch", "--debounce-ms", "50"])
+        .args(options)
+        .current_dir(&project.root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut watch = Watch(child);
+    let stdout = std::io::BufReader::new(watch.0.stdout.take().unwrap());
+    let (send, reports) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(stdout).map_while(Result::ok) {
+            let report: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if send.send(report).is_err() {
+                break;
+            }
+        }
+    });
+    let key =
+        |report: &serde_json::Value| (report["findings"].clone(), report["completeness"].clone());
+    // Waits for the report that a new scan makes, which has `findings` findings.
+    let agrees = |findings: usize| {
+        let out = project.run(&[&["scan"][..], &options].concat());
+        let scanned = key(&serde_json::from_slice(&out.stdout).unwrap());
+        assert_eq!(scanned.0.as_array().unwrap().len(), findings);
+        loop {
+            let report = reports.recv_timeout(std::time::Duration::from_secs(30));
+            if key(&report.expect("a report that agrees with a new scan")) == scanned {
+                break;
+            }
+        }
+    };
+    agrees(1);
+    project.write("src/a.py", &call("fill(src(), out)"));
+    agrees(0);
+    project.write("src/a.py", &call("fill(out, value=src())"));
+    agrees(1);
+    // Its source says what it does, and it does nothing.
+    project.write("src/customlib.py", "def fill(a, value):\n    pass\n");
+    agrees(0);
+    fs::remove_file(project.root.join("src/customlib.py")).unwrap();
+    agrees(1);
+}
+
+/// A call keeps its note if what the entry says is written may not be followed: into a value that
+/// is made at the call, or by a deferred call. A `go` statement has a note of its own.
+#[test]
+fn a_call_keeps_its_note_if_a_write_is_not_followed() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - package: customlib
+    function: named
+    parameters: [target, value]
+    flows: [{from: value, to: target}]
+  - {package: customlib, function: run, flows: [], only_reads: true}
+";
+    let text = "from customlib import fill, named, run
+
+async def two(self, x, y, c, later):
+    fill(x, src())  # explained
+    fill(x[0].b, src())  # explained
+    fill(self.out, src())  # explained
+    fill(\"a\", src())  # explained
+    named(value=src(), target=x)  # explained
+    run([x, y], src())  # explained
+    fill([x, y], src())  # noted
+    fill({x: y}, src())  # noted
+    fill(x.get(), src())  # noted
+    fill(await later, src())  # explained
+    fill(x := y, src())  # explained
+    fill(x if c else y, src())  # noted
+    fill(x or y, src())  # noted
+    fill(lambda: x, src())  # noted
+    fill(*x, src())  # noted
+    named(value=src(), target=[x])  # noted
+
+two(src(), src(), src(), src(), src())
+";
+    let runs: &[&[&str]] = &[&[], &["--report-lost-taint"]];
+    assert_noted("python", entries, "a.py", text, runs);
+
+    let entries =
+        "  - {package: example.com/customlib, function: Fill, flows: [{from: arg1, to: arg0}]}
+  - {package: example.com/customlib, function: Run, flows: [], only_reads: true}
+";
+    let text = "package app
+import \"example.com/customlib\"
+type T struct{ Name string; Out *string }
+func main() {
+\ttwo(src(), T{Name: src()}, &T{Name: src()}, nil)
+}
+func two(o string, t T, p *T, list []string) {
+\tcustomlib.Fill(&o, src()) // explained
+\tcustomlib.Fill(p, src()) // explained
+\tcustomlib.Fill(&t.Name, src()) // explained
+\tcustomlib.Fill(list[1:], src()) // explained
+\tcustomlib.Fill(nil, src()) // explained
+\tcustomlib.Run(&T{Out: &o}, src()) // explained
+\tcustomlib.Fill(&T{Out: &o}, src()) // noted
+\tcustomlib.Fill(any(&o), src()) // noted
+\tcustomlib.Fill(p.get(), src()) // noted
+\tcustomlib.Fill([]any{&o}, src()) // noted
+\tcustomlib.Fill(func() {}, src()) // noted
+\tdefer customlib.Fill(&o, src()) // noted
+\tgo customlib.Fill(&o, src()) // noted
+\tsink(o)
+}
+";
+    assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
+}
+
+/// What an entry writes into what a parameter got stays there when the parameter is bound anew.
+#[test]
+fn a_write_into_a_parameter_reaches_the_caller_also_if_it_is_bound_anew() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, function: put, flows: [{from: arg1, to: arg0, write: replace}]}
+";
+    let main = "from customlib import fill, put
+
+def filled(out):
+    fill(out, src())
+    out = []
+
+def replaced(out):
+    put(out, src())
+    out = []
+
+def cleaned(out):
+    put(out, src())
+    put(out, \"x\")
+    out = []
+
+def inner(out):
+    fill(out, src())
+
+def around(out):
+    inner(out)
+    out = []
+
+def later(out):
+    out = []
+    fill(out, src())
+    out = []
+
+def main():
+    a, b, c, d, e = [], [], [], [], []
+    filled(a)
+    sink(a)  # found
+    replaced(b)
+    sink(b)  # found
+    cleaned(c)
+    sink(c)
+    around(d)
+    sink(d)  # found
+    later(e)
+    sink(e)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+
+    let entries = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "package app
+import \"p\"
+type T struct{ Name string }
+func filled(o *T) {
+\tp.Fill(o, src())
+\to = &T{}
+}
+func later(o *T) {
+\to = &T{}
+\tp.Fill(o, src())
+\to = &T{}
+}
+func set(o *string) {
+\t*o = src()
+}
+func around(o *string) {
+\tset(o)
+\to = nil
+}
+func main() {
+\ta, b := &T{}, &T{}
+\tfilled(a)
+\tsink(a.Name) // found
+\tlater(b)
+\tsink(b.Name)
+\tvar x string
+\taround(&x)
+\tsink(x) // found
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// A function may write nothing where no source of its flow is surely passed, as `vs...` that is
+/// empty.
+#[test]
+fn replace_needs_a_source_that_is_surely_passed() {
+    let entries =
+        "  - {package: p, function: Set, flows: [{from: arg1.., to: arg0, write: replace}]}\n";
+    let main = "package app
+import \"p\"
+func pack(vs []string) {
+\to := src()
+\tp.Set(&o, vs...)
+\tsink(o) // found
+}
+func none() {
+\to := src()
+\tp.Set(&o)
+\tsink(o) // found
+}
+func one() {
+\to := src()
+\tp.Set(&o, \"x\")
+\tsink(o)
+}
+func oneAndMore(vs []string) {
+\to := src()
+\tp.Set(&o, \"x\", vs...)
+\tsink(o)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// What is made at the call, as `a + b`, is not written into what it is made of.
+#[test]
+fn a_value_that_is_made_at_the_call_is_not_written() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "from customlib import fill
+
+def add(a, b):
+    fill(a + b, src())
+    sink(a)
+    sink(b)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+    let entries = "  - {package: p, function: Fill, flows: [{from: arg1, to: arg0}]}\n";
+    let main = "package app
+import \"p\"
+func add(a, b string) {
+\tp.Fill(a+b, src())
+\tsink(a)
+\tsink(b)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// An entry says that data arrives in an argument, not under which names.
+#[test]
+fn what_an_entry_writes_reaches_every_part_of_the_target() {
+    let entries = "  - {package: customlib, function: decode, flows: [{from: arg0, to: arg1}]}
+  - {package: customlib, function: load, flows: [{from: arg0, to: arg1, write: replace}]}
+";
+    let main = "from customlib import decode, load
+
+class B: pass
+
+def keys():
+    m = {}
+    m[\"name\"] = src()
+    c = B()
+    decode(m, c)
+    sink(c.name)  # found
+    sink(c)  # found
+
+def fields(o, c):
+    o.name = src()
+    decode(o, c)
+    sink(c.other)  # found
+
+def whole():
+    m = {}
+    m[\"name\"] = src()
+    c = B()
+    load(m, c)
+    sink(c.name)  # found
+    sink(m[\"name\"])  # found
+
+def over():
+    m = {}
+    m[\"name\"] = src()
+    c = B()
+    c.name = \"x\"
+    decode(m, c)
+    sink(c.name)  # found
+
+def load_into(o):
+    m = {}
+    m[\"name\"] = src()
+    decode(m, o)
+
+def through():
+    c = B()
+    load_into(c)
+    sink(c.name)  # found
+
+def clean():
+    m = {\"name\": \"x\"}
+    c = B()
+    decode(m, c)
+    sink(c.name)
+";
+    assert_found("python", entries, &[("a.py", main)]);
+    let entries = "  - {package: p, function: Decode, flows: [{from: arg0, to: arg1}]}\n";
+    let main = "package app
+import \"p\"
+type Config struct{ Name string }
+func keys() {
+\tm := map[string]any{}
+\tm[\"name\"] = src()
+\tvar c Config
+\tp.Decode(m, &c)
+\tsink(c.Name) // found
+}
+func over() {
+\tm := map[string]any{}
+\tm[\"name\"] = src()
+\tc := Config{Name: \"x\"}
+\tp.Decode(m, &c)
+\tsink(c.Name) // found
+}
+func into(c *Config) {
+\tm := map[string]any{}
+\tm[\"name\"] = src()
+\tp.Decode(m, c)
+}
+func through() {
+\tvar c Config
+\tinto(&c)
+\tsink(c.Name) // found
+}
+func clean() {
+\tm := map[string]any{}
+\tvar c Config
+\tp.Decode(m, &c)
+\tsink(c.Name)
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// `replace` counts only where the call surely runs before what follows it.
+#[test]
+fn replace_counts_only_where_the_call_surely_runs() {
+    let entries = "  - {package: customlib, function: repl, flows: [{from: arg1, to: arg0, write: replace}]}\n";
+    let main = "import contextlib
+from customlib import repl
+
+def surely():
+    a = src()
+    repl(a, \"x\")
+    sink(a)
+    b = src()
+    z = repl(b, \"x\")
+    sink(b)
+    c = src()
+    z, w = 1, repl(c, \"x\")
+    sink(c)
+
+async def awaited():
+    a = src()
+    await repl(a, \"x\")
+    sink(a)
+
+def conditions(ok, many):
+    o = src()
+    if ok and repl(o, \"x\"):
+        return
+    sink(o)  # found
+    p = src()
+    if ok or repl(p, \"x\"):
+        sink(p)  # found
+    q = src()
+    1 > 2 > repl(q, \"x\")
+    sink(q)  # found
+    r = src()
+    assert ok or repl(r, \"x\")
+    sink(r)  # found
+    s = src()
+    while ok and repl(s, \"x\"):
+        pass
+    sink(s)  # found
+    t = src()
+    [repl(t, \"x\") for _ in many]
+    sink(t)  # found
+    u = src()
+    g = (repl(u, \"x\") for _ in many)
+    sink(u)  # found
+    v = src()
+    f\"{ok and repl(v, 'x')}\"
+    sink(v)  # found
+    w = src()
+    z = repl(w, \"x\") if ok else None
+    sink(w)  # found
+    x = src()
+    ok and repl(x, \"x\")
+    sink(x)  # found
+
+def clauses(k, cm):
+    o = src()
+    match k:
+        case 1:
+            repl(o, \"x\")
+        case _:
+            pass
+    sink(o)  # found
+    p = src()
+    with contextlib.suppress(Exception):
+        repl(p, \"x\")
+    sink(p)  # found
+    q = src()
+    with cm:
+        z = repl(q, \"x\")
+    sink(q)  # found
+";
+    assert_found("python", entries, &[("a.py", main)]);
+    let entries =
+        "  - {package: p, function: Set, flows: [{from: arg1, to: arg0, write: replace}]}\n";
+    let main = "package app
+import \"p\"
+func surely() {
+\ta := src()
+\tp.Set(&a, \"x\")
+\tsink(a)
+\tb := src()
+\terr := p.Set(&b, \"x\")
+\tsink(b)
+\tc := src()
+\tif err := p.Set(&c, \"x\"); err != nil {
+\t}
+\tsink(c)
+\td := src()
+\ty, z := 1, p.Set(&d, \"x\")
+\tsink(d)
+}
+func conditions(ok bool) {
+\to := src()
+\tif ok && p.Set(&o, \"x\") == nil {
+\t\treturn
+\t}
+\tsink(o) // found
+\tq := src()
+\tif ok || p.Set(&q, \"x\") == nil {
+\t\tsink(q) // found
+\t}
+\tr := src()
+\tfor ok && p.Set(&r, \"x\") == nil {
+\t}
+\tsink(r) // found
+\ts := src()
+\tswitch {
+\tcase ok:
+\tcase p.Set(&s, \"x\") == nil:
+\t}
+\tsink(s) // found
+}
+";
+    assert_found("go", entries, &[GO_MOD, ("main.go", main)]);
+}
+
+/// A write may go to what `*xs`, `**kw` or `xs...` holds, which is not followed. And a keyword
+/// that `parameters` does not name may be a parameter that the entry is wrong about.
+#[test]
+fn a_call_keeps_its_note_if_a_write_may_go_to_what_is_unpacked() {
+    let entries = "  - {package: customlib, function: fill, flows: [{from: arg1, to: arg0}]}
+  - package: customlib
+    function: named
+    parameters: [target, value]
+    flows: [{from: value, to: target}]
+  - {package: customlib, function: join, flows: [{from: arg0.., to: result}], only_reads: true}
+  - {package: customlib, function: run, parameters: [a], flows: [], only_reads: true}
+";
+    let text = "from customlib import fill, join, named, run
+
+def two(x, xs, kw):
+    join(*xs, x)  # explained
+    join(x, **kw)  # explained
+    run(a=x)  # explained
+    join(x, sep=xs)  # explained
+    fill(x, value=src())  # explained
+    fill(value=xs, target=x)  # explained
+    fill(value=src(), target=x)  # noted
+    fill(*xs)  # noted
+    fill(x, *xs)  # noted
+    fill(x, **kw)  # noted
+    named(x, val=src())  # noted
+    run(x, other=xs)  # noted
+
+two(src(), src(), src())
+";
+    let runs: &[&[&str]] = &[&[], &["--report-lost-taint"]];
+    assert_noted("python", entries, "a.py", text, runs);
+    let entries =
+        "  - {package: example.com/customlib, function: Scan, flows: [{from: arg0, to: arg1..}]}
+  - {package: example.com/customlib, function: Fill, flows: [{from: arg1, to: arg0}]}
+";
+    let text = "package app
+import \"example.com/customlib\"
+func two(o string, vals []any) {
+\tcustomlib.Fill(&o, vals...) // explained
+\tcustomlib.Scan(src(), vals...) // noted
+\tsink(o)
+}
+func main() {
+\ttwo(src(), []any{src()})
+}
+";
+    assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
+}
+
 const BOX_MODELS: &str =
     "  - {package: customlib, function: Make, returns: customlib.Box, flows: []}
   - {package: customlib, type: Box, function: Put, flows: [{from: arg0, to: receiver}]}
@@ -2188,6 +3529,195 @@ def same(flag):
     assert_found("python", BOX_MODELS, &[("app.py", py)]);
 }
 
+/// A flow into `receiver` makes an entry complete, as one into an argument does. One about the
+/// result says nothing of the receiver, which is a value that may be written into.
+#[test]
+fn a_method_entry_is_complete_if_it_says_what_is_written() {
+    let entries = "  - {package: customlib, function: Make, returns: customlib.Box, flows: []}
+  - {package: customlib, type: Box, function: Put, flows: [{from: arg0, to: receiver}]}
+  - {package: customlib, type: Box, function: Show, flows: [{from: arg0, to: result}]}
+  - {package: customlib, type: Box, function: Fill, parameters: [out, value], flows: [{from: value, to: out}]}
+  - {package: customlib, type: Box, function: Size, flows: [], only_reads: true}
+";
+    let text = "from customlib import Make
+
+def two(cb, x, xs):
+    box = Make()  # explained
+    o = []
+    box.Put(x, cb)  # explained
+    box.Put(src(), cb)  # explained
+    box.Put(*xs)  # explained
+    Make().Put(x, cb)  # noted
+    box.Fill(o, x)  # explained
+    box.Size(cb, x)  # explained
+    box.Fill([o], x)  # noted
+    box.Fill(*xs)  # noted
+    box.Fill(o, other=x)  # noted
+    box.Show(x)  # noted
+    box.Show(src())  # noted
+    box.Show()  # explained
+
+two(src(), src(), src())
+";
+    let runs: &[&[&str]] = &[&[], &["--report-lost-taint"]];
+    assert_noted("python", entries, "a.py", text, runs);
+    let entries = "  - {package: example.com/customlib, type: Box, function: Put, flows: [{from: arg0, to: receiver}]}
+  - {package: example.com/customlib, type: Box, function: Show, flows: [{from: arg0, to: result}]}
+  - {package: example.com/customlib, type: Box, function: Fill, flows: [{from: arg1, to: arg0}]}
+";
+    let text = "package app
+import \"example.com/customlib\"
+func two(x, o string, cb func(), box *customlib.Box) {
+\tbox.Put(x, cb) // explained
+\tbox.Fill(&o, x) // explained
+\tdefer box.Fill(&o, x) // noted
+\tbox.Show(x) // noted
+}
+func main() {
+\ttwo(src(), src(), nil, nil)
+}
+";
+    assert_noted("go", entries, "a.go", text, &[&["--report-lost-taint"]]);
+}
+
+#[test]
+fn a_method_entry_writes_arguments_as_a_function_does() {
+    let python = "  - {package: customlib, type: Box, function: Put, flows: [{from: arg0, to: receiver}]}
+  - {package: customlib, type: Box, function: Load, flows: [{from: receiver, to: arg0}]}
+  - {package: customlib, type: Box, function: Fill, parameters: [out, value], flows: [{from: value, to: out}]}
+  - {package: customlib, type: Box, function: Reset, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: customlib, type: Box, function: Dump, flows: [{from: receiver, to: arg0, write: replace}]}
+";
+    let text = "from customlib import Box
+
+def writes():
+    box = Box()
+    o = []
+    box.Fill(o, src())
+    sink(o)  # found
+    p = []
+    box.Fill(value=src(), out=p)
+    sink(p)  # found
+    m = {}
+    m[\"name\"] = src()
+    c = Box()
+    box.Fill(c, m)
+    sink(c.name)  # found
+    box.Put(src())
+    q = []
+    box.Load(q)
+    sink(q)  # found
+    a = [\"x\"]
+    box.Fill(a + [], src())
+    sink(a)
+
+def replaces(ok):
+    box = Box()
+    r = src()
+    box.Reset(r, \"x\")
+    sink(r)
+    t = src()
+    box.Dump(t)
+    sink(t)
+    box.Put(src())
+    box.Dump(t)
+    sink(t)  # found
+    s = src()
+    if ok and box.Reset(s, \"x\"):
+        return
+    sink(s)  # found
+";
+    assert_found("python", python, &[("a.py", text)]);
+    let go = "  - {package: customlib, type: Box, function: Put, flows: [{from: arg0, to: receiver}]}
+  - {package: customlib, type: Box, function: Load, flows: [{from: receiver, to: arg0}]}
+  - {package: customlib, type: Box, function: Fill, flows: [{from: arg1, to: arg0}]}
+  - {package: customlib, type: Box, function: Reset, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: customlib, type: Box, function: Dump, flows: [{from: receiver, to: arg0, write: replace}]}
+";
+    let text = "package app
+import lib \"customlib\"
+type Config struct{ Name string }
+func writes() {
+\tbox := &lib.Box{}
+\tvar o string
+\tbox.Fill(&o, src())
+\tsink(o) // found
+\tm := map[string]any{}
+\tm[\"name\"] = src()
+\tvar c Config
+\tbox.Fill(&c, m)
+\tsink(c.Name) // found
+\tbox.Put(src())
+\tvar p string
+\tbox.Load(&p)
+\tsink(p) // found
+\ta := src()
+\tbox.Reset(&a, \"x\")
+\tsink(a)
+\tfull := &lib.Box{}
+\td := src()
+\tfull.Dump(&d)
+\tsink(d)
+\tfull.Put(src())
+\tfull.Dump(&d)
+\tsink(d) // found
+}
+func replaces(ok bool, box *lib.Box) {
+\ts := src()
+\tif ok && box.Reset(&s, \"x\") == nil {
+\t\treturn
+\t}
+\tsink(s) // found
+}
+";
+    assert_found("go", go, &[GO_MOD, ("main.go", text)]);
+}
+
+/// A rule that names a method as source or sanitizer speaks of what it returns, not of what its
+/// entry says is written into the receiver.
+#[test]
+fn a_rule_about_a_described_method_counts_beside_what_the_call_writes() {
+    let rules = "rules:
+  - id: flow
+    languages: [python]
+    severity: ERROR
+    message: flow
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+      - pattern: $B.Fetch(...)
+    pattern-sanitizers:
+      - {pattern: $B.Clean(...), exact: true}
+    pattern-sinks:
+      - patterns:
+          - pattern: sink($X)
+          - focus-metavariable: $X
+";
+    let entries =
+        "  - {package: customlib, type: Box, function: Clean, flows: [{from: arg0, to: receiver}]}
+  - {package: customlib, type: Box, function: Fetch, flows: [{from: arg0, to: receiver}]}
+  - {package: customlib, type: Box, function: Get, flows: [{from: receiver, to: result}]}
+";
+    let text = "from customlib import Box
+
+def sanitizer():
+    box = Box()
+    box.Clean(src())
+    sink(box.Get())  # found
+
+def source():
+    box = Box()
+    box.Fetch(src())
+    sink(box.Get())  # found
+";
+    let project = Project::new();
+    project.write("rules.yaml", rules);
+    project.write("vocab/python/a.yaml", &models(entries));
+    project.write("src/a.py", text);
+    let found = BTreeSet::from(["a.py:6".to_string(), "a.py:11".to_string()]);
+    assert_eq!(project.reported(&["vocab"]), found);
+}
+
 /// A typo in a shared folder is a note, even if the scan is otherwise clean.
 #[test]
 fn unused_vocab_is_counted_and_listed_only_on_request() {
@@ -2422,5 +3952,139 @@ func f(x string, y string) {
             BTreeSet::from(["app.go:6".into()]),
             "override: {flag}"
         );
+    }
+}
+
+#[test]
+fn an_override_has_the_writes_and_notes_of_its_entry() {
+    let python = (
+        "python",
+        vec![
+            (
+                "lib.py",
+                "def fill(out, data):
+    out.append(data)
+
+def reset(buf, value):
+    pass
+
+def keep(out, data):
+    out.append(data)
+
+class Box:
+    def put(self, x):
+        pass
+
+    def get(self):
+        return \"\"
+",
+            ),
+            (
+                "app.py",
+                "import lib
+
+def make():
+    return []
+
+def written():
+    out = []
+    lib.fill(out, src())
+    sink(out)
+
+def replaced():
+    buf = src()
+    lib.reset(buf, \"\")
+    sink(buf)
+
+def read():
+    out = []
+    lib.keep(out, src())
+    sink(out)
+
+def temporary():
+    lib.fill(make(), src())
+
+def method():
+    box = lib.Box()
+    box.put(src())
+    sink(box.get())
+",
+            ),
+        ],
+        "  - {package: lib, function: fill, override: false, flows: [{from: arg1, to: arg0}]}
+  - {package: lib, function: reset, override: false, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: lib, function: keep, override: false, only_reads: true, flows: []}
+  - {package: lib, type: Box, function: put, override: false, flows: [{from: arg0, to: receiver}]}
+  - {package: lib, type: Box, function: get, override: false, flows: [{from: receiver, to: result}]}
+",
+        &["app.py:9", "app.py:14", "app.py:19"][..],
+        &["app.py:9", "app.py:27"][..],
+        "app.py:22",
+    );
+    let go = (
+        "go",
+        vec![
+            GO_MOD,
+            (
+                "lib/lib.go",
+                "package lib
+func Fill(out *string, data string) { *out = data }
+func Reset(buf *string, value string) {}
+func Keep(out *string, data string) { *out = data }
+",
+            ),
+            (
+                "app.go",
+                "package app
+import \"example.com/app/lib\"
+func written() {
+    var out string
+    lib.Fill(&out, src())
+    sink(out)
+}
+func replaced() {
+    buf := src()
+    lib.Reset(&buf, \"\")
+    sink(buf)
+}
+func read() {
+    var out string
+    lib.Keep(&out, src())
+    sink(out)
+}
+func temporary() {
+    lib.Fill(new(string), src())
+}
+",
+            ),
+        ],
+        "  - {package: example.com/app/lib, function: Fill, override: false, flows: [{from: arg1, to: arg0}]}
+  - {package: example.com/app/lib, function: Reset, override: false, flows: [{from: arg1, to: arg0, write: replace}]}
+  - {package: example.com/app/lib, function: Keep, override: false, only_reads: true, flows: []}
+",
+        &["app.go:6", "app.go:11", "app.go:16"][..],
+        &["app.go:6"][..],
+        "app.go:19",
+    );
+    for (language, files, entries, by_source, by_entry, unfollowed) in [python, go] {
+        let project = Project::new();
+        for (path, text) in files {
+            project.write(&format!("src/{path}"), text);
+        }
+        for (flag, found, noted) in [(false, by_source, None), (true, by_entry, Some(unfollowed))] {
+            let entries = entries.replace("override: false", &format!("override: {flag}"));
+            project.write(&format!("vocab/{language}/a.yaml"), &models(&entries));
+            let found = found.iter().map(|&place| place.to_owned()).collect();
+            let noted = noted.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                project.reported(&["vocab"]),
+                found,
+                "{language}, override: {flag}"
+            );
+            // What the bodies hand to unknown code has notes of its own.
+            let mut of_callers = project.noted(&["--report-lost-taint", "--vocab", "vocab"]);
+            of_callers.retain(|place| place.starts_with("app."));
+            assert_eq!(of_callers, noted, "{language}, override: {flag}");
+        }
     }
 }

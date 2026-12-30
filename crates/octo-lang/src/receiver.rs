@@ -1,6 +1,7 @@
 //! Resolve library methods while both the syntax tree and the file's symbols are available.
 //! Keep only the resulting call names, just as for imported functions.
 
+use crate::chain::variable_args;
 use crate::{go_receiver::Hints, lower_file_to_cfgs, python_receiver, vocab::Vocabs};
 use octo_core::{
     AstNodeId, CallInstr, CallTarget, FileCfgs, FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode,
@@ -37,6 +38,8 @@ impl Vocabs {
                     None,
                 ));
             }
+            // Only now do the calls of methods have their names.
+            cfg.whole_args = variable_args(cfg, ast);
         }
         file
     }

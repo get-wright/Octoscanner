@@ -3639,6 +3639,7 @@ fn analyze_function_summary(
         model,
         cfg,
     };
+    let mut replaced_unmoved = BTreeSet::new();
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,
@@ -3660,6 +3661,7 @@ fn analyze_function_summary(
         trace_truncated: &mut trace_truncated,
         poly_exceeded: &mut poly_exceeded,
         written_through: &mut written_through,
+        replaced_unmoved: &mut replaced_unmoved,
         summary: &mut summary,
         local_td: &mut local_td,
         findings: &mut findings,
@@ -4040,6 +4042,9 @@ struct InterprocTransferCtx<'a> {
     poly_exceeded: &'a mut Vec<(FileId, ByteSpan)>,
     /// Variables whose whole value the caller observes when they are parameters.
     written_through: &'a mut BTreeSet<VarBase>,
+    /// Parameters whose value a library function replaced while it was still the caller's. They
+    /// stay here for the rest of the function, also after they are bound anew.
+    replaced_unmoved: &'a mut BTreeSet<VarBase>,
     summary: &'a mut FunctionSummary,
     local_td: &'a mut SummaryTraceData,
     findings: &'a mut BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding>,
@@ -4072,15 +4077,19 @@ impl<'a> InterprocTransferCtx<'a> {
             return;
         }
         if buffer.replaced {
+            // Afterwards nothing of the value tells that it was what the caller passed.
+            if offsets.is_empty() && self.is_unmoved(*base, env) {
+                self.replaced_unmoved.insert(*base);
+            }
             self.write_to(&buffer.lval, val, env);
         } else {
             self.add_to(*base, offsets, val, env);
         }
     }
 
-    /// Writes what the arguments hold into the buffers that `model` says the call fills with
-    /// them.
-    fn fill_arguments(
+    /// Stores what `model` says the call stores in its receiver, and writes into the buffers
+    /// that it says the call fills.
+    fn fill_modeled(
         &mut self,
         instr: IlNodeId,
         model: &LibraryModel,
@@ -4088,10 +4097,36 @@ impl<'a> InterprocTransferCtx<'a> {
         values: &CallValues<'_, SymShape>,
         env: &mut SymEnv,
     ) {
+        if let Some(recv_lval) = filled_receiver(model, call) {
+            let flows = model.flows_to(Place::Receiver);
+            let stored = self.joined(flows.flat_map(|flow| values.at(model, flow.from)));
+            self.store_in(&recv_lval, &stored, env);
+        }
         for (from, buffer) in self.library.written_arguments(instr, model, call) {
-            let given = self.joined(values.at(from));
+            let mut given = self.joined(from.iter().flat_map(|&from| values.at(model, from)));
+            // A user's entry says that data arrives, not under which name: all of it is on the
+            // whole of what is written.
+            if model.user.is_some() {
+                given = SymShape::from_set(given.flatten_with_results(self.depth_exceeded));
+            }
             self.fill_buffer(&buffer, given, env);
         }
+    }
+
+    /// Adds `stored` to the elements of what `dst` holds.
+    fn store_in(&mut self, dst: &Lval, stored: &SymShape, env: &mut SymEnv) {
+        if stored.is_empty() {
+            return;
+        }
+        env.update(dst.base, |value| {
+            if dst.offsets.is_empty() {
+                value.taint_container(stored, self.max_shape_depth, self.depth_exceeded);
+                return;
+            }
+            let mut sub = value.read_shape(&dst.offsets, self.max_shape_depth, self.depth_exceeded);
+            sub.taint_container(stored, self.max_shape_depth, self.depth_exceeded);
+            value.write(&dst.offsets, sub, self.max_shape_depth, self.depth_exceeded);
+        });
     }
 
     fn joined<'v>(&mut self, values: impl Iterator<Item = &'v SymShape>) -> SymShape {
@@ -4106,7 +4141,7 @@ impl<'a> InterprocTransferCtx<'a> {
     fn result_of(&mut self, model: &LibraryModel, values: &CallValues<'_, SymShape>) -> SymShape {
         let mut result = SymShape::bot();
         for flow in model.flows_to(Place::Result) {
-            for value in values.at(flow.from) {
+            for value in values.at(model, flow.from) {
                 if flow.write == Write::Append {
                     let element = value.clone();
                     let list = element.into_list(self.max_shape_depth, self.depth_exceeded);
@@ -4154,24 +4189,31 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
-    /// Records what was written through `var` before an assignment moves it, if it is a parameter
-    /// that may still point where the caller made it point: the caller sees that. An assignment that
-    /// itself writes through `var` replaces it.
+    /// Records what was written into what `var` got before an assignment binds it anew, if it is a
+    /// parameter: the caller sees that. Nothing is recorded in a function that also assigns through
+    /// `var` (`*p = x`), where what `var` got cannot be told from what was assigned.
     fn record_before_move(&mut self, var: SymbolId, env: &SymEnv) {
         let base = VarBase::Local(var);
         let Some(idx) = self.cfg.params.iter().position(|&param| param == var) else {
             return;
         };
-        let param = ParamRef::Declared(idx as u32);
+        let is_callers = self.is_unmoved(base, env) || self.replaced_unmoved.contains(&base);
+        if is_callers && !self.cfg.written_through.contains(&var) {
+            self.record_mutations_of(ParamRef::Declared(idx as u32), var, env);
+        }
+    }
+
+    /// Whether `base` is a parameter that may still point where the caller made it point.
+    fn is_unmoved(&self, base: VarBase, env: &SymEnv) -> bool {
+        let Some(param) = self.cfg.param_of(base) else {
+            return false;
+        };
         let unmoved = SymOrigin::Param {
             param,
             offsets: Vec::new(),
         };
-        let is_unmoved = matches!(env.get(base),
-            Some(SymShape::Obj { own, .. }) if own.origins.contains_key(&unmoved));
-        if is_unmoved && !self.written_through.contains(&base) {
-            self.record_mutations_of(param, var, env);
-        }
+        matches!(env.get(base),
+            Some(SymShape::Obj { own, .. }) if own.origins.contains_key(&unmoved))
     }
 
     fn record_mutations_of(&mut self, param: ParamRef, sym: SymbolId, env: &SymEnv) {
@@ -4886,6 +4928,21 @@ impl<'a> InterprocTransferCtx<'a> {
                 // A sanitizer cleans what the call returns, not what it writes.
                 self.fill_exposed_places(instr, call, recv_shape.as_ref(), &arg_shapes, env);
 
+                // A rule that names the call as a sanitizer or as a source speaks of what it
+                // returns. What a user's entry says is written is written all the same.
+                let is_source = self.specs.sources.contains_key(&instr.id);
+                if (is_sanitized || is_source)
+                    && let Some(model) = self.library.described(instr.id, call)
+                {
+                    let values = CallValues {
+                        call,
+                        receiver: recv_shape.as_ref(),
+                        args: &arg_shapes,
+                        kwargs: &kwarg_shapes,
+                    };
+                    self.fill_modeled(instr.id, model, call, &values, env);
+                }
+
                 if is_sanitized {
                     if let Some(d) = dst {
                         self.write_to(d, SymShape::bot(), env);
@@ -5295,24 +5352,29 @@ impl<'a> InterprocTransferCtx<'a> {
                 // buffers is all that is left. Values share their taint sets, and a set is copied
                 // when a value that shares it is written: what a buffer held is let go before the
                 // write, or the write would copy it.
-                if dst.is_none()
-                    && let Some(model) = call_model
-                    && !model.stores_in_receiver()
-                    && !model.is_about_result
+                let only_writes = call_model.filter(|model| {
+                    dst.is_none() && !model.stores_in_receiver() && !model.is_about_result
+                });
+                let mut arg_shapes = arg_shapes;
+                // With `*xs`, `**kw` or `xs...`, a value may be at another position.
+                let is_as_written = !call.unpacks_arguments() && call.packs() == 0;
+                if let Some(model) = only_writes
+                    && is_as_written
                 {
-                    let mut given = arg_shapes;
-                    for (position, value) in given.iter_mut().enumerate() {
+                    for (position, value) in arg_shapes.iter_mut().enumerate() {
                         if !model.writes_from(position) {
                             *value = SymShape::bot();
                         }
                     }
-                    let values = CallValues {
-                        call,
-                        receiver: recv_shape.as_ref(),
-                        args: &given,
-                        kwargs: &kwarg_shapes,
-                    };
-                    self.fill_arguments(instr.id, model, call, &values, env);
+                }
+                let values = CallValues {
+                    call,
+                    receiver: recv_shape.as_ref(),
+                    args: &arg_shapes,
+                    kwargs: &kwarg_shapes,
+                };
+                if let Some(model) = only_writes {
+                    self.fill_modeled(instr.id, model, call, &values, env);
                     return ControlFlow::Continue(());
                 }
 
@@ -5324,45 +5386,8 @@ impl<'a> InterprocTransferCtx<'a> {
                     arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
                 }
 
-                let values = CallValues {
-                    call,
-                    receiver: recv_shape.as_ref(),
-                    args: &arg_shapes,
-                    kwargs: &kwarg_shapes,
-                };
-                if let Some(model) = call_model
-                    && let Some(recv_lval) = filled_receiver(model, call)
-                {
-                    let flows = model.flows_to(Place::Receiver);
-                    let stored = self.joined(flows.flat_map(|flow| values.at(flow.from)));
-                    if !stored.is_empty() {
-                        env.update(recv_lval.base, |value| {
-                            if recv_lval.offsets.is_empty() {
-                                value.taint_container(
-                                    &stored,
-                                    self.max_shape_depth,
-                                    self.depth_exceeded,
-                                );
-                                return;
-                            }
-                            let mut sub = value.read_shape(
-                                &recv_lval.offsets,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                            sub.taint_container(&stored, self.max_shape_depth, self.depth_exceeded);
-                            value.write(
-                                &recv_lval.offsets,
-                                sub,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                        });
-                    }
-                }
-
                 if let Some(model) = call_model {
-                    self.fill_arguments(instr.id, model, call, &values, env);
+                    self.fill_modeled(instr.id, model, call, &values, env);
                 }
 
                 let is_builtin =

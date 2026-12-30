@@ -133,6 +133,8 @@ fn names_that_may_move_a_pointer(ast: &NormalizedAst) -> FxHashSet<&str> {
 
 /// What [`FunctionCfg::whole_args`] holds.
 ///
+/// In Python and Go, see [`variable_args`]. The rest is about C and C++.
+///
 /// An array names its whole value. A pointer does until something that may run before the call can
 /// have moved it: a second definition, one from a value that may itself be a moved pointer, taking
 /// its address, or passing it to something that is not known to take it by value (a C++ reference
@@ -149,13 +151,13 @@ fn whole_args(
     symbols: &FileSymbols,
     may_move: &FxHashSet<&str>,
 ) -> FxHashSet<AstNodeId> {
+    if !matches!(ast.language, LanguageId::C | LanguageId::Cpp) {
+        return variable_args(cfg, ast);
+    }
     let mut whole = FxHashSet::default();
     let Some(root) = cfg.origin_ast else {
         return whole;
     };
-    if !matches!(ast.language, LanguageId::C | LanguageId::Cpp) {
-        return whole;
-    }
     let params = cfg.params.iter().map(|&p| symbols.symbol(p).name.as_str());
     let mut defined: FxHashSet<&str> = params.collect();
     let mut arrays: FxHashSet<&str> = FxHashSet::default();
@@ -248,6 +250,73 @@ fn whole_args(
         }
     });
     whole
+}
+
+/// The arguments of the calls that have a full name, which only those do that a user can describe
+/// (a method gets its name when its receiver is resolved, which asks for them again),
+/// that are written as a variable, or in Go as its address (`&x`), and whose call surely runs
+/// before what follows it.
+pub(crate) fn variable_args(cfg: &FunctionCfg, ast: &NormalizedAst) -> FxHashSet<AstNodeId> {
+    let is_variable = |id| ast.node(id).kind == AstNodeKind::Identifier;
+    // In `b[1:]`, what is passed names `b` and is not the whole of it.
+    let is_argument = |id| {
+        let mut parent = ast.node(id).parent;
+        if let Some(keyword) = parent.filter(|&at| ast.node(at).kind == AstNodeKind::KeywordArg) {
+            parent = ast.node(keyword).parent;
+        }
+        parent.is_some_and(|call| {
+            let kind = ast.node(call).kind;
+            let is_call = matches!(kind, AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast);
+            is_call && surely_runs(ast, call)
+        })
+    };
+    let is_address = |id| {
+        let operand = ast.child_ids(id).first();
+        ast.node(id).kind == AstNodeKind::UnaryOp
+            && ast.op_text(id) == "&"
+            && operand.is_some_and(|&operand| is_variable(operand))
+    };
+    let instrs = cfg.blocks.iter().flat_map(|block| &block.instrs);
+    let calls = instrs.filter_map(|instr| match &instr.kind {
+        IlInstrKind::Call(call) if cfg.full_name(call).is_some() => Some(call),
+        _ => None,
+    });
+    let passed = calls.flat_map(|call| {
+        let keywords = call.kwargs.iter().map(|(_, value)| value);
+        call.args.iter().chain(keywords)
+    });
+    let nodes = passed.filter_map(|value| value.origin_ast);
+    let whole = nodes.filter(|&id| is_argument(id) && (is_variable(id) || is_address(id)));
+    whole.collect()
+}
+
+/// Whether the call `id` surely runs before what follows it: it is a statement, or what an
+/// assignment or `return` gets, maybe awaited, and no `with`, whose manager may swallow an
+/// exception, or construct that is not modeled, such as `match`, is around. A condition, a
+/// comprehension, a lambda, `go`, `defer` and every other place count as not sure.
+fn surely_runs(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let mut above = std::iter::successors(ast.node(id).parent, |&at| ast.node(at).parent);
+    let is_statement = |kind| {
+        matches!(
+            kind,
+            AstNodeKind::Assign
+                | AstNodeKind::AugAssign
+                | AstNodeKind::ExprStmt
+                | AstNodeKind::Return
+        )
+    };
+    // `return a, f()` and `x = await f()` have a node between the call and the statement.
+    let statement = above.find(|&at| {
+        let node = ast.node(at);
+        let is_between = node.kind == AstNodeKind::Await
+            || node.detail == AstNodeDetail::Container(ContainerKind::Tuple);
+        !is_between
+    });
+    statement.is_some_and(|at| is_statement(ast.node(at).kind))
+        && !above.any(|at| {
+            let kind = ast.node(at).kind;
+            matches!(kind, AstNodeKind::With | AstNodeKind::Opaque(_))
+        })
 }
 
 /// `id` and everything below it.

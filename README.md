@@ -66,20 +66,18 @@ imported that way. Not followed yet: a module of your project that passes the fu
 In Go, a package whose name is not what its path ends in (leaving out a version, `go-` and `-go`) is
 found only under an alias, and a generic call such as `customlib.Count[int](x)` gets no entry.
 
-- An entry describes the result and can also describe writes to the receiver of a method.
-  Without a receiver write, the scanner still guesses what the function writes to its arguments.
-- For a function entry that only describes the result, the note about an unresolved call stays
-  when more than one value is passed, as in `apply(callback, data)`, `join(base, name)` or
-  `fill([out, data])`. Literals do not count. In Go the note also stays for a call as the only
-  argument (`Count(load())`), for `xs...` and for a deferred call. For a method entry that only
-  describes the result, the note stays if the call passes arguments besides the receiver.
 - A name counts only if one import binds it and nothing else may: not where a later `import *`, or
-  an older value of the name, may be what is called.
+  an older value of the name, may be what is called. A program that replaces the function while it
+  runs (`customlib.count = other`) is not seen.
 - Arguments are counted from 0: `arg0` is the first one, `arg1..` the second and all after it.
-- A keyword argument counts for `arg1..`, and for `arg1` if the call passes no second argument by
-  position. With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts
-  for the positions after it too.
-- Flows into arguments and user vocab files for C and C++ are not supported yet.
+- `parameters: [data, v]` names the parameters in their order. A place can then be such a name, which
+  means its position, and a keyword argument is at the position of its name. A keyword of another
+  name counts for `argN..`, and for an `argN` after the named ones.
+- Without `parameters`, a keyword argument counts for `arg1..`, and for `arg1` if the call passes no
+  second argument by position. That holds for what is read and for what is written.
+- With `*xs` or `**kw` every argument counts for any position, and `xs...` of Go counts for the
+  positions after it too.
+- Not supported yet: calls of arguments, and C and C++.
 - A folder `vocab` in the scanned project counts only if you name it. A mistake in a file at
   startup stops the command with exit code 2, before anything is searched.
 - `watch` picks up files added, edited, renamed or removed in any named vocab folder. You can
@@ -99,7 +97,8 @@ module or Go package of the same name is enough. A copy excluded from the scan, 
 Scanning the package's own folder (`octoscanner scan customlib/`) does not find it under that name.
 
 To describe calls to a function even when its source is in the scan, add `override: true` to
-that entry. Findings inside the function are still reported.
+that entry. Its callers then get what the entry says and nothing from the source, also for what is
+written and noted (below). Findings inside the function are still reported.
 
 ```yaml
 version: 1
@@ -111,10 +110,90 @@ With a user vocab, the report counts unused entries. Pass `--list-unused-vocab` 
 ones, with the YAML file and line. JSON gives the count in `vocab.unused_count` and the optional
 list in `vocab.unused`. Text and SARIF show notes. Unused entries do not change the exit code.
 
+### What a function writes
+
+A flow can go to an argument, which the function writes into:
+
+```yaml
+# vocab/go/json.yaml
+version: 1
+models:
+  - package: encoding/json
+    function: Unmarshal
+    parameters: [data, v]
+    flows: [{from: data, to: v}]   # v gets what data holds, the error nothing
+```
+
+`to` is `argN`, `argN..`, a parameter name or `result`. An entry says that data arrives in an
+argument, not under which name: every part of it gets all that the source holds.
+
+`write` says what is left of what the argument held. `part`, which counts if it is missing, and
+`append` keep its taint. `replace` drops it, but only if all of this is sure:
+
+- The argument is the one written and is a variable by itself, or `&x` in Go. A part (`self.out`,
+  `b[1:]`), another name of the object and a keyword without `parameters` keep the taint.
+- A source of the write is passed. One that is only `vs...` may be none.
+- The call runs before what follows it: it is a statement, or what an assignment or `return` gets,
+  and no `with` or `match` is around it. `err := json.Unmarshal(data, &v)` replaces.
+  `if p.Set(&o, x) != nil`, `ok and repl(o, x)`, a comprehension, `go` and `defer` keep the taint.
+  Leave out `replace` for a coroutine or a generator, unless each call is awaited at once: it writes
+  when it is run, not when it is called.
+
+What an entry says is written decides what else is assumed:
+
+- **No flow into an argument or into `receiver`, and no `only_reads`:** the entry is about the
+  result. What the function writes into its arguments is still guessed, and the call keeps the note
+  that it could not be resolved unless at most one value written as an argument is not a literal.
+  With two, as in `apply(callback, data)`, `join(base, name)` or `fill([out, data])`,
+  `--strict-complete` ends with exit code 3. In Go the note also stays for a call as the only
+  argument (`Count(load())`), for `xs...` and for a deferred call. Of a method, the object it is
+  called on is such a value too: the note goes only if the call passes no argument.
+- **A flow into an argument or into `receiver`, or `only_reads: true`:** the entry is complete. The
+  function writes what the flows name and nothing else (nothing with `only_reads: true`), and it
+  calls none of its arguments. The call has no note, whatever is passed, as long as what it writes
+  is followed (below). `only_reads` beside such a flow is a mistake.
+
+So name everything the function writes: an entry that names one of two written arguments hides what
+is in the other. And give a function that calls an argument, such as `apply(callback, data)`, neither
+`only_reads` nor a flow into an argument or `receiver`: its note would go, and nothing follows the
+call (#283).
+
+For a function that changes nothing:
+
+```yaml
+  - package: customlib
+    function: join
+    flows: [{from: arg0.., to: result}]
+    only_reads: true       # changes no argument
+```
+
+A write is followed into a variable or a part of one. It is not followed into a value made at the
+call (`fill([a, b], x)`, `fill(a or b, x)`, `Decode(&T{Out: &o})`), into what a call returns
+(`Fill(any(&o), x)`, `fill(x.get(), y)`, `lib.make_box().put(x)`), into what `*xs`, `**kw` or
+`xs...` hold, or from a deferred call. There the call keeps its note, also with a complete entry. So
+does a call with a keyword that the `parameters` of its entry leave out. In an entry without
+`parameters`, each keyword may be the argument that is written: `fill(value=load(), target=x)` keeps
+the note, too.
+
+Two gaps have no note:
+
+- What is written under a second name of an object does not reach the first: after `c = self.cfg` in
+  Python, `fill(c, x)` leaves `self.cfg` as it was, and after `c := &s.Conf` in Go, `Fill(c, x)`
+  leaves `s.Conf`. An assignment to `c.name` is followed no further, and neither is a write into the
+  receiver: after `other = box`, `other.put(x)` leaves `box`. So `replace` through one name leaves
+  out what is written later through another: after `b = a`, `repl(a, "x")` and `b.append(src())`,
+  `a` is clean, and so is `a` in Go after `a := s`, `Repl(a, "x")` and `s[0] = src()`.
+- A function of the project that gets the source as its parameter keeps the names that the source is
+  stored under. With `def load_into(o, d): decode(d, o)`, `m["name"] = src()` and `load_into(c, m)`
+  reach `c`, but not `c.name`. A value that is tainted as a whole arrives.
+
+A length or size needs no key (there is no `measures`): name in `from` only the arguments whose data
+is passed on. A rule can still use a length as its sink.
+
 ### Methods and returned types
 
 Use `type` to name the class or Go type that owns a method. The object the method is called on is
-its `receiver`. The first argument after it is `arg0`.
+its `receiver`. The first argument after it is `arg0`, so leave `self` out of `parameters`.
 
 ```yaml
 # vocab/python/customlib.yaml
@@ -137,8 +216,11 @@ models:
 In `box = customlib.make_box()`, `returns` identifies the type and `flows` describes the data in
 the result. Write `Box` for a type in the same package or qualify it as above. A method can also
 have a `returns` entry. After `box.put(src())`, the scanner follows the data through `box.get()`.
-A write to the receiver adds to what it holds and accounts for the call's writes. Both `part`
-(the default) and `append` keep the previous data. A receiver write cannot use `replace`.
+
+An entry of a method has all that one of a function has. It can also write into `receiver`, which
+makes it complete. Such a write adds to what the receiver holds: `part` (the default) and `append`
+keep the previous data, and `replace` is refused. What is added is kept as elements of the
+receiver: `box.get()` and `box.get()["name"]` carry it, but `box.get().name` does not yet.
 
 In Python the type can also come from `customlib.Box()` or an imported annotation such as
 `def read(box: customlib.Box)`. In Go it can come from a declaration such as `box *lib.Box`,

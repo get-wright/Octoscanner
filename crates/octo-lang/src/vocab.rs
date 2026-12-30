@@ -75,7 +75,7 @@ impl Default for Vocabs {
 /// the program has.
 pub(crate) fn only_reads(name: &str, written: usize) -> bool {
     let function = c().function(name);
-    function.is_some_and(|function| function.only_reads() && function.may_take(written, 0))
+    function.is_some_and(|function| function.changes_nothing() && function.may_take(written, 0))
 }
 
 /// `vocab` and the entries of a shipped file.
@@ -97,7 +97,8 @@ pub struct VocabError {
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum Author {
     Shipped,
-    /// A user describes functions and methods of packages of one language.
+    /// A user describes functions and methods of packages of one language: what they return and
+    /// write.
     User(LanguageId),
 }
 
@@ -204,6 +205,8 @@ impl Reader<'_> {
             "unknown_receiver",
             "flows",
             "fills",
+            "only_reads",
+            "parameters",
         ];
         let values = self.mapping(node, keys)?;
         for (key, value) in keys.into_iter().zip(values) {
@@ -223,6 +226,8 @@ impl Reader<'_> {
             unknown_receiver,
             flows_at,
             fills_at,
+            only_reads,
+            parameters,
         ] = values;
         let function = function.ok_or_else(|| self.missing(node, "function"))?;
         let flows_at = flows_at.ok_or_else(|| self.missing(node, "flows"))?;
@@ -232,7 +237,9 @@ impl Reader<'_> {
         }
         let package = package.map(|node| self.package_name(node)).transpose()?;
         let arguments = arguments.map(|node| self.arguments(node));
-        let fills = fills_at.map(|node| self.fills(node));
+        let parameters = parameters.map(|node| self.parameters(node, of_type.is_some()));
+        let parameters = parameters.transpose()?.unwrap_or_default();
+        let fills = fills_at.map(|node| self.fills(node, &parameters));
         let returns = returns.map(|node| self.returned_type(node, package));
         let overrides = match overrides {
             None => false,
@@ -249,12 +256,19 @@ impl Reader<'_> {
                 })
             }),
             arguments: arguments.transpose()?.unwrap_or_default(),
-            flows: self.flows(flows_at)?,
+            flows: self.flows(flows_at, &parameters)?,
             fills: fills.transpose()?.unwrap_or_default(),
             returns: returns.transpose()?,
-            is_about_result: self.is_user(),
+            parameters,
+            is_about_result: false,
         };
-        model.is_about_result &= !model.stores_in_receiver();
+        if let Some(node) = only_reads {
+            self.check_only_reads(node, &model)?;
+        }
+        // Of a user's entry that does not say what is written, that is unknown.
+        let says_what_is_written =
+            only_reads.is_some() || model.writes_arguments() || model.stores_in_receiver();
+        model.is_about_result = self.is_user() && !says_what_is_written;
         match (package, of_type, unknown_receiver) {
             (Some(package), Some(of_type), None) => {
                 let type_name = self.name_of(of_type, "a type")?;
@@ -285,6 +299,27 @@ impl Reader<'_> {
         }
     }
 
+    fn check_only_reads(
+        &self,
+        node: &MarkedYaml<'_>,
+        model: &LibraryModel,
+    ) -> Result<(), VocabError> {
+        if !matches!(node.data, YamlData::Value(Scalar::Boolean(true))) {
+            let message = "`only_reads` can only be `true`: leave it out otherwise";
+            return Err(self.error(node, message));
+        }
+        if model.writes_arguments() {
+            let message = "`only_reads` says that no argument is written, and `flows` writes one";
+            return Err(self.error(node, message));
+        }
+        if model.stores_in_receiver() {
+            let message =
+                "`only_reads` says that nothing is written, and `flows` writes `receiver`";
+            return Err(self.error(node, message));
+        }
+        Ok(())
+    }
+
     /// The `function` of an entry: the name alone.
     fn function_name<'n>(&self, node: &'n MarkedYaml<'n>) -> Result<&'n str, VocabError> {
         let name = as_str(node)
@@ -296,6 +331,37 @@ impl Reader<'_> {
             return Err(self.error(node, message));
         }
         Ok(name)
+    }
+
+    /// The `parameters` of an entry: their names, in their order.
+    fn parameters(
+        &self,
+        node: &MarkedYaml<'_>,
+        is_method: bool,
+    ) -> Result<Vec<String>, VocabError> {
+        let is_python = self.author == Author::User(LanguageId::Python);
+        let mut names: Vec<String> = Vec::new();
+        for item in self.list(node)? {
+            let name = as_str(item)
+                .filter(|name| identifier(name))
+                .ok_or_else(|| self.error(item, "expected the name of a parameter"))?;
+            if place(name).is_some() {
+                let message = format!("`{name}` is a place, not the name of a parameter");
+                return Err(self.error(item, message));
+            }
+            // A call does not pass it, so every name after it would stand for the wrong argument.
+            // `cls` may be an argument: `def register(self, cls, handler)`.
+            if is_python && is_method && names.is_empty() && name == "self" {
+                let message = "leave out `self`: a call passes only what comes after it";
+                return Err(self.error(item, message));
+            }
+            if names.iter().any(|other| other == name) {
+                let message = format!("the parameter `{name}` is named twice");
+                return Err(self.error(item, message));
+            }
+            names.push(name.to_string());
+        }
+        Ok(names)
     }
 
     /// The `package` of an entry: what an import names, not where it is fetched from.
@@ -431,10 +497,14 @@ impl Reader<'_> {
     }
 
     /// The flows, or nothing for `unknown`.
-    fn flows(&self, node: &MarkedYaml<'_>) -> Result<Option<Vec<Flow>>, VocabError> {
+    fn flows(
+        &self,
+        node: &MarkedYaml<'_>,
+        parameters: &[String],
+    ) -> Result<Option<Vec<Flow>>, VocabError> {
         match &node.data {
             YamlData::Sequence(items) => {
-                let flows = items.iter().map(|item| self.flow(item));
+                let flows = items.iter().map(|item| self.flow(item, parameters));
                 flows.collect::<Result<_, _>>().map(Some)
             }
             _ if as_str(node) == Some("unknown") && !self.is_user() => Ok(None),
@@ -446,21 +516,17 @@ impl Reader<'_> {
         }
     }
 
-    fn flow(&self, node: &MarkedYaml<'_>) -> Result<Flow, VocabError> {
+    fn flow(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Flow, VocabError> {
         let [from, to, write_at] = self.mapping(node, ["from", "to", "write"])?;
         let from = from.ok_or_else(|| self.missing(node, "from"))?;
         let to = to.ok_or_else(|| self.missing(node, "to"))?;
         let flow = Flow {
-            from: self.place(from)?,
-            to: self.place(to)?,
+            from: self.place(from, parameters)?,
+            to: self.place(to, parameters)?,
             write: self.write(write_at)?,
         };
         if flow.from == Place::Result {
             return Err(self.error(from, "no data comes from `result`"));
-        }
-        if self.is_user() && !matches!(flow.to, Place::Receiver | Place::Result) {
-            let message = "a flow to an argument is not supported yet";
-            return Err(self.error(to, message));
         }
         let replaces = write_at.filter(|_| flow.write == Write::Replace);
         if let Some(write_at) = replaces.filter(|_| flow.to == Place::Receiver) {
@@ -472,16 +538,19 @@ impl Reader<'_> {
         Ok(flow)
     }
 
-    fn fills(&self, node: &MarkedYaml<'_>) -> Result<Vec<Fill>, VocabError> {
+    fn fills(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Vec<Fill>, VocabError> {
         let items = self.list(node)?;
-        items.iter().map(|item| self.fill(item)).collect()
+        items
+            .iter()
+            .map(|item| self.fill(item, parameters))
+            .collect()
     }
 
-    fn fill(&self, node: &MarkedYaml<'_>) -> Result<Fill, VocabError> {
+    fn fill(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Fill, VocabError> {
         let [to, write] = self.mapping(node, ["to", "write"])?;
         let to = to.ok_or_else(|| self.missing(node, "to"))?;
         let filled = Fill {
-            to: self.place(to)?,
+            to: self.place(to, parameters)?,
             write: self.write(write)?,
         };
         if !matches!(filled.to, Place::Arg(_) | Place::ArgsFrom(_)) {
@@ -490,13 +559,23 @@ impl Reader<'_> {
         Ok(filled)
     }
 
-    fn place(&self, node: &MarkedYaml<'_>) -> Result<Place, VocabError> {
+    /// A place, which may be written as the name of one of `parameters`.
+    fn place(&self, node: &MarkedYaml<'_>, parameters: &[String]) -> Result<Place, VocabError> {
         let written = as_str(node).unwrap_or_default();
-        place(written).ok_or_else(|| {
+        let named = parameters.iter().position(|name| name == written);
+        place(written).or(named.map(Place::Arg)).ok_or_else(|| {
+            // The span of a list ends before its last bracket.
+            if matches!(node.data, YamlData::Sequence(_) | YamlData::Mapping(_)) {
+                let message = "a place is one name, such as `arg0`, not a list or a mapping";
+                return self.error(node, message);
+            }
             let written = self.index.slice_span(node.span).unwrap_or_default();
-            let message = format!(
-                "unknown place `{written}`: a place is `receiver`, `argN`, `argN..` or `result`"
-            );
+            let allowed = ["receiver", "argN", "argN..", "result"].into_iter();
+            let allowed = allowed.chain(parameters.iter().map(String::as_str));
+            let mut allowed: Vec<String> = allowed.map(|place| format!("`{place}`")).collect();
+            let last = allowed.pop().unwrap_or_default();
+            let allowed = allowed.join(", ");
+            let message = format!("unknown place `{written}`: a place is {allowed} or {last}");
             self.error(node, message)
         })
     }

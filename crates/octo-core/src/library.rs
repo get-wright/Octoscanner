@@ -2,7 +2,10 @@
 //! arguments such a call can have. A function of another number of arguments that has the name of
 //! one of them is not that function. The entries come from vocab files (ADR 0006).
 
-use crate::{CallInstr, CallTarget, FunctionCfg, without_std_prefix};
+use crate::{
+    CallInstr, CallTarget, FunctionCfg, Input, PACK_MARKER, Rval, RvalKind, UNPACKED_ARGS_MARKER,
+    VarBase, extract_buffer_lval, without_std_prefix,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -84,10 +87,14 @@ pub struct LibraryModel {
     /// does is not said: that is guessed as for any other call.
     pub flows: Option<Vec<Flow>>,
     pub fills: Vec<Fill>,
+    /// The names of the parameters in their order, if the entry gives them: a keyword argument is
+    /// then at the position of its name.
+    pub parameters: Vec<String>,
     /// The fully qualified type of the result, when declared.
     pub returns: Option<String>,
     /// Nothing is said of what the function does with its arguments beside the result, which is
-    /// guessed as without the entry. This applies to user entries without a receiver write.
+    /// guessed as without the entry: so for an entry of a user that writes nothing and does not say
+    /// that it only reads.
     pub is_about_result: bool,
 }
 
@@ -110,15 +117,85 @@ impl LibraryModel {
     }
 
     /// Whether the entry says all that `call` of `cfg` does, so that nothing is left to note. One
-    /// about the result only does so for [a call with one value](FunctionCfg::one_value_calls).
+    /// about the result only does so for [a call with one value](FunctionCfg::one_value_calls),
+    /// and one of a user that says what is written only if that is followed.
     pub fn explains(&self, cfg: &FunctionCfg, call: &CallInstr) -> bool {
-        let has_one_value = match call.callee {
-            CallTarget::Direct { origin_ast, .. } => {
-                origin_ast.is_some_and(|callee| cfg.one_value_calls.contains(&callee))
-            }
-            _ => false,
+        if self.is_about_result {
+            return match call.callee {
+                CallTarget::Direct { origin_ast, .. } => {
+                    origin_ast.is_some_and(|callee| cfg.one_value_calls.contains(&callee))
+                }
+                _ => false,
+            };
+        }
+        // Only the shipped entries of C write arguments besides a user's, and a write that is not
+        // followed gets no note there.
+        self.user.is_none() || self.names_keywords(call) && self.writes_are_followed(call)
+    }
+
+    /// Whether `parameters` names every keyword of `call`. Another one may be a parameter that
+    /// the entry is wrong about. Without `parameters`, a keyword counts wherever it may be.
+    fn names_keywords(&self, call: &CallInstr) -> bool {
+        let mut names = call.kwargs.iter().map(|(name, _)| name.as_str());
+        let is_marker = |name| name == PACK_MARKER || name == UNPACKED_ARGS_MARKER;
+        self.parameters.is_empty()
+            || names.all(|name| is_marker(name) || self.position_of(name).is_some())
+    }
+
+    /// Whether every write that the flows say happens at `call`, into an argument or the
+    /// receiver, lands in a variable or a part of one, or in a literal, which holds nothing. A
+    /// deferred call of Go passes temporaries. A write to what is unpacked lands in the list, not
+    /// in what it holds.
+    fn writes_are_followed(&self, call: &CallInstr) -> bool {
+        let flows = self.flows.iter().flatten();
+        let mut written = flows.flat_map(|flow| self.arguments_at(call, flow.to));
+        let receiver = self.stores_in_receiver().then_some(call.receiver.as_ref());
+        receiver.flatten().is_none_or(is_followed_write)
+            && written.all(|input| {
+                !call.may_be_unpacked(input) && input.rval(call).is_none_or(is_followed_write)
+            })
+    }
+
+    /// The position of the parameter `name`, if the entry names it.
+    pub fn position_of(&self, name: &str) -> Option<usize> {
+        self.parameters
+            .iter()
+            .position(|parameter| parameter == name)
+    }
+
+    /// The arguments of `call` that may be the one at `place`.
+    pub fn arguments_at<'a>(
+        &'a self,
+        call: &'a CallInstr,
+        place: Place,
+    ) -> impl Iterator<Item = Input> + 'a {
+        let first = match place {
+            Place::Arg(position) | Place::ArgsFrom(position) => Some(position),
+            Place::Receiver | Place::Result => None,
         };
-        !self.is_about_result || has_one_value
+        first.into_iter().flat_map(move |first| {
+            // With `*xs` or `**kw`, any argument may be at any position.
+            let unpacks = call.unpacks_arguments();
+            let is_written = first < call.args.len();
+            // `xs...` at the end also holds the positions after it.
+            let last = call.args.len().checked_sub(1);
+            let packed = last.filter(|_| !is_written && call.packs() > 0);
+            let args = (0..call.args.len())
+                .filter(move |&at| unpacks || place.has_arg(at) || packed == Some(at));
+            let keywords = (0..call.kwargs.len()).filter(move |&at| {
+                unpacks
+                    || match self.position_of(&call.kwargs[at].0) {
+                        Some(position) => place.has_arg(position),
+                        // A keyword of another name may be at any position that has no name and
+                        // is not written. Without `parameters`, no position has a name.
+                        None => {
+                            matches!(place, Place::ArgsFrom(_))
+                                || (!is_written && first >= self.parameters.len())
+                        }
+                    }
+            });
+            args.map(Input::Arg).chain(keywords.map(Input::Kwarg))
+        })
     }
 
     /// The flows whose data goes to `place`.
@@ -131,6 +208,12 @@ impl LibraryModel {
     pub fn writes_from(&self, position: usize) -> bool {
         let mut flows = self.flows.iter().flatten();
         flows.any(|flow| flow.to != Place::Result && flow.from.has_arg(position))
+    }
+
+    /// Whether a flow ends in an argument.
+    pub fn writes_arguments(&self) -> bool {
+        let mut flows = self.flows.iter().flatten();
+        flows.any(|flow| matches!(flow.to, Place::Arg(_) | Place::ArgsFrom(_)))
     }
 
     /// Whether a flow starts or ends in a receiver, which only a method has.
@@ -160,7 +243,7 @@ impl LibraryModel {
 
     /// Whether the function changes nothing that the caller has: all that it passes on is in its
     /// result, and nothing comes in from outside.
-    pub fn only_reads(&self) -> bool {
+    pub fn changes_nothing(&self) -> bool {
         let to_result = |flows: &Vec<Flow>| flows.iter().all(|flow| flow.to == Place::Result);
         self.fills.is_empty() && self.flows.as_ref().is_some_and(to_result)
     }
@@ -331,6 +414,15 @@ fn add(entries: &mut FxHashMap<String, LibraryModel>, name: &str, model: Library
         entries.insert(name.to_string(), model);
     }
     is_new
+}
+
+fn is_followed_write(arg: &Rval) -> bool {
+    match arg.kind {
+        RvalKind::Literal => true,
+        // In `a or b`, the write is followed into `a` alone.
+        RvalKind::Binary(..) => false,
+        _ => extract_buffer_lval(arg).is_some_and(|lval| !matches!(lval.base, VarBase::Temp(_))),
+    }
 }
 
 /// [`LibraryModel::passes_more`] for one of the ranges.

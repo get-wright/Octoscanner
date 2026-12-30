@@ -8,23 +8,7 @@ use octo_core::{
 };
 use std::collections::BTreeMap;
 
-/// One value a call passes, by its place in the [`CallInstr`].
-#[derive(Copy, Clone, Debug)]
-pub(crate) enum Input {
-    Receiver,
-    Arg(usize),
-    Kwarg(usize),
-}
-
-impl Input {
-    pub(crate) fn rval(self, call: &CallInstr) -> Option<&Rval> {
-        match self {
-            Self::Receiver => call.receiver.as_ref(),
-            Self::Arg(i) => call.args.get(i),
-            Self::Kwarg(i) => call.kwargs.get(i).map(|(_, value)| value),
-        }
-    }
-}
+pub(crate) use octo_core::{Input, extract_buffer_lval};
 
 /// What a call passes to the parameters of its target.
 pub(crate) struct Actuals<T> {
@@ -221,8 +205,9 @@ impl<'a> LibraryCalls<'a> {
         (!model.passes_more(call.args.len(), call.packs())).then_some(model)
     }
 
-    /// The entry of the library function that `call` surely calls, found by its full name.
-    fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
+    /// The entry of the library function that `call` surely calls, found by its full name: a
+    /// user's, or a shipped one of `unsafe`.
+    pub(crate) fn described(&self, instr: IlNodeId, call: &CallInstr) -> Option<&'a LibraryModel> {
         let model = self.vocab.of_full_name(self.cfg, call)?;
         // Only the index can confirm that a provisional import name denotes this function.
         if model.overrides() {
@@ -312,31 +297,62 @@ impl<'a> LibraryCalls<'a> {
     }
 
     /// The buffers that `model` says `call` writes its other arguments into (`strcpy(dst, src)`),
-    /// under each name that they have, and each with where the data comes from. A write of
-    /// arguments that the call does not pass is none.
+    /// under each name that they have. Each is there once, with all the places that its data comes
+    /// from. A write of arguments that the call does not pass is none.
     pub(crate) fn written_arguments(
         &self,
         instr: IlNodeId,
         model: &LibraryModel,
         call: &CallInstr,
-    ) -> Vec<(Place, WrittenBuffer)> {
+    ) -> Vec<(Vec<Place>, WrittenBuffer)> {
         let passes = |from: Place| match from {
             Place::Receiver => call.receiver.is_some(),
-            _ => !from.args(&call.args).is_empty(),
+            _ => model.arguments_at(call, from).next().is_some(),
         };
-        let mut written = Vec::new();
-        for flow in model.flows.iter().flatten() {
-            if !passes(flow.from) {
-                continue;
-            }
-            for arg in flow.to.args(&call.args) {
-                let Some(buffer) = self.written_buffer(instr, flow.write, arg) else {
+        let flows = model.flows.iter().flatten();
+        // Only C writes through `buf + n`, by a shipped entry. In the Python and Go of a user's
+        // entry, `a + b` is a value made at the call, which nothing else holds.
+        let is_made = |arg: &Rval| model.user.is_some() && matches!(arg.kind, RvalKind::Binary(..));
+        let mut written: Vec<(Vec<Place>, WrittenBuffer)> = Vec::new();
+        for flow in flows.filter(|flow| passes(flow.from)) {
+            for input in model.arguments_at(call, flow.to) {
+                let Some(arg) = input.rval(call).filter(|arg| !is_made(arg)) else {
                     continue;
                 };
-                let WrittenBuffer { lval, replaced } = buffer;
-                let names = with_second_names(lval, self.cfg.second_names.get(&instr));
-                written.extend(names.map(|lval| (flow.from, WrittenBuffer { lval, replaced })));
+                // What only may be written keeps what it held.
+                let write = match is_surely_at(call, model, input, flow.to) {
+                    true => flow.write,
+                    false => Write::Part,
+                };
+                let Some(buffer) = self.written_buffer(instr, write, arg) else {
+                    continue;
+                };
+                let names = with_second_names(buffer.lval, self.cfg.second_names.get(&instr));
+                for (number, lval) in names.enumerate() {
+                    // The other names of the object keep what they held.
+                    let replaced = buffer.replaced && number == 0;
+                    let is_same =
+                        |other: &Lval| other.base == lval.base && other.offsets == lval.offsets;
+                    match written.iter_mut().find(|(_, other)| is_same(&other.lval)) {
+                        Some((from, other)) => {
+                            from.push(flow.from);
+                            other.replaced &= replaced;
+                        }
+                        None => written.push((vec![flow.from], WrittenBuffer { lval, replaced })),
+                    }
+                }
             }
+        }
+        // Where no source is surely passed, as `vs...` that may be empty, nothing may be written.
+        let is_passed = |from: Place| match from {
+            Place::Receiver => call.receiver.is_some(),
+            _ => {
+                let mut inputs = model.arguments_at(call, from);
+                inputs.any(|input| is_surely_at(call, model, input, from))
+            }
+        };
+        for (from, buffer) in &mut written {
+            buffer.replaced &= from.iter().any(|&from| is_passed(from));
         }
         written
     }
@@ -360,21 +376,20 @@ impl<'a> LibraryCalls<'a> {
     }
 }
 
+/// Whether the argument `input` of `call` is the one at `place`, and not only may be.
+fn is_surely_at(call: &CallInstr, model: &LibraryModel, input: Input, place: Place) -> bool {
+    let position = match input {
+        Input::Arg(at) => Some(at),
+        Input::Kwarg(at) => model.position_of(&call.kwargs[at].0),
+        Input::Receiver => None,
+    };
+    !call.may_be_unpacked(input) && position.is_some_and(|position| place.has_arg(position))
+}
+
 /// The name of the function or method that `call` names.
 fn callee_name(call: &CallInstr) -> Option<&str> {
     match &call.callee {
         CallTarget::Direct { name, .. } => Some(name),
-        _ => None,
-    }
-}
-
-/// The base buffer of a variable, of a cast or address-of expression, or of pointer arithmetic
-/// (`buf + offset`, `(char *)(buf + len)`).
-pub(crate) fn extract_buffer_lval(rv: &Rval) -> Option<Lval> {
-    match &rv.kind {
-        RvalKind::Var(lv) => Some(lv.clone()),
-        RvalKind::Unary(inner) => extract_buffer_lval(inner),
-        RvalKind::Binary(lhs, _) => extract_buffer_lval(lhs),
         _ => None,
     }
 }
@@ -388,34 +403,21 @@ pub(crate) struct CallValues<'a, T> {
 }
 
 impl<'a, T> CallValues<'a, T> {
-    /// The values that may be passed at `place`.
-    pub(crate) fn at(&self, place: Place) -> impl Iterator<Item = &'a T> + use<'a, T> {
+    /// The values that may be passed at `place` of the function that `model` describes.
+    pub(crate) fn at<'s>(
+        &'s self,
+        model: &'s LibraryModel,
+        place: Place,
+    ) -> impl Iterator<Item = &'a T> + 's {
         let receiver = self.receiver.filter(|_| place == Place::Receiver);
-        let (args, keywords) = self.arguments_at(place);
-        receiver.into_iter().chain(args).chain(keywords)
-    }
-
-    /// The arguments and keyword arguments that may be passed at `place`.
-    fn arguments_at(&self, place: Place) -> (&'a [T], &'a [T]) {
-        let first = match place {
-            Place::Arg(position) | Place::ArgsFrom(position) => position,
-            Place::Receiver | Place::Result => return (&[], &[]),
-        };
-        // With `*xs` or `**kw`, any argument may be at any position.
-        if self.call.unpacks_arguments() {
-            return (self.args, self.kwargs);
-        }
-        let is_written = first < self.args.len();
-        let args = if !is_written && self.call.packs() > 0 {
-            // `xs...` at the end also holds the positions after it.
-            &self.args[self.args.len().saturating_sub(1)..]
-        } else {
-            place.args(self.args)
-        };
-        // A keyword argument has no position: it may be at any that is not written.
-        let may_be_keyword = !is_written || matches!(place, Place::ArgsFrom(_));
-        let keywords = if may_be_keyword { self.kwargs } else { &[] };
-        (args, keywords)
+        let (args, kwargs) = (self.args, self.kwargs);
+        let inputs = model.arguments_at(self.call, place);
+        let passed = inputs.filter_map(move |input| match input {
+            Input::Receiver => None,
+            Input::Arg(at) => args.get(at),
+            Input::Kwarg(at) => kwargs.get(at),
+        });
+        receiver.into_iter().chain(passed)
     }
 }
 

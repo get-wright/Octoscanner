@@ -49,7 +49,12 @@ EOF
 "$scanner" scan --rules rules/ --vocab vocab .
 ```
 
-With this entry the scanner still guesses what the function writes into its arguments.
+This entry is about the result: what the function writes into its arguments is still guessed. An
+entry can also say what is written, with a flow into an argument or into the object a method is
+called on, or with `only_reads: true`. It is then taken to say all that the function writes, and the
+call has no note where what it writes is followed, so an entry that leaves something out hides
+findings.
+
 Source in the scan takes precedence unless an entry has `override: true`. Check the warnings
 and use `--list-unused-vocab` to see which entries did not apply. Unused entries do not change
 the exit code. Duplicate user entries for the same function in one language cause exit 2.
