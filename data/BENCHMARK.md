@@ -11,6 +11,8 @@ All three tools scan the source code of Django 5.1.15 with the same 174 security
 Median of three runs each. Octoscanner reports every place that the other two report. Its 10 extra
 findings are in Django's `test/` folder, which the other two skip by default.
 
+![Time and peak memory of the three tools](benchmark-bars.svg)
+
 ## Videos
 
 The same scans, recorded in a terminal:

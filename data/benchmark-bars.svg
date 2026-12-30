@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 270" width="860" height="270" font-family="Helvetica, Arial, sans-serif" role="img" aria-label="Time: Octoscanner 0.49 s, Opengrep 10.3 s, Semgrep 13.0 s. Peak memory: 131, 574 and 575 MB.">
+<rect width="860" height="270" fill="#ffffff"/>
+<text x="20" y="30" font-size="18" font-weight="bold" fill="#191919">Scanning Django 5.1.15 with 174 rules</text>
+<text x="20" y="50" font-size="13" fill="#666666">Shorter is better</text>
+<text x="150" y="127" text-anchor="end" font-size="14" fill="#191919" font-weight="bold">Octoscanner 0.1.0</text>
+<text x="150" y="171" text-anchor="end" font-size="14" fill="#191919">Opengrep 2.2.0</text>
+<text x="150" y="215" text-anchor="end" font-size="14" fill="#191919">Semgrep 1.178.0</text>
+<text x="164" y="84" font-size="14" font-weight="bold" fill="#191919">Time in seconds</text>
+<path d="M164.0 98V228" stroke="#c2c2c2"/>
+<text x="164.0" y="246" text-anchor="middle" font-size="12" fill="#666666">0</text>
+<path d="M260.7 98V228" stroke="#e7e7e7"/>
+<text x="260.7" y="246" text-anchor="middle" font-size="12" fill="#666666">5</text>
+<path d="M357.3 98V228" stroke="#e7e7e7"/>
+<text x="357.3" y="246" text-anchor="middle" font-size="12" fill="#666666">10</text>
+<path d="M454.0 98V228" stroke="#e7e7e7"/>
+<text x="454.0" y="246" text-anchor="middle" font-size="12" fill="#666666">15</text>
+<path d="M164 112h5.5a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-5.5z" fill="#257de0"/>
+<text x="180.5" y="127" font-size="14" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">0.49</text>
+<path d="M164 156h195.1a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-195.1z" fill="#a9b1bc"/>
+<text x="370.1" y="171" font-size="14" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">10.3</text>
+<path d="M164 200h247.3a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-247.3z" fill="#a9b1bc"/>
+<text x="422.3" y="215" font-size="14" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">13.0</text>
+<text x="514" y="84" font-size="14" font-weight="bold" fill="#191919">Peak memory in MB</text>
+<path d="M514.0 98V228" stroke="#c2c2c2"/>
+<text x="514.0" y="246" text-anchor="middle" font-size="12" fill="#666666">0</text>
+<path d="M610.7 98V228" stroke="#e7e7e7"/>
+<text x="610.7" y="246" text-anchor="middle" font-size="12" fill="#666666">200</text>
+<path d="M707.3 98V228" stroke="#e7e7e7"/>
+<text x="707.3" y="246" text-anchor="middle" font-size="12" fill="#666666">400</text>
+<path d="M804.0 98V228" stroke="#e7e7e7"/>
+<text x="804.0" y="246" text-anchor="middle" font-size="12" fill="#666666">600</text>
+<path d="M514 112h59.3a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-59.3z" fill="#257de0"/>
+<text x="584.3" y="127" font-size="14" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">131</text>
+<path d="M514 156h273.4a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-273.4z" fill="#a9b1bc"/>
+<text x="798.4" y="171" font-size="14" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">574</text>
+<path d="M514 200h273.9a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-273.9z" fill="#a9b1bc"/>
+<text x="798.9" y="215" font-size="14" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">575</text>
+</svg>
